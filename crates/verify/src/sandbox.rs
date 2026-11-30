@@ -1,0 +1,228 @@
+//! Docker sandbox: every verification gets a fresh target container, published
+//! only on loopback with a random host port, removed when verification ends.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use bollard::config::ContainerCreateBody;
+use bollard::models::{HostConfig, PortBinding};
+use bollard::query_parameters::{
+    CreateContainerOptions, RemoveContainerOptions, StartContainerOptions,
+};
+use bollard::Docker;
+
+use crate::engine::TargetContext;
+use crate::error::VerifyError;
+
+static CONTAINER_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+pub struct Sandbox {
+    docker: Docker,
+    image: String,
+    port: u16,
+    startup_timeout: Duration,
+}
+
+impl Sandbox {
+    pub async fn connect(
+        image: impl Into<String>,
+        port: u16,
+        startup_timeout: Duration,
+    ) -> Result<Self, VerifyError> {
+        let docker = Docker::connect_with_defaults()?;
+        Ok(Self {
+            docker,
+            image: image.into(),
+            port: port.max(1),
+            startup_timeout,
+        })
+    }
+
+    /// Start one disposable target and wait until it answers HTTP.
+    pub async fn spawn(&self) -> Result<SandboxedTarget, VerifyError> {
+        let name = format!(
+            "harness-verify-{}-{}",
+            std::process::id(),
+            CONTAINER_SEQUENCE.fetch_add(1, Ordering::Relaxed)
+        );
+        let container_port = format!("{}/tcp", self.port);
+
+        let mut bindings = HashMap::new();
+        bindings.insert(
+            container_port.clone(),
+            Some(vec![PortBinding {
+                host_ip: Some("127.0.0.1".to_string()),
+                // Empty host port lets Docker pick a free loopback port.
+                host_port: Some(String::new()),
+            }]),
+        );
+
+        let config = ContainerCreateBody {
+            image: Some(self.image.clone()),
+            host_config: Some(HostConfig {
+                port_bindings: Some(bindings),
+                auto_remove: Some(true),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let options = CreateContainerOptions {
+            name: Some(name),
+            platform: String::new(),
+        };
+
+        let created = self.docker.create_container(Some(options), config).await?;
+        let id = created.id;
+        if id.is_empty() {
+            return Err(VerifyError::Response(
+                "docker create returned no container id".to_string(),
+            ));
+        }
+
+        if let Err(err) = self
+            .docker
+            .start_container(&id, None::<StartContainerOptions>)
+            .await
+        {
+            let _ = self
+                .docker
+                .remove_container(
+                    &id,
+                    Some(RemoveContainerOptions {
+                        force: true,
+                        ..Default::default()
+                    }),
+                )
+                .await;
+            return Err(err.into());
+        }
+
+        let inspect = self.docker.inspect_container(&id, None).await?;
+        let gateway = inspect
+            .network_settings
+            .as_ref()
+            .and_then(|settings| settings.networks.as_ref())
+            .and_then(|networks| {
+                networks
+                    .values()
+                    .find_map(|network| network.gateway.clone())
+            });
+        let host_port = inspect
+            .network_settings
+            .and_then(|settings| settings.ports)
+            .and_then(|ports| ports.get(&container_port).cloned())
+            .flatten()
+            .and_then(|bindings| bindings.into_iter().find_map(|binding| binding.host_port))
+            .ok_or_else(|| {
+                VerifyError::Response(format!(
+                    "container {id} has no published host port for {container_port}"
+                ))
+            })?;
+
+        let base_url = format!("http://127.0.0.1:{host_port}");
+        wait_until_ready(&base_url, self.startup_timeout).await?;
+
+        Ok(SandboxedTarget {
+            docker: self.docker.clone(),
+            id,
+            base_url,
+            gateway,
+            stopped: false,
+        })
+    }
+}
+
+pub struct SandboxedTarget {
+    docker: Docker,
+    id: String,
+    base_url: String,
+    gateway: Option<String>,
+    stopped: bool,
+}
+
+impl SandboxedTarget {
+    pub fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
+    pub fn gateway(&self) -> Option<&str> {
+        self.gateway.as_deref()
+    }
+
+    pub fn context(&self) -> TargetContext {
+        TargetContext::new(self.base_url.clone(), self.gateway.clone())
+    }
+
+    pub fn container_id(&self) -> &str {
+        &self.id
+    }
+
+    /// Force-remove the container. Cleanup failures are logged, not fatal.
+    pub async fn stop(mut self) -> Result<(), VerifyError> {
+        self.stopped = true;
+        if let Err(err) = self
+            .docker
+            .remove_container(
+                &self.id,
+                Some(RemoveContainerOptions {
+                    force: true,
+                    ..Default::default()
+                }),
+            )
+            .await
+        {
+            tracing::warn!(container = %self.id, %err, "failed to remove verification container");
+        }
+        Ok(())
+    }
+}
+
+impl Drop for SandboxedTarget {
+    fn drop(&mut self) {
+        if self.stopped {
+            return;
+        }
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let docker = self.docker.clone();
+            let id = self.id.clone();
+            handle.spawn(async move {
+                let _ = docker
+                    .remove_container(
+                        &id,
+                        Some(RemoveContainerOptions {
+                            force: true,
+                            ..Default::default()
+                        }),
+                    )
+                    .await;
+            });
+        }
+    }
+}
+
+async fn wait_until_ready(base_url: &str, timeout: Duration) -> Result<(), VerifyError> {
+    let client = reqwest::Client::new();
+    let deadline = Instant::now() + timeout;
+
+    loop {
+        let probe = client
+            .get(format!("{base_url}/"))
+            .timeout(Duration::from_secs(5))
+            .send()
+            .await;
+        if let Ok(response) = probe {
+            if response.status().is_success() {
+                return Ok(());
+            }
+        }
+
+        if Instant::now() >= deadline {
+            return Err(VerifyError::NotReady(
+                timeout.as_secs(),
+                base_url.to_string(),
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}

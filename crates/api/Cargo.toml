@@ -1,0 +1,17 @@
+[package]
+name = "harness-api"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Axum control plane and live ledger dashboard"
+
+[dependencies]
+axum.workspace = true
+harness-core = { path = "../core" }
+serde_json.workspace = true
+tokio.workspace = true
+tokio-stream.workspace = true
+
+[dev-dependencies]
+reqwest.workspace = true

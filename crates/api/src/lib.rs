@@ -1,0 +1,230 @@
+//! Read-only control plane: a live ledger dashboard backed by the same SQLite
+//! file the orchestrator writes. It never mutates engagement state.
+
+#![forbid(unsafe_code)]
+
+use std::convert::Infallible;
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::extract::State;
+use axum::http::StatusCode;
+use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::{Html, IntoResponse, Response};
+use axum::routing::get;
+use axum::{Json, Router};
+use harness_core::ledger::{AttemptResult, Ledger, LedgerEntry, ProofRecord};
+use serde_json::{json, Value};
+use tokio_stream::{wrappers::IntervalStream, StreamExt};
+
+#[derive(Clone)]
+struct AppState {
+    ledger: Ledger,
+}
+
+/// Build the dashboard router around a ledger handle (file or in-memory).
+pub fn router(ledger: Ledger) -> Router {
+    Router::new()
+        .route("/", get(index))
+        .route("/api/summary", get(summary))
+        .route("/api/ledger", get(entries))
+        .route("/api/proofs", get(proofs))
+        .route("/events", get(events))
+        .with_state(Arc::new(AppState { ledger }))
+}
+
+/// Serve until the process stops. Bind to loopback; this is not hardened for
+/// exposure beyond the operator's machine.
+pub async fn serve(ledger: Ledger, bind: &str) -> std::io::Result<()> {
+    let listener = tokio::net::TcpListener::bind(bind).await?;
+    axum::serve(listener, router(ledger)).await
+}
+
+async fn index() -> Html<&'static str> {
+    Html(INDEX)
+}
+
+async fn summary(State(state): State<Arc<AppState>>) -> Response {
+    let entries = match state.ledger.entries().await {
+        Ok(entries) => entries,
+        Err(err) => return internal(err.to_string()),
+    };
+    let proofs = match state.ledger.proofs().await {
+        Ok(proofs) => proofs,
+        Err(err) => return internal(err.to_string()),
+    };
+
+    let mut tried = 0usize;
+    let mut candidates = 0usize;
+    let mut confirmed = 0usize;
+    let mut discarded = 0usize;
+    let mut tokens = 0u64;
+    for entry in &entries {
+        tokens += entry.cost_tokens;
+        match entry.result {
+            AttemptResult::Tried => tried += 1,
+            AttemptResult::FoundCandidate => candidates += 1,
+            AttemptResult::Confirmed => confirmed += 1,
+            AttemptResult::Discarded => discarded += 1,
+        }
+    }
+
+    let cost_per_confirmed = (confirmed > 0).then(|| tokens as f64 / confirmed as f64);
+    Json(json!({
+        "entries": entries.len(),
+        "tried": tried,
+        "candidates": candidates,
+        "confirmed": confirmed,
+        "discarded": discarded,
+        "tokens": tokens,
+        "cost_per_confirmed": cost_per_confirmed,
+        "proofs": proofs.len(),
+    }))
+    .into_response()
+}
+
+async fn entries(State(state): State<Arc<AppState>>) -> Response {
+    match state.ledger.entries().await {
+        Ok(entries) => {
+            let rows: Vec<Value> = entries.iter().map(entry_json).collect();
+            Json(Value::Array(rows)).into_response()
+        }
+        Err(err) => internal(err.to_string()),
+    }
+}
+
+async fn proofs(State(state): State<Arc<AppState>>) -> Response {
+    match state.ledger.proofs().await {
+        Ok(proofs) => {
+            let rows: Vec<Value> = proofs.iter().map(proof_json).collect();
+            Json(Value::Array(rows)).into_response()
+        }
+        Err(err) => internal(err.to_string()),
+    }
+}
+
+/// Server-sent snapshots, once per second. The page renders the latest one.
+async fn events(
+    State(state): State<Arc<AppState>>,
+) -> Sse<impl tokio_stream::Stream<Item = Result<Event, Infallible>>> {
+    let stream =
+        IntervalStream::new(tokio::time::interval(Duration::from_secs(1))).then(move |_| {
+            let state = state.clone();
+            async move {
+                let entries = state.ledger.entries().await.unwrap_or_default();
+                let proofs = state.ledger.proofs().await.unwrap_or_default();
+                let payload = json!({
+                    "entries": entries.iter().map(entry_json).collect::<Vec<_>>(),
+                    "proofs": proofs.iter().map(proof_json).collect::<Vec<_>>(),
+                });
+                Ok(Event::default().event("snapshot").data(payload.to_string()))
+            }
+        });
+
+    Sse::new(stream).keep_alive(KeepAlive::default())
+}
+
+fn entry_json(entry: &LedgerEntry) -> Value {
+    json!({
+        "id": entry.id,
+        "target": entry.endpoint_or_target,
+        "vuln_class": entry.hypothesis.as_str(),
+        "technique": entry.technique,
+        "agent": entry.agent_id,
+        "result": entry.result.as_str(),
+        "cost_tokens": entry.cost_tokens,
+        "duration_ms": entry.duration_ms,
+        "ts": entry.timestamp.to_rfc3339(),
+    })
+}
+
+fn proof_json(proof: &ProofRecord) -> Value {
+    json!({
+        "ledger_id": proof.ledger_id,
+        "outcome": proof.outcome.as_str(),
+        "kind": proof.kind,
+        "evidence": proof.evidence,
+        "steps": proof.steps,
+        "ts": proof.timestamp.to_rfc3339(),
+    })
+}
+
+fn internal(message: String) -> Response {
+    (StatusCode::INTERNAL_SERVER_ERROR, message).into_response()
+}
+
+const INDEX: &str = r#"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Harness ledger</title>
+<style>
+  :root { color-scheme: dark; }
+  body { font: 14px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; margin: 0; padding: 24px; background: #101418; color: #d7dee8; }
+  h1 { font-size: 18px; margin: 0 0 4px; }
+  h2 { font-size: 14px; text-transform: uppercase; letter-spacing: .08em; color: #8fa8c0; margin: 28px 0 8px; }
+  .sub { color: #7e93a8; margin-bottom: 20px; }
+  .cards { display: flex; gap: 10px; flex-wrap: wrap; }
+  .card { background: #19212a; border: 1px solid #263340; border-radius: 8px; padding: 10px 14px; min-width: 120px; }
+  .card b { display: block; font-size: 20px; color: #f0f6ff; }
+  .card span { color: #8fa8c0; font-size: 11px; text-transform: uppercase; letter-spacing: .06em; }
+  table { width: 100%; border-collapse: collapse; background: #151c24; border: 1px solid #24303d; border-radius: 8px; overflow: hidden; }
+  th, td { text-align: left; padding: 7px 10px; border-bottom: 1px solid #1f2a35; vertical-align: top; }
+  th { color: #8fa8c0; font-weight: 600; font-size: 11px; text-transform: uppercase; letter-spacing: .06em; }
+  .confirmed { color: #6ee7a8; } .discarded { color: #f29b9b; } .candidate { color: #f2d479; } .tried { color: #9fb2c6; }
+  .muted { color: #73879b; }
+  .proof { background: #151c24; border: 1px solid #24303d; border-radius: 8px; padding: 10px 12px; margin: 6px 0; }
+  code { color: #c7d6e6; }
+</style>
+</head>
+<body>
+<h1>Harness ledger</h1>
+<div class="sub">Live from SQLite. Read-only view; scope stays on the operator's machine.</div>
+<div class="cards" id="cards"></div>
+<h2>Ledger</h2>
+<table><thead><tr><th>target</th><th>class</th><th>technique</th><th>result</th><th>tokens</th><th>agent</th></tr></thead><tbody id="ledger"></tbody></table>
+<h2>Proof artifacts</h2><div id="proofs" class="muted">none yet</div>
+<script>
+function esc(value) {
+  return String(value ?? '').replace(/[&<>"']/g, ch => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
+}
+function render(entries, proofs) {
+  const counts = { tried: 0, found_candidate: 0, confirmed: 0, discarded: 0 };
+  let tokens = 0;
+  entries.forEach(e => { counts[e.result] = (counts[e.result] || 0) + 1; tokens += Number(e.cost_tokens || 0); });
+  const perFinding = counts.confirmed ? (tokens / counts.confirmed) : null;
+  const cards = [
+    ['attempts', entries.length],
+    ['candidates', counts.found_candidate],
+    ['confirmed', counts.confirmed],
+    ['discarded', counts.discarded],
+    ['tokens', tokens],
+    ['tokens / confirmed', perFinding === null ? 'n/a' : perFinding.toFixed(1)],
+  ];
+  document.getElementById('cards').innerHTML = cards.map(([label, value]) =>
+    '<div class="card"><b>' + esc(value) + '</b><span>' + esc(label) + '</span></div>').join('');
+  document.getElementById('ledger').innerHTML = entries.slice().reverse().map(e =>
+    '<tr><td>' + esc(e.target) + '</td><td>' + esc(e.vuln_class) + '</td><td>' + esc(e.technique) +
+    '</td><td class="' + esc(e.result) + '">' + esc(e.result) + '</td><td>' + esc(e.cost_tokens) +
+    '</td><td class="muted">' + esc(e.agent) + '</td></tr>').join('');
+  document.getElementById('proofs').innerHTML = proofs.length ? proofs.map(p =>
+    '<div class="proof"><b class="' + esc(p.outcome) + '">' + esc(p.outcome) + '</b> ' +
+    (p.kind ? '<code>' + esc(p.kind) + '</code> ' : '') + esc(p.evidence) +
+    '<div class="muted">' + (p.steps || []).map(esc).join('<br>') + '</div></div>').join('') : 'none yet';
+}
+function refresh() {
+  fetch('/api/ledger').then(r => r.json()).then(entries =>
+    fetch('/api/proofs').then(r => r.json()).then(proofs => render(entries, proofs))).catch(() => {});
+}
+const source = new EventSource('/events');
+source.addEventListener('snapshot', event => {
+  const data = JSON.parse(event.data);
+  render(data.entries, data.proofs);
+});
+source.onerror = () => { source.close(); refresh(); };
+refresh();
+</script>
+</body>
+</html>
+"#;

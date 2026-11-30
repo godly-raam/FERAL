@@ -1,0 +1,12 @@
+[package]
+name = "harness-adapters-mock"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Deterministic mock adapter used to prove the orchestrator loop"
+
+[dependencies]
+async-trait.workspace = true
+harness-core = { path = "../../core" }
+tokio.workspace = true

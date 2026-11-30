@@ -1,0 +1,10 @@
+/target
+/.cloud-attachments
+/.freebuff
+.env
+.env.*
+!.env.example
+state/
+*.db
+*.db-shm
+*.db-wal

@@ -1,0 +1,23 @@
+# PortSwigger Web Security Academy lab template.
+#
+# Labs are hosted publicly; the scope guard refuses active tools outside
+# localhost/Docker, so run the lab through a local proxy/tunnel bound to
+# 127.0.0.1 and put that address here. Never point this at a public host.
+name: portswigger-labs
+description: Template for an authorized local lab instance (replace scope and candidates).
+scope:
+  - http://127.0.0.1:3002
+planner: llm
+max_hypotheses: 5
+max_concurrency: 2
+task_timeout_secs: 300
+tools:
+  - burp
+methodology: methodology/idor-checklist.md
+# Example lab cases only; edit for the specific lab before running.
+candidates:
+  - /my-account?id=wiener
+budget:
+  max_tokens: 200000
+  max_tool_invocations: 10
+ledger: state/benchmark-portswigger.db

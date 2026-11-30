@@ -1,0 +1,50 @@
+# Example engagement. Copy per engagement; keep real scope out of git if needed.
+name = "juice-shop-local"
+
+[scope]
+# Lab targets only for intrusive tools. Public hosts are refused by the scope guard.
+targets = ["http://127.0.0.1:3000"]
+
+[planner]
+# "mock" runs the deterministic baseline planner with no API calls.
+# "llm" calls Claude through tool use and needs HARNESS_LLM_API_KEY in .env.
+backend = "mock"
+max_hypotheses = 5
+# model = "claude-sonnet-5-5" # defaults to the current Claude Sonnet
+
+[agents]
+# At most this many agents invoke tools at the same time.
+max_concurrency = 8
+# Cancel a single tool invocation after this many seconds (real scans are slow).
+task_timeout_secs = 120
+
+[tools]
+# "nuclei" = live CLI scan (active, lab targets only).
+# "burp"   = read proxy history from a loopback reburp bridge (passive).
+enabled = ["mock"]
+
+[budget]
+# Hard caps checked before every step; unset = unlimited. A capped run stops
+# dispatching and reports partial results instead of overspending. Tool
+# invocations are reserved at dispatch and refunded if a step never runs. A
+# token cap runs steps one at a time, because a step's cost is only known when
+# it completes.
+# max_tokens = 250000
+# max_tool_invocations = 40
+
+[methodology]
+# Optional markdown playbook. When `file` is set the planner ingests it,
+# embeds it locally and plans from the top-k retrieved techniques only.
+# file = "methodology/idor-checklist.md"
+path = "state/methodology.db"
+top_k = 5
+
+[verify]
+# Every candidate is replayed against a fresh container on a random loopback
+# port, then the container is removed.
+image = "bkimminich/juice-shop:latest"
+port = 3000
+startup_timeout_secs = 120
+
+[ledger]
+path = "state/juice-shop-local.db"

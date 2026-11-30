@@ -1,0 +1,22 @@
+# Local Juice Shop benchmark. Requires the image locally and a free Docker daemon.
+# `candidates` are known lab cases replayed in a disposable container:
+#   - /rest/basket/7   known IDOR (true positive)
+#   - /api/Products/1  public catalog (noisy false positive)
+name: juice-shop-local
+description: Nuclei scan plus independent replay of a known IDOR and a known false positive.
+image: bkimminich/juice-shop:latest
+scope:
+  - http://127.0.0.1:3000
+planner: mock
+max_hypotheses: 1
+max_concurrency: 1
+task_timeout_secs: 420
+tools:
+  - nuclei
+candidates:
+  - /rest/basket/7
+  - /api/Products/1
+budget:
+  max_tokens: 250000
+  max_tool_invocations: 5
+ledger: state/benchmark-juice-shop.db

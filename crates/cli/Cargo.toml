@@ -1,0 +1,28 @@
+[package]
+name = "harness-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Clap entrypoint for the AI security harness"
+
+[[bin]]
+name = "harness"
+path = "src/main.rs"
+
+[dependencies]
+chrono.workspace = true
+clap.workspace = true
+dotenvy.workspace = true
+harness-api = { path = "../api" }
+harness-adapters-burp = { path = "../adapters/burp" }
+harness-adapters-mock = { path = "../adapters/mock" }
+harness-adapters-nuclei = { path = "../adapters/nuclei" }
+harness-core = { path = "../core" }
+harness-rag = { path = "../rag" }
+harness-verify = { path = "../verify" }
+serde.workspace = true
+serde_yaml.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
