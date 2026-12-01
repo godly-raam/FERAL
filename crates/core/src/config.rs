@@ -107,6 +107,15 @@ pub struct VerifyConfig {
     /// Sample binary path inside `crash_image`.
     #[serde(default)]
     pub crash_binary: Option<String>,
+    /// Runtime image for code-vulnerability reproductions (for example
+    /// `python:3.12-slim`). When set, the semgrep/code-vuln verifier is
+    /// registered for findings that carry a semgrep rule id.
+    #[serde(default)]
+    pub code_image: Option<String>,
+    /// Host directory holding the analysed source tree. Reproductions run on a
+    /// copy of it; defaults to the working directory.
+    #[serde(default)]
+    pub code_root: Option<String>,
 }
 
 impl Default for VerifyConfig {
@@ -117,6 +126,8 @@ impl Default for VerifyConfig {
             startup_timeout_secs: 120,
             crash_image: None,
             crash_binary: None,
+            code_image: None,
+            code_root: None,
         }
     }
 }
@@ -239,6 +250,26 @@ impl EngagementConfig {
                     "verify.crash_binary is set but empty".to_string(),
                 ));
             }
+        }
+        if self
+            .verify
+            .code_image
+            .as_deref()
+            .is_some_and(|image| image.trim().is_empty())
+        {
+            return Err(HarnessError::Config(
+                "verify.code_image is set but empty".to_string(),
+            ));
+        }
+        if self
+            .verify
+            .code_root
+            .as_deref()
+            .is_some_and(|root| root.trim().is_empty())
+        {
+            return Err(HarnessError::Config(
+                "verify.code_root is set but empty".to_string(),
+            ));
         }
         if self.ledger.path.as_os_str().is_empty() {
             return Err(HarnessError::Config("ledger.path is empty".to_string()));

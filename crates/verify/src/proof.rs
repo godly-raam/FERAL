@@ -14,6 +14,9 @@ pub enum ProofKind {
     AuthBypass,
     Callback,
     CodeExec,
+    /// A source-level flaw reproduced by a generated program that stops firing
+    /// after the proposed fix.
+    CodeVuln,
 }
 
 impl ProofKind {
@@ -23,6 +26,7 @@ impl ProofKind {
             ProofKind::AuthBypass => "auth_bypass",
             ProofKind::Callback => "callback",
             ProofKind::CodeExec => "code_exec",
+            ProofKind::CodeVuln => "code_vuln",
         }
     }
 }

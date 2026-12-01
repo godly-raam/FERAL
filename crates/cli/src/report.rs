@@ -261,6 +261,10 @@ pub fn severity_for(class: VulnClass, proof_kind: Option<&str>) -> (&'static str
         (_, Some("data_leak")) | (VulnClass::Idor, _) => {
             ("High", "one account can read another account's data")
         }
+        (_, Some("code_vuln")) => (
+            "High",
+            "a source-level flaw is reproduced by a generated program",
+        ),
         (_, Some("callback")) | (VulnClass::Ssrf, _) => (
             "Medium",
             "the target makes server-side requests to attacker-chosen destinations",

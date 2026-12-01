@@ -1,0 +1,13 @@
+rules:
+  - id: harness.python.command-injection-shell-true
+    languages: [python]
+    message: Attacker-controlled string reaches subprocess with shell=True.
+    severity: ERROR
+    metadata:
+      category: security
+      vulnerability_class: [Command Injection]
+      cwe: ["CWE-78: Improper Neutralization of Special Elements used in an OS Command"]
+      confidence: HIGH
+    patterns:
+      - pattern: subprocess.run($CMD, shell=True)
+    fix: subprocess.run($CMD.split(), shell=False)

@@ -658,6 +658,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "harness-adapters-semgrep"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "harness-core",
+ "serde_json",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "harness-api"
 version = "0.1.0"
 dependencies = [
@@ -680,6 +691,7 @@ dependencies = [
  "harness-adapters-mock",
  "harness-adapters-nuclei",
  "harness-adapters-radare2",
+ "harness-adapters-semgrep",
  "harness-api",
  "harness-core",
  "harness-rag",
@@ -728,6 +740,7 @@ dependencies = [
  "async-trait",
  "axum",
  "bollard",
+ "harness-adapters-semgrep",
  "harness-core",
  "reqwest",
  "serde_json",

@@ -1,0 +1,22 @@
+{
+  "probes": {
+    "harness.python.command-injection-shell-true": {
+      "kind": "call",
+      "callable": "run_report",
+      "payload": "printf harness-proof > /tmp/harness-code-proof",
+      "marker": "/tmp/harness-code-proof",
+      "fix": {
+        "find": "subprocess.run(command, shell=True)",
+        "replace": "subprocess.run(command.split(), shell=False)"
+      }
+    },
+    "harness.python.hardcoded-api-token": {
+      "kind": "constant",
+      "symbol": "API_TOKEN",
+      "fix": {
+        "find": "API_TOKEN = \"sk_live_9f8b7c6d5e4f3a2b1c0d\"",
+        "replace": "API_TOKEN = os.environ.get(\"API_TOKEN\", \"\")"
+      }
+    }
+  }
+}

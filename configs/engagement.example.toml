@@ -22,6 +22,7 @@ task_timeout_secs = 120
 # "nuclei"  = live CLI scan (active, lab targets only).
 # "burp"    = read proxy history from a loopback reburp bridge (passive).
 # "radare2" = static analysis of a target binary (passive).
+# "semgrep" = static analysis of a source tree (passive; needs semgrep installed).
 enabled = ["mock"]
 
 [budget]
@@ -50,6 +51,11 @@ startup_timeout_secs = 120
 # verifier. Without it, binary candidates are skipped rather than confirmed.
 # crash_image = "harness-crash-lab:v1"
 # crash_binary = "/vuln"
+#
+# Optional: runtime image for semgrep/code-vuln reproductions. Without it,
+# `harness code` findings stay pending instead of being confirmed.
+# code_image = "python:3.12-slim"
+# code_root = "crates/verify/tests/fixtures/semgrep_lab"
 
 [ledger]
 path = "state/juice-shop-local.db"

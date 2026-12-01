@@ -9,6 +9,19 @@ proof artifact.
 Built for lab and localhost targets only. The scope guard refuses active tools
 on anything that is not loopback/Docker.
 
+## Status at a glance
+
+- **Live-verified here:** IDOR, SSRF callback, auth bypass and code execution
+  verifiers against Juice Shop and the bundled lab images; the ASan crash
+  verifier and the semgrep/code-vuln verifier against their fixtures; chains
+  against Juice Shop; the dashboard's false-positive metric.
+- **Deferred, not live-run:** the Claude planner and Claude chain reasoner. They
+  are covered by request/parse tests only, because no `HARNESS_LLM_API_KEY` is
+  available in this environment. Everything else works with the deterministic
+  rule-based planner and needs no API key.
+- **Deferred, not implemented:** a browser-driving adapter (headless Chromium is
+  installed but nothing drives it yet).
+
 ## Architecture
 
 ```
@@ -29,7 +42,7 @@ on anything that is not loopback/Docker.
              ┌─────────────────┐      ┌──────────────────┐
              │ SecurityTool     │      │ ledger (SQLite)  │
              │ nuclei · burp    │─────▶│ attempts         │
-             │ mock · …         │      │ proofs           │
+             │ radare2·semgrep  │      │ proofs           │
              └─────────────────┘      └────────┬─────────┘
                                                ▼
                                     ┌──────────────────────┐
@@ -66,8 +79,11 @@ on anything that is not loopback/Docker.
   discards correctly protected endpoints with the expected-vs-actual status. The
   code-exec verifier splices shell payloads into the candidate parameter and
   confirms only when the isolated target executes one and calls back with this
-  run's token. Verdicts carry a `data_leak`, `callback`, `auth_bypass` or
-  `code_exec` proof artifact.
+  run's token. The semgrep/code-vuln verifier generates a reproduction program,
+  runs it in a networkless container against the vulnerable source and again
+  after applying the proposed fix, and confirms only when the effect is present
+  in the first run and absent in the second. Verdicts carry a `data_leak`,
+  `callback`, `auth_bypass`, `code_exec` or `code_vuln` proof artifact.
 - **Chains are graphs of verified steps.** A second pass over confirmed rows
   proposes escalations (a privileged listing exposing object ids, a URL sink
   exposing internal services). Each proposal is written back as a
@@ -112,6 +128,17 @@ cargo run -q -- engage  --config configs/engagement.example.toml
 cargo run -q -- verify  --config configs/engagement.example.toml
 ```
 
+Static source scan: semgrep turns each hit into its own ledger row, and
+`verify` replays it with a generated reproduction (see
+[Code scanning](#code-scanning-semgrep) for the required settings):
+
+```bash
+cargo run -q -- code   --config configs/engagement.example.toml \
+  --target crates/verify/tests/fixtures/semgrep_lab \
+  --rules  crates/verify/tests/fixtures/semgrep_lab/rules
+cargo run -q -- verify --config configs/engagement.example.toml
+```
+
 Second planning pass: propose multi-step chains from the confirmed findings, then
 replay each proposed step through its own verifier:
 
@@ -149,6 +176,92 @@ Budget caps and adapter allowlists can be set in the config file
 cargo run -q -- engage --config configs/engagement.example.toml \
   --tools nuclei --budget-invocations 20 --budget-tokens 250000
 ```
+
+## Verifiers
+
+Every row in the ledger is replayed by the verifier registered for its class.
+A verifier only produces a proof artifact; if it cannot, the row is either
+discarded with the reason it found or left pending.
+
+| verifier | class | what it requires before confirming | proof kind |
+|---|---|---|---|
+| IDOR | `idor` | two throwaway accounts registered, a cross-account read, plus an own-object and a missing-object control | `data_leak` |
+| Callback | `ssrf` | a host listener, a per-run token, the target fetching that exact token, and an unsent control token that never arrives | `callback` |
+| Auth bypass | `auth_bypass` | the anonymous control is denied first, then a customer session is served another account's data (horizontal) or privileged records (vertical) | `auth_bypass` |
+| Code execution | `rce` | a shell payload spliced into a parameter executes and calls back with this run's token; the run fails if the token is never sent | `code_exec` |
+| Crash (binary) | `rce` (`<binary>:import/…`) | the sample re-run under AddressSanitizer exits non-zero *and* prints a sanitizer signature, for one bounded input | `code_exec` |
+| Code vuln (semgrep) | any class on a semgrep row | the generated reproduction shows the flaw against the source tree and stops showing it after the proposed fix is applied | `code_vuln` |
+
+A status code or a scanner match alone never confirms anything; only the proof
+artifact written by `crates/verify` does.
+
+## Chains
+
+A chain is a graph of independently verified rows, not a narrative. Every
+ledger row has an optional `chain_id`. The `chain` pass reads confirmed rows,
+proposes escalations (a privileged listing that exposes object ids, a URL sink
+that exposes internal services), writes each proposal back as a
+`found_candidate` carrying the shared `chain_id`, and links the parent rows to
+that id. Each proposed step must then survive `verify` on its own; a chain in the
+report shows which steps were confirmed, which were discarded, and why. Chain
+reasoning is rule-based by default and uses Claude only when
+`planner.backend = "llm"`.
+
+## Live false-positive rate
+
+The dashboard (`serve`) shows a `false_positive_rate` metric over verified rows
+only: `discarded / (confirmed + discarded)`. Pending `found_candidate` rows never
+count, so a run in progress cannot look clean or dirty because of work that has
+not been replayed yet. The same number is in the report as `verification
+false-positive rate`.
+
+## Running the crash verifier
+
+The binary/RE path needs a sanitizer-instrumented image and the sample path
+inside it:
+
+```bash
+docker build -q -t harness-crash-lab:v1 crates/verify/tests/fixtures/crash_lab
+```
+
+```toml
+[verify]
+crash_image = "harness-crash-lab:v1"   # without it, binary candidates are skipped
+crash_binary = "/vuln"                 # path of the sample inside that image
+```
+
+`radare2` produces the candidates (`tools.enabled = ["radare2"]` with a binary
+path as scope target); the verifier re-runs the sample with a bounded input set
+in `--network none` and confirms only on a non-zero exit plus an AddressSanitizer
+signature.
+
+### Code scanning (semgrep)
+
+```bash
+# install once
+pipx install semgrep
+
+cargo run -q -- code --config configs/engagement.example.toml \
+  --target ./some/source/tree --rules auto
+```
+
+Every result becomes a ledger row located at `<file>:<line>#semgrep:<rule id>`.
+Verification needs the runtime image and the code root:
+
+```toml
+[verify]
+code_image = "python:3.12-slim"   # interpreter that runs the reproduction
+code_root  = "./some/source/tree"
+```
+
+The reproduction recipe (`<code_root>/.harness/probes.json`) is written by the
+tester and keyed by rule id. It names the callable to drive and the payload (or
+the constant to measure) plus the proposed fix as a `find`/`replace` pair; the
+verifier generates the script, runs it in a networkless container on a copy of
+the tree, and then re-runs it with the fix applied. No recipe, or no fix, means
+no proof: the row stays pending. semgrep's own default `.semgrepignore` skips
+`test/`, `vendor/` and similar trees, so point `--target` at the source root; a
+scan that reads zero files is an error, never an empty success.
 
 ## Benchmarks
 
@@ -208,20 +321,24 @@ a local port before running it.
 
 ## Status / limitations
 
-- Verification implements five live verifiers: IDOR replay, out-of-band SSRF
+- Verification implements six live verifiers: IDOR replay, out-of-band SSRF
   callbacks, auth bypass (anonymous control plus two customer sessions), code
-  execution (injected shell payload plus callback listener) and a binary crash
-  verifier (sample re-run under AddressSanitizer in a networkless container). The
-  callback verifier drives Juice Shop's multipart `/profile/image/url` sink (and
-  generic URL parameters for other targets); the code-exec verifier confirms
-  against the deliberately vulnerable `tests/fixtures/cmd_lab` image and discards
-  its sanitised route; the crash verifier confirms on `tests/fixtures/crash_lab`
-  and discards the bounded equivalent. Classes without a verifier (for example
-  XSS) are skipped, not confirmed.
+  execution (injected shell payload plus callback listener), a binary crash
+  verifier (sample re-run under AddressSanitizer in a networkless container) and
+  a semgrep/code-vuln verifier (generated reproduction plus fix differential).
+  The callback verifier drives Juice Shop's multipart `/profile/image/url` sink
+  (and generic URL parameters for other targets); the code-exec verifier
+  confirms against the deliberately vulnerable `tests/fixtures/cmd_lab` image and
+  discards its sanitised route; the crash verifier confirms on
+  `tests/fixtures/crash_lab` and discards the bounded equivalent; the code-vuln
+  verifier confirms a shell injection and a hardcoded token on
+  `tests/fixtures/semgrep_lab` and discards a hit whose payload is ignored.
+  Classes without a verifier (for example XSS) are skipped, not confirmed.
 - Chain reasoning is rule-based by default and Claude-backed when
-  `planner.backend = "llm"`. The LLM planner and LLM chain reasoner are covered
-  by request/parse tests only; they have not been run against a live key in this
-  environment.
+  `planner.backend = "llm"`. **The LLM planner and LLM chain reasoner have never
+  been run live here**: no `HARNESS_LLM_API_KEY` was available, so they are
+  covered by request/parse tests only. Treat every LLM-driven number as
+  unmeasured until you run it with your own key.
 - The report is a standalone markdown pentest export: scope, method, chains,
   severity-grouped findings with reproduction steps, and the cost / FP summary.
   The dashboard additionally shows a live false-positive rate over verified
@@ -229,8 +346,12 @@ a local port before running it.
 - The Burp adapter reads proxy history through a loopback bridge; Burp Community
   has no scanner/REST API, so live Burp scanning needs Burp Professional.
 - Adapter coverage is nuclei, burp (proxy history), radare2 (static binary
-  analysis) and mock. semgrep, ghidra and ffuf/sqlmap/nmap are not implemented;
-  `semgrep` is also not installed on this machine.
+  analysis), semgrep (static source analysis) and mock. Ghidra and
+  ffuf/sqlmap/nmap are not implemented. `semgrep` is an external dependency
+  (`pipx install semgrep`); the adapter fails loudly when it is missing.
+- Code-vuln reproduction recipes are per rule and per project
+  (`.harness/probes.json`); the verifier does not invent a call graph, so an
+  unmapped rule leaves its row pending rather than guessing.
 - The Tier 3 autonomous-browser step is not implemented (headless Chromium is
   installed, but no adapter drives it).
 - The dashboard is read-only and intended for loopback use; it is not hardened

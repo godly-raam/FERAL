@@ -11,6 +11,7 @@ use harness_adapters_burp::BurpTool;
 use harness_adapters_mock::MockTool;
 use harness_adapters_nuclei::NucleiTool;
 use harness_adapters_radare2::Radare2Tool;
+use harness_adapters_semgrep::SemgrepTool;
 use harness_core::chain::{ChainReasoner, ClaudeChainReasoner, RuleChainReasoner};
 use harness_core::config::{self, EngagementConfig, PlannerKind};
 use harness_core::ledger::{AttemptResult, Ledger, LedgerEntry, ProofRecord};
@@ -19,12 +20,12 @@ use harness_core::orchestrator::{
 };
 use harness_core::planner::{ClaudePlanner, DEFAULT_CLAUDE_MODEL};
 use harness_core::scope::Scope;
-use harness_core::tool::{Finding, VulnClass};
+use harness_core::tool::{Finding, SecurityTool, ToolTask, VulnClass};
 use harness_core::HarnessError;
 use harness_rag::{MethodologyPlanner, MethodologyStore};
 use harness_verify::{
-    AuthBypassVerifier, CallbackVerifier, Candidate, CodeExecVerifier, CrashVerifier, IdorVerifier,
-    Sandbox, Verdict, VerificationEngine,
+    AuthBypassVerifier, CallbackVerifier, Candidate, CodeExecVerifier, CodeVulnVerifier,
+    CrashVerifier, IdorVerifier, Sandbox, Verdict, VerificationEngine,
 };
 use tracing_subscriber::EnvFilter;
 
@@ -58,6 +59,17 @@ enum Command {
     Verify {
         #[arg(long, default_value = "configs/engagement.example.toml")]
         config: PathBuf,
+    },
+    /// Scan a source tree with semgrep and queue each hit for code verification
+    Code {
+        #[arg(long, default_value = "configs/engagement.example.toml")]
+        config: PathBuf,
+        /// Source tree to scan; defaults to the first scope target
+        #[arg(long)]
+        target: Option<PathBuf>,
+        /// semgrep rule config: "auto" (registry) or a local file/directory
+        #[arg(long, default_value = "auto")]
+        rules: String,
     },
     /// Second planning pass: propose multi-step chains from confirmed findings
     Chain {
@@ -139,6 +151,11 @@ async fn run() -> Result<(), HarnessError> {
             stats.report();
             Ok(())
         }
+        Command::Code {
+            config,
+            target,
+            rules,
+        } => code_scan(&config, target.as_deref(), &rules).await,
         Command::Chain { config } => chain_pass(&config).await,
         Command::Serve { config, bind } => serve(&config, &bind).await,
         Command::Report { config, out } => write_report(&config, out.as_deref()).await,
@@ -252,7 +269,24 @@ pub(crate) async fn verify_config(config: &EngagementConfig) -> Result<VerifySta
     )
     .await
     .map_err(|err| HarnessError::Config(format!("verification sandbox unavailable: {err}")))?;
-    let mut engine = VerificationEngine::new(sandbox, Box::new(IdorVerifier::new()))
+    // The code-vuln verifier goes first: its candidates carry a semgrep rule id
+    // and must not be claimed by another class verifier.
+    let engine = match &config.verify.code_image {
+        Some(image) => {
+            let root = config
+                .verify
+                .code_root
+                .clone()
+                .unwrap_or_else(|| ".".to_string());
+            VerificationEngine::new(
+                sandbox,
+                Box::new(CodeVulnVerifier::new(image.clone(), root)),
+            )
+            .with_verifier(Box::new(IdorVerifier::new()))
+        }
+        None => VerificationEngine::new(sandbox, Box::new(IdorVerifier::new())),
+    };
+    let mut engine = engine
         .with_verifier(Box::new(CallbackVerifier::new()))
         .with_verifier(Box::new(AuthBypassVerifier::new()));
     if let Some(image) = &config.verify.crash_image {
@@ -310,7 +344,7 @@ pub(crate) async fn verify_config(config: &EngagementConfig) -> Result<VerifySta
             Ok(None) => {
                 stats.skipped += 1;
                 eprintln!(
-                    "skipped {}: no verifier for class {}",
+                    "skipped {}: no verifier or reproduction recipe for class {}",
                     candidate.location, candidate.class
                 );
             }
@@ -321,6 +355,84 @@ pub(crate) async fn verify_config(config: &EngagementConfig) -> Result<VerifySta
         }
     }
     Ok(stats)
+}
+
+/// Static source scan. Each semgrep hit becomes its own ledger row, because
+/// verification is per finding (file, line and rule id), not per scan.
+async fn code_scan(
+    config_path: &Path,
+    target: Option<&Path>,
+    rules: &str,
+) -> Result<(), HarnessError> {
+    let config = EngagementConfig::load(config_path)?;
+    let target = match target {
+        Some(path) => path.to_path_buf(),
+        None => config
+            .scope
+            .targets
+            .first()
+            .map(PathBuf::from)
+            .ok_or_else(|| {
+                HarnessError::Config(
+                    "scope.targets is empty: pass --target with a source tree".to_string(),
+                )
+            })?,
+    };
+    if !target.exists() {
+        return Err(HarnessError::Config(format!(
+            "code target '{}' does not exist",
+            target.display()
+        )));
+    }
+
+    let tool = SemgrepTool::new().with_config(rules);
+    let output = tool
+        .invoke(ToolTask::new(
+            target.to_string_lossy().to_string(),
+            VulnClass::Other,
+            "semgrep static source analysis",
+        ))
+        .await
+        .map_err(|err| HarnessError::Config(format!("semgrep scan failed: {err}")))?;
+
+    let ledger = Ledger::open(&config.ledger.path).await?;
+    let mut queued = 0usize;
+    for finding in &output.findings {
+        if ledger
+            .already_tried(&finding.location, finding.vuln_class)
+            .await?
+        {
+            println!(
+                "skip {} {}: already attempted",
+                finding.vuln_class, finding.location
+            );
+            continue;
+        }
+        ledger
+            .record(
+                &LedgerEntry::new(
+                    finding.location.clone(),
+                    finding.vuln_class,
+                    format!("semgrep: {}", finding.evidence),
+                    "semgrep",
+                    AttemptResult::FoundCandidate,
+                    0,
+                )
+                .with_duration(0),
+            )
+            .await?;
+        queued += 1;
+        println!(
+            "queued [{}] {} -- {}",
+            finding.vuln_class, finding.location, finding.evidence
+        );
+    }
+
+    println!(
+        "\nsemgrep findings queued: {queued} from {}; run `verify` to replay each with a generated reproduction",
+        target.display()
+    );
+    Ok(())
 }
 
 /// Second pass over confirmed rows: propose steps that were not reachable
@@ -458,9 +570,11 @@ fn build_registry(enabled: &[String]) -> Result<ToolRegistry, HarnessError> {
             "burp" => registry.register(Arc::new(BurpTool::new())),
             // Static binary analysis: reads the sample, never executes it.
             "radare2" => registry.register(Arc::new(Radare2Tool::new())),
+            // Static source analysis: `--config auto`, passive, path targets.
+            "semgrep" => registry.register(Arc::new(SemgrepTool::new())),
             other => {
                 return Err(HarnessError::Config(format!(
-                    "tool adapter '{other}' is not implemented yet (ffuf, sqlmap, nmap, semgrep and ghidra are not wired up)"
+                    "tool adapter '{other}' is not implemented yet (ffuf, sqlmap, nmap and ghidra are not wired up)"
                 )))
             }
         }
