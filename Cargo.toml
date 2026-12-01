@@ -6,6 +6,7 @@ members = [
     "crates/adapters/mock",
     "crates/adapters/nuclei",
     "crates/adapters/burp",
+    "crates/adapters/radare2",
     "crates/verify",
     "crates/rag",
     "crates/api",

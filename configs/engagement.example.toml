@@ -19,8 +19,9 @@ max_concurrency = 8
 task_timeout_secs = 120
 
 [tools]
-# "nuclei" = live CLI scan (active, lab targets only).
-# "burp"   = read proxy history from a loopback reburp bridge (passive).
+# "nuclei"  = live CLI scan (active, lab targets only).
+# "burp"    = read proxy history from a loopback reburp bridge (passive).
+# "radare2" = static analysis of a target binary (passive).
 enabled = ["mock"]
 
 [budget]
@@ -45,6 +46,10 @@ top_k = 5
 image = "bkimminich/juice-shop:latest"
 port = 3000
 startup_timeout_secs = 120
+# Optional: sanitizer-instrumented sample image for the binary/RE crash
+# verifier. Without it, binary candidates are skipped rather than confirmed.
+# crash_image = "harness-crash-lab:v1"
+# crash_binary = "/vuln"
 
 [ledger]
 path = "state/juice-shop-local.db"

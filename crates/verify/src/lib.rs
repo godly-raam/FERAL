@@ -4,7 +4,10 @@
 
 #![forbid(unsafe_code)]
 
+pub mod auth_bypass;
 pub mod callback;
+pub mod code_exec;
+pub mod crash;
 pub mod engine;
 pub mod error;
 pub mod idor;
@@ -12,7 +15,10 @@ pub(crate) mod juice;
 pub mod proof;
 pub mod sandbox;
 
+pub use auth_bypass::AuthBypassVerifier;
 pub use callback::CallbackVerifier;
+pub use code_exec::CodeExecVerifier;
+pub use crash::CrashVerifier;
 pub use engine::{Candidate, TargetContext, VerificationEngine, Verifier};
 pub use error::VerifyError;
 pub use idor::IdorVerifier;

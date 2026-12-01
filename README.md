@@ -59,9 +59,21 @@ on anything that is not loopback/Docker.
   own-object and a missing-object control; a 200 alone never confirms. The
   callback verifier starts a host listener, mints a per-run token, drives the
   target's URL sink, and confirms only when the target fetches that exact token
-  (with an unsent control token checked too). Verdicts carry a `data_leak` or
-  `callback` proof artifact; auth-bypass and code-exec kinds exist but have no
-  verifier yet.
+  (with an unsent control token checked too). The auth-bypass verifier compares
+  no session, a plain customer session and a second account: it confirms only
+  when the anonymous control is denied yet the customer session is served another
+  account's data (horizontal) or privileged account records (vertical), and
+  discards correctly protected endpoints with the expected-vs-actual status. The
+  code-exec verifier splices shell payloads into the candidate parameter and
+  confirms only when the isolated target executes one and calls back with this
+  run's token. Verdicts carry a `data_leak`, `callback`, `auth_bypass` or
+  `code_exec` proof artifact.
+- **Chains are graphs of verified steps.** A second pass over confirmed rows
+  proposes escalations (a privileged listing exposing object ids, a URL sink
+  exposing internal services). Each proposal is written back as a
+  `found_candidate` with a shared `chain_id` and must survive its own verifier;
+  the report renders the sequence, never a narrative. `chain` runs the pass with
+  the rule reasoner, or Claude when the planner is `llm`.
 - **Bounded context.** `crates/rag` chunks markdown playbooks, embeds them with
   a deterministic local hashing embedder (no API key), and retrieves top-k.
   A 3.5 MB playbook and a 1 KB playbook inject the same bounded slice
@@ -98,6 +110,15 @@ Run an engagement, then independently verify every candidate:
 ```bash
 cargo run -q -- engage  --config configs/engagement.example.toml
 cargo run -q -- verify  --config configs/engagement.example.toml
+```
+
+Second planning pass: propose multi-step chains from the confirmed findings, then
+replay each proposed step through its own verifier:
+
+```bash
+cargo run -q -- chain   --config configs/engagement.example.toml
+cargo run -q -- verify  --config configs/engagement.example.toml
+cargo run -q -- report  --config configs/engagement.example.toml
 ```
 
 Plan from a methodology playbook instead of the baseline planner:
@@ -187,13 +208,30 @@ a local port before running it.
 
 ## Status / limitations
 
-- Verification implements the IDOR replay and out-of-band SSRF callbacks. The
+- Verification implements five live verifiers: IDOR replay, out-of-band SSRF
+  callbacks, auth bypass (anonymous control plus two customer sessions), code
+  execution (injected shell payload plus callback listener) and a binary crash
+  verifier (sample re-run under AddressSanitizer in a networkless container). The
   callback verifier drives Juice Shop's multipart `/profile/image/url` sink (and
-  generic URL parameters for other targets); auth-bypass and code-exec proof
-  kinds have no verifier yet, so those candidates are skipped, not confirmed.
+  generic URL parameters for other targets); the code-exec verifier confirms
+  against the deliberately vulnerable `tests/fixtures/cmd_lab` image and discards
+  its sanitised route; the crash verifier confirms on `tests/fixtures/crash_lab`
+  and discards the bounded equivalent. Classes without a verifier (for example
+  XSS) are skipped, not confirmed.
+- Chain reasoning is rule-based by default and Claude-backed when
+  `planner.backend = "llm"`. The LLM planner and LLM chain reasoner are covered
+  by request/parse tests only; they have not been run against a live key in this
+  environment.
+- The report is a standalone markdown pentest export: scope, method, chains,
+  severity-grouped findings with reproduction steps, and the cost / FP summary.
+  The dashboard additionally shows a live false-positive rate over verified
+  candidates (pending candidates never count).
 - The Burp adapter reads proxy history through a loopback bridge; Burp Community
   has no scanner/REST API, so live Burp scanning needs Burp Professional.
-- Benchmark adapter coverage is nuclei + mock today; ffuf, sqlmap, nmap, semgrep
-  and ghidra are not implemented.
+- Adapter coverage is nuclei, burp (proxy history), radare2 (static binary
+  analysis) and mock. semgrep, ghidra and ffuf/sqlmap/nmap are not implemented;
+  `semgrep` is also not installed on this machine.
+- The Tier 3 autonomous-browser step is not implemented (headless Chromium is
+  installed, but no adapter drives it).
 - The dashboard is read-only and intended for loopback use; it is not hardened
   for multi-user or internet exposure.

@@ -100,6 +100,13 @@ pub struct VerifyConfig {
     /// Container port the target listens on.
     pub port: u16,
     pub startup_timeout_secs: u64,
+    /// Image holding a sanitizer-instrumented sample binary. When set, the
+    /// crash verifier is registered for the binary/RE class.
+    #[serde(default)]
+    pub crash_image: Option<String>,
+    /// Sample binary path inside `crash_image`.
+    #[serde(default)]
+    pub crash_binary: Option<String>,
 }
 
 impl Default for VerifyConfig {
@@ -108,6 +115,8 @@ impl Default for VerifyConfig {
             image: "bkimminich/juice-shop:latest".to_string(),
             port: 3000,
             startup_timeout_secs: 120,
+            crash_image: None,
+            crash_binary: None,
         }
     }
 }
@@ -212,6 +221,24 @@ impl EngagementConfig {
             return Err(HarnessError::Config(
                 "verify.startup_timeout_secs must be at least 1".to_string(),
             ));
+        }
+        if let Some(image) = &self.verify.crash_image {
+            if image.trim().is_empty() {
+                return Err(HarnessError::Config(
+                    "verify.crash_image is set but empty".to_string(),
+                ));
+            }
+            if self
+                .verify
+                .crash_binary
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(str::is_empty)
+            {
+                return Err(HarnessError::Config(
+                    "verify.crash_binary is set but empty".to_string(),
+                ));
+            }
         }
         if self.ledger.path.as_os_str().is_empty() {
             return Err(HarnessError::Config("ledger.path is empty".to_string()));

@@ -29,6 +29,7 @@ const SCHEMA: &[&str] = &[
         result      TEXT NOT NULL,
         cost_tokens INTEGER NOT NULL,
         duration_ms INTEGER NOT NULL DEFAULT 0,
+        chain_id    TEXT,
         ts          TEXT NOT NULL
     )",
     "CREATE INDEX IF NOT EXISTS idx_ledger_target_class ON ledger (target, vuln_class)",
@@ -92,6 +93,9 @@ pub struct LedgerEntry {
     pub cost_tokens: u64,
     /// Wall-clock time the adapter invocation took; 0 for seeded rows.
     pub duration_ms: u64,
+    /// Links this row to the other verified steps of one attack path. A chain
+    /// is a sequence of independently verified rows, never a single narrative.
+    pub chain_id: Option<String>,
     pub timestamp: DateTime<Utc>,
 }
 
@@ -113,12 +117,18 @@ impl LedgerEntry {
             result,
             cost_tokens,
             duration_ms: 0,
+            chain_id: None,
             timestamp: Utc::now(),
         }
     }
 
     pub fn with_duration(mut self, duration_ms: u64) -> Self {
         self.duration_ms = duration_ms;
+        self
+    }
+
+    pub fn with_chain(mut self, chain_id: impl Into<String>) -> Self {
+        self.chain_id = Some(chain_id.into());
         self
     }
 }
@@ -214,6 +224,18 @@ impl Ledger {
                 .execute(&self.pool)
                 .await?;
         }
+        // Chained findings arrived with multi-step reasoning; older ledgers get
+        // the linking column in place.
+        let has_chain: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM pragma_table_info('ledger') WHERE name = 'chain_id'",
+        )
+        .fetch_one(&self.pool)
+        .await?;
+        if has_chain == 0 {
+            sqlx::query("ALTER TABLE ledger ADD COLUMN chain_id TEXT")
+                .execute(&self.pool)
+                .await?;
+        }
         Ok(())
     }
 
@@ -233,8 +255,8 @@ impl Ledger {
 
     pub async fn record(&self, entry: &LedgerEntry) -> Result<(), HarnessError> {
         sqlx::query(
-            "INSERT INTO ledger (id, target, vuln_class, technique, agent_id, result, cost_tokens, duration_ms, ts)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO ledger (id, target, vuln_class, technique, agent_id, result, cost_tokens, duration_ms, chain_id, ts)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(entry.id.to_string())
         .bind(&entry.endpoint_or_target)
@@ -244,6 +266,7 @@ impl Ledger {
         .bind(entry.result.as_str())
         .bind(entry.cost_tokens as i64)
         .bind(entry.duration_ms as i64)
+        .bind(entry.chain_id.as_deref())
         .bind(entry.timestamp.to_rfc3339())
         .execute(&self.pool)
         .await?;
@@ -252,7 +275,7 @@ impl Ledger {
 
     pub async fn entries(&self) -> Result<Vec<LedgerEntry>, HarnessError> {
         let rows = sqlx::query(
-            "SELECT id, target, vuln_class, technique, agent_id, result, cost_tokens, duration_ms, ts
+            "SELECT id, target, vuln_class, technique, agent_id, result, cost_tokens, duration_ms, chain_id, ts
              FROM ledger ORDER BY ts ASC, rowid ASC",
         )
         .fetch_all(&self.pool)
@@ -263,7 +286,7 @@ impl Ledger {
     /// Rows waiting for independent verification.
     pub async fn candidates(&self) -> Result<Vec<LedgerEntry>, HarnessError> {
         let rows = sqlx::query(
-            "SELECT id, target, vuln_class, technique, agent_id, result, cost_tokens, duration_ms, ts
+            "SELECT id, target, vuln_class, technique, agent_id, result, cost_tokens, duration_ms, chain_id, ts
              FROM ledger WHERE result = ? ORDER BY ts ASC, rowid ASC",
         )
         .bind(AttemptResult::FoundCandidate.as_str())
@@ -274,6 +297,35 @@ impl Ledger {
 
     /// Verifier verdicts only: `confirmed` or `discarded`. Attempt rows are
     /// never rewritten any other way.
+    /// Link an already-recorded row to an attack chain. Only the chain metadata
+    /// changes; the row's attempt data and verdict stay append-only.
+    pub async fn set_chain(&self, id: Uuid, chain_id: &str) -> Result<(), HarnessError> {
+        let affected = sqlx::query("UPDATE ledger SET chain_id = ? WHERE id = ?")
+            .bind(chain_id)
+            .bind(id.to_string())
+            .execute(&self.pool)
+            .await?
+            .rows_affected();
+        if affected == 0 {
+            return Err(HarnessError::CorruptRow(format!(
+                "ledger entry {id} not found"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Rows a chain reasoning pass may build on: verdicts, not claims.
+    pub async fn confirmed(&self) -> Result<Vec<LedgerEntry>, HarnessError> {
+        let rows = sqlx::query(
+            "SELECT id, target, vuln_class, technique, agent_id, result, cost_tokens, duration_ms, chain_id, ts
+             FROM ledger WHERE result = ? ORDER BY ts ASC, rowid ASC",
+        )
+        .bind(AttemptResult::Confirmed.as_str())
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(map_entry).collect()
+    }
+
     pub async fn set_result(&self, id: Uuid, result: AttemptResult) -> Result<(), HarnessError> {
         if !matches!(result, AttemptResult::Confirmed | AttemptResult::Discarded) {
             return Err(HarnessError::Config(format!(
@@ -384,6 +436,7 @@ fn map_entry(row: &SqliteRow) -> Result<LedgerEntry, HarnessError> {
             .map_err(|err: UnknownAttemptResult| HarnessError::CorruptRow(err.to_string()))?,
         cost_tokens: row.try_get::<i64, _>("cost_tokens")? as u64,
         duration_ms: row.try_get::<i64, _>("duration_ms")? as u64,
+        chain_id: row.try_get("chain_id")?,
         timestamp: DateTime::parse_from_rfc3339(&ts)
             .map_err(|err| HarnessError::CorruptRow(format!("ts '{ts}': {err}")))?
             .with_timezone(&Utc),

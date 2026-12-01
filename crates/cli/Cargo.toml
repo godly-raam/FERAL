@@ -18,6 +18,7 @@ harness-api = { path = "../api" }
 harness-adapters-burp = { path = "../adapters/burp" }
 harness-adapters-mock = { path = "../adapters/mock" }
 harness-adapters-nuclei = { path = "../adapters/nuclei" }
+harness-adapters-radare2 = { path = "../adapters/radare2" }
 harness-core = { path = "../core" }
 harness-rag = { path = "../rag" }
 harness-verify = { path = "../verify" }

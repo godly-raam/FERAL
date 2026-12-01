@@ -35,21 +35,23 @@ const PNG: &[u8] = &[
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Hit {
-    method: String,
-    path: String,
-    peer: String,
-    user_agent: String,
+pub(crate) struct Hit {
+    pub(crate) method: String,
+    pub(crate) path: String,
+    pub(crate) peer: String,
+    pub(crate) user_agent: String,
 }
 
-struct CallbackListener {
+/// Shared with the code-execution verifier, which needs the same per-run
+/// listener to prove an injected command really ran inside the target.
+pub(crate) struct CallbackListener {
     hits: Arc<Mutex<Vec<Hit>>>,
-    port: u16,
+    pub(crate) port: u16,
     task: tokio::task::JoinHandle<()>,
 }
 
 impl CallbackListener {
-    async fn start() -> Result<Self, VerifyError> {
+    pub(crate) async fn start() -> Result<Self, VerifyError> {
         // Bind all interfaces so the Docker bridge can reach the host. The port
         // is random and the token is per-run, so the listener is short-lived.
         let listener = TcpListener::bind("0.0.0.0:0").await?;
@@ -106,11 +108,11 @@ impl CallbackListener {
         Ok(Self { hits, port, task })
     }
 
-    fn url(&self, host: &str, token: &str) -> String {
+    pub(crate) fn url(&self, host: &str, token: &str) -> String {
         format!("http://{host}:{}/{token}.png", self.port)
     }
 
-    async fn wait_for(&self, token: &str, timeout: Duration) -> Option<Hit> {
+    pub(crate) async fn wait_for(&self, token: &str, timeout: Duration) -> Option<Hit> {
         let deadline = Instant::now() + timeout;
         loop {
             if let Some(hit) = self
@@ -130,7 +132,7 @@ impl CallbackListener {
         }
     }
 
-    fn saw(&self, token: &str) -> bool {
+    pub(crate) fn saw(&self, token: &str) -> bool {
         self.hits
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())

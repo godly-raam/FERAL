@@ -54,33 +54,9 @@ async fn summary(State(state): State<Arc<AppState>>) -> Response {
         Err(err) => return internal(err.to_string()),
     };
 
-    let mut tried = 0usize;
-    let mut candidates = 0usize;
-    let mut confirmed = 0usize;
-    let mut discarded = 0usize;
-    let mut tokens = 0u64;
-    for entry in &entries {
-        tokens += entry.cost_tokens;
-        match entry.result {
-            AttemptResult::Tried => tried += 1,
-            AttemptResult::FoundCandidate => candidates += 1,
-            AttemptResult::Confirmed => confirmed += 1,
-            AttemptResult::Discarded => discarded += 1,
-        }
-    }
-
-    let cost_per_confirmed = (confirmed > 0).then(|| tokens as f64 / confirmed as f64);
-    Json(json!({
-        "entries": entries.len(),
-        "tried": tried,
-        "candidates": candidates,
-        "confirmed": confirmed,
-        "discarded": discarded,
-        "tokens": tokens,
-        "cost_per_confirmed": cost_per_confirmed,
-        "proofs": proofs.len(),
-    }))
-    .into_response()
+    let mut payload = metrics(&entries);
+    payload["proofs"] = json!(proofs.len());
+    Json(payload).into_response()
 }
 
 async fn entries(State(state): State<Arc<AppState>>) -> Response {
@@ -116,12 +92,54 @@ async fn events(
                 let payload = json!({
                     "entries": entries.iter().map(entry_json).collect::<Vec<_>>(),
                     "proofs": proofs.iter().map(proof_json).collect::<Vec<_>>(),
+                    // Running FP rate, so the dashboard does not wait for the
+                    // final report to show verification quality.
+                    "metrics": metrics(&entries),
                 });
                 Ok(Event::default().event("snapshot").data(payload.to_string()))
             }
         });
 
     Sse::new(stream).keep_alive(KeepAlive::default())
+}
+
+/// Counters shared by the summary endpoint and every SSE snapshot. The FP rate
+/// is computed over verified candidates only (confirmed + discarded); pending
+/// candidates are still waiting for a verifier and never count as false
+/// positives before one runs.
+fn metrics(entries: &[LedgerEntry]) -> Value {
+    let mut tried = 0usize;
+    let mut pending = 0usize;
+    let mut confirmed = 0usize;
+    let mut discarded = 0usize;
+    let mut tokens = 0u64;
+    let mut tool_ms = 0u64;
+    for entry in entries {
+        tokens += entry.cost_tokens;
+        tool_ms += entry.duration_ms;
+        match entry.result {
+            AttemptResult::Tried => tried += 1,
+            AttemptResult::FoundCandidate => pending += 1,
+            AttemptResult::Confirmed => confirmed += 1,
+            AttemptResult::Discarded => discarded += 1,
+        }
+    }
+    let verified = confirmed + discarded;
+    let false_positive_rate = (verified > 0).then(|| discarded as f64 * 100.0 / verified as f64);
+
+    json!({
+        "entries": entries.len(),
+        "tried": tried,
+        "pending": pending,
+        "candidates": pending,
+        "confirmed": confirmed,
+        "discarded": discarded,
+        "verified": verified,
+        "false_positive_rate": false_positive_rate,
+        "tokens": tokens,
+        "tool_ms": tool_ms,
+        "cost_per_confirmed": (confirmed > 0).then(|| tokens as f64 / confirmed as f64),
+    })
 }
 
 fn entry_json(entry: &LedgerEntry) -> Value {
@@ -194,11 +212,14 @@ function render(entries, proofs) {
   let tokens = 0;
   entries.forEach(e => { counts[e.result] = (counts[e.result] || 0) + 1; tokens += Number(e.cost_tokens || 0); });
   const perFinding = counts.confirmed ? (tokens / counts.confirmed) : null;
+  const verified = counts.confirmed + counts.discarded;
+  const fpRate = verified ? (counts.discarded * 100 / verified) : null;
   const cards = [
     ['attempts', entries.length],
-    ['candidates', counts.found_candidate],
+    ['pending', counts.found_candidate],
     ['confirmed', counts.confirmed],
     ['discarded', counts.discarded],
+    ['FP rate', fpRate === null ? 'n/a' : fpRate.toFixed(0) + '%'],
     ['tokens', tokens],
     ['tokens / confirmed', perFinding === null ? 'n/a' : perFinding.toFixed(1)],
   ];

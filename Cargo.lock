@@ -647,6 +647,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "harness-adapters-radare2"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "harness-core",
+ "serde_json",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "harness-api"
 version = "0.1.0"
 dependencies = [
@@ -668,6 +679,7 @@ dependencies = [
  "harness-adapters-burp",
  "harness-adapters-mock",
  "harness-adapters-nuclei",
+ "harness-adapters-radare2",
  "harness-api",
  "harness-core",
  "harness-rag",
@@ -714,6 +726,7 @@ name = "harness-verify"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "axum",
  "bollard",
  "harness-core",
  "reqwest",

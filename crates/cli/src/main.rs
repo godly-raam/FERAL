@@ -10,8 +10,10 @@ use clap::{Parser, Subcommand};
 use harness_adapters_burp::BurpTool;
 use harness_adapters_mock::MockTool;
 use harness_adapters_nuclei::NucleiTool;
+use harness_adapters_radare2::Radare2Tool;
+use harness_core::chain::{ChainReasoner, ClaudeChainReasoner, RuleChainReasoner};
 use harness_core::config::{self, EngagementConfig, PlannerKind};
-use harness_core::ledger::{AttemptResult, Ledger, ProofRecord};
+use harness_core::ledger::{AttemptResult, Ledger, LedgerEntry, ProofRecord};
 use harness_core::orchestrator::{
     Budget, EngagementSummary, MockPlanner, Orchestrator, Planner, ToolRegistry,
 };
@@ -21,7 +23,8 @@ use harness_core::tool::{Finding, VulnClass};
 use harness_core::HarnessError;
 use harness_rag::{MethodologyPlanner, MethodologyStore};
 use harness_verify::{
-    CallbackVerifier, Candidate, IdorVerifier, Sandbox, Verdict, VerificationEngine,
+    AuthBypassVerifier, CallbackVerifier, Candidate, CodeExecVerifier, CrashVerifier, IdorVerifier,
+    Sandbox, Verdict, VerificationEngine,
 };
 use tracing_subscriber::EnvFilter;
 
@@ -53,6 +56,11 @@ enum Command {
     },
     /// Re-run FoundCandidate ledger rows in an isolated container before confirming
     Verify {
+        #[arg(long, default_value = "configs/engagement.example.toml")]
+        config: PathBuf,
+    },
+    /// Second planning pass: propose multi-step chains from confirmed findings
+    Chain {
         #[arg(long, default_value = "configs/engagement.example.toml")]
         config: PathBuf,
     },
@@ -131,6 +139,7 @@ async fn run() -> Result<(), HarnessError> {
             stats.report();
             Ok(())
         }
+        Command::Chain { config } => chain_pass(&config).await,
         Command::Serve { config, bind } => serve(&config, &bind).await,
         Command::Report { config, out } => write_report(&config, out.as_deref()).await,
         Command::Benchmark { benchmark, out } => benchmark::run(&benchmark, out.as_deref()).await,
@@ -243,8 +252,18 @@ pub(crate) async fn verify_config(config: &EngagementConfig) -> Result<VerifySta
     )
     .await
     .map_err(|err| HarnessError::Config(format!("verification sandbox unavailable: {err}")))?;
-    let engine = VerificationEngine::new(sandbox, Box::new(IdorVerifier::new()))
-        .with_verifier(Box::new(CallbackVerifier::new()));
+    let mut engine = VerificationEngine::new(sandbox, Box::new(IdorVerifier::new()))
+        .with_verifier(Box::new(CallbackVerifier::new()))
+        .with_verifier(Box::new(AuthBypassVerifier::new()));
+    if let Some(image) = &config.verify.crash_image {
+        let binary = config
+            .verify
+            .crash_binary
+            .clone()
+            .unwrap_or_else(|| "/sample".to_string());
+        engine = engine.with_verifier(Box::new(CrashVerifier::new(image.clone(), binary)));
+    }
+    let engine = engine.with_verifier(Box::new(CodeExecVerifier::new()));
 
     for entry in candidates {
         let candidate = Candidate {
@@ -304,6 +323,87 @@ pub(crate) async fn verify_config(config: &EngagementConfig) -> Result<VerifySta
     Ok(stats)
 }
 
+/// Second pass over confirmed rows: propose steps that were not reachable
+/// before, link them with a shared `chain_id`, and queue them for replay. Each
+/// step still has to survive its own verifier when `verify` runs.
+async fn chain_pass(config_path: &Path) -> Result<(), HarnessError> {
+    let config = EngagementConfig::load(config_path)?;
+    let ledger = Ledger::open(&config.ledger.path).await?;
+    let confirmed = ledger.confirmed().await?;
+    if confirmed.is_empty() {
+        println!("no confirmed findings to chain");
+        return Ok(());
+    }
+
+    let reasoner: Box<dyn ChainReasoner> = match config.planner.backend {
+        PlannerKind::Llm => {
+            let api_key = config::llm_api_key()?;
+            let model = config
+                .planner
+                .model
+                .clone()
+                .unwrap_or_else(|| DEFAULT_CLAUDE_MODEL.to_string());
+            Box::new(ClaudeChainReasoner::new(api_key, model))
+        }
+        PlannerKind::Mock => Box::new(RuleChainReasoner),
+    };
+
+    let steps = reasoner.propose(&confirmed).await?;
+    if steps.is_empty() {
+        println!(
+            "no chain steps proposed from {} confirmed findings",
+            confirmed.len()
+        );
+        return Ok(());
+    }
+
+    let mut queued = 0usize;
+    for (index, step) in steps.iter().enumerate() {
+        if ledger.already_tried(&step.location, step.class).await? {
+            println!("skip {} {}: already attempted", step.class, step.location);
+            continue;
+        }
+
+        // A step joins its parent's chain, or starts one when the parent was a
+        // standalone finding.
+        let chain_id = step
+            .depends_on
+            .iter()
+            .find_map(|parent_id| {
+                confirmed
+                    .iter()
+                    .find(|entry| entry.id == *parent_id)
+                    .and_then(|entry| entry.chain_id.clone())
+            })
+            .unwrap_or_else(|| format!("chain-{}-{index}", chrono::Utc::now().timestamp()));
+
+        for parent_id in &step.depends_on {
+            ledger.set_chain(*parent_id, &chain_id).await?;
+        }
+        ledger
+            .record(
+                &LedgerEntry::new(
+                    step.location.clone(),
+                    step.class,
+                    step.technique.clone(),
+                    "chain-reasoner",
+                    AttemptResult::FoundCandidate,
+                    0,
+                )
+                .with_chain(&chain_id),
+            )
+            .await?;
+        queued += 1;
+        println!(
+            "queued [{chain_id}] {} {} -- {}",
+            step.class, step.location, step.rationale
+        );
+    }
+
+    println!("\nchain steps queued: {queued}; run `verify` to replay each one independently");
+    Ok(())
+}
+
 async fn serve(config_path: &Path, bind: &str) -> Result<(), HarnessError> {
     let config = EngagementConfig::load(config_path)?;
     let ledger = Ledger::open(&config.ledger.path).await?;
@@ -356,9 +456,11 @@ fn build_registry(enabled: &[String]) -> Result<ToolRegistry, HarnessError> {
             "nuclei" => registry.register(Arc::new(NucleiTool::new())),
             // Passive proxy-history pull from a loopback reburp bridge.
             "burp" => registry.register(Arc::new(BurpTool::new())),
+            // Static binary analysis: reads the sample, never executes it.
+            "radare2" => registry.register(Arc::new(Radare2Tool::new())),
             other => {
                 return Err(HarnessError::Config(format!(
-                    "tool adapter '{other}' is not implemented yet (ffuf, sqlmap, nmap, semgrep and ghidra land later)"
+                    "tool adapter '{other}' is not implemented yet (ffuf, sqlmap, nmap, semgrep and ghidra are not wired up)"
                 )))
             }
         }

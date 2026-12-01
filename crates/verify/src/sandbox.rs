@@ -121,7 +121,21 @@ impl Sandbox {
             })?;
 
         let base_url = format!("http://127.0.0.1:{host_port}");
-        wait_until_ready(&base_url, self.startup_timeout).await?;
+        if let Err(err) = wait_until_ready(&base_url, self.startup_timeout).await {
+            // The target never became usable: remove it here, because no
+            // SandboxedTarget exists yet to own the cleanup.
+            let _ = self
+                .docker
+                .remove_container(
+                    &id,
+                    Some(RemoveContainerOptions {
+                        force: true,
+                        ..Default::default()
+                    }),
+                )
+                .await;
+            return Err(err);
+        }
 
         Ok(SandboxedTarget {
             docker: self.docker.clone(),

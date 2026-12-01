@@ -90,6 +90,45 @@ pub fn redact_email(email: &str) -> String {
     }
 }
 
+/// Mask every email-shaped token in a free-form message, so a proof snippet
+/// never contains a real address even when it came from a listing endpoint.
+pub fn redact_emails(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut token = String::new();
+    for ch in text.chars() {
+        if is_token_delimiter(ch) {
+            flush_token(&mut token, &mut out);
+            out.push(ch);
+        } else {
+            token.push(ch);
+        }
+    }
+    flush_token(&mut token, &mut out);
+    out
+}
+
+fn is_token_delimiter(ch: char) -> bool {
+    ch.is_whitespace()
+        || matches!(
+            ch,
+            '"' | '\'' | ',' | ':' | '{' | '}' | '[' | ']' | '<' | '>' | '(' | ')'
+        )
+}
+
+fn flush_token(token: &mut String, out: &mut String) {
+    if token.is_empty() {
+        return;
+    }
+    let value = std::mem::take(token);
+    if let Some((local, domain)) = value.split_once('@') {
+        if !local.is_empty() && domain.contains('.') && !domain.contains('@') {
+            out.push_str(&redact_email(&value));
+            return;
+        }
+    }
+    out.push_str(&value);
+}
+
 fn truncate(text: &str, max: usize) -> String {
     if text.chars().count() <= max {
         text.to_string()
@@ -112,6 +151,16 @@ mod tests {
     fn rejects_artifacts_without_evidence_or_steps() {
         assert!(ProofArtifact::new(ProofKind::DataLeak, "  ", vec!["step".into()]).is_err());
         assert!(ProofArtifact::new(ProofKind::DataLeak, "evidence", vec![]).is_err());
+    }
+
+    #[test]
+    fn redacts_every_email_in_a_snippet() {
+        let body =
+            r#"{"data":[{"email":"admin@juice-sh.op"},{"email":"b@example.test"}],"role":"admin"}"#;
+        let masked = redact_emails(body);
+        assert!(masked.contains("a***@juice-sh.op"));
+        assert!(masked.contains("b***@example.test"));
+        assert!(!masked.contains("\"email\":\"admin@"));
     }
 
     #[test]

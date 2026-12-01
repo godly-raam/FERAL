@@ -48,6 +48,18 @@ pub struct Candidate {
 pub trait Verifier: Send + Sync {
     fn supports(&self, class: VulnClass) -> bool;
 
+    /// Whether this verifier needs the disposable target container. A verifier
+    /// that brings its own runtime (a crash replay image) skips the spawn.
+    fn needs_target(&self) -> bool {
+        true
+    }
+
+    /// Whether this verifier should handle the candidate. Defaults to the class
+    /// check; verifiers that share a class (web RCE vs binary crash) narrow it.
+    fn applies(&self, candidate: &Candidate) -> bool {
+        self.supports(candidate.class)
+    }
+
     /// Replay against a freshly started instance. `Ok(None)` means this
     /// verifier cannot judge the class (the row is left untouched).
     async fn verify(
@@ -81,10 +93,16 @@ impl VerificationEngine {
         let Some(verifier) = self
             .verifiers
             .iter()
-            .find(|verifier| verifier.supports(candidate.class))
+            .find(|verifier| verifier.applies(candidate))
         else {
             return Ok(None);
         };
+
+        if !verifier.needs_target() {
+            return verifier
+                .verify(&TargetContext::new("", None), candidate)
+                .await;
+        }
 
         let target = self.sandbox.spawn().await?;
         let context = target.context();
