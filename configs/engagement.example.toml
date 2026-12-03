@@ -2,8 +2,17 @@
 name = "juice-shop-local"
 
 [scope]
-# Lab targets only for intrusive tools. Public hosts are refused by the scope guard.
+# Exact URLs, bare hosts, `*.example.com` wildcards and CIDR blocks are all
+# accepted. A public host only runs when this list names it (or a wildcard /
+# CIDR covers it) and no exclusion matches.
 targets = ["http://127.0.0.1:3000"]
+#
+# Bug-bounty style scope:
+# targets = ["*.example.com", "10.20.0.0/16"]
+# exclude always wins over targets:
+# exclude = ["billing.example.com", "*/logout", "*/delete-account"]
+# Per-host cap for discovery and replay. Unset keeps the 5 req/s default.
+# max_requests_per_sec = 3
 
 [planner]
 # "mock" runs the deterministic baseline planner with no API calls.
@@ -45,6 +54,11 @@ requests_per_second = 5.0
 # Any name declared under [[mcp.servers]] is also a valid adapter.
 enabled = ["mock"]
 
+# Role used for discovery crawling with the `http` adapter. When set, every
+# crawl request is replayed through that role's live session (401 refresh and
+# CSRF included) instead of static headers.
+# discovery_role = "user_a"
+
 [budget]
 # Hard caps checked before every dispatch; unset = unlimited. In-flight tasks
 # reserve a lease, so concurrency is bounded by the cap instead of serialized.
@@ -61,7 +75,7 @@ max_chars = 2500
 [verify]
 # Every candidate is replayed against a fresh container on a random loopback
 # port, then the container is removed.
-image = "bkimminich/juice-shop:latest"
+image = "bkimminich/juice-shop:v17.1.1"
 port = 3000
 startup_timeout_secs = 120
 
@@ -79,6 +93,15 @@ cap_drop_all = true
 no_new_privileges = true
 # network = "none"      # explicit egress restriction when the target allows it
 tmpfs_mb = 64
+
+# Out-of-band callbacks for blind SSRF / blind injection. `loopback` is the
+# default and works for Docker/lab targets; `interactsh` is required when the
+# target cannot reach this host.
+[verify.oast]
+provider = "loopback"
+# provider = "interactsh"
+# server_url = "https://oast.example.net"
+# token = "registration-secret"
 
 # Named roles map to HTTP headers or a replayable login flow. `anon` is implicit.
 # Captured values are addressable as `{name}` in later steps, headers and
@@ -142,6 +165,25 @@ pointer = "/authentication/bid"
 [[verify.auth.roles.capture]]
 name = "email"
 pointer = "/authentication/umail"
+
+# CSRF: fetch a fresh token with this role's session before every POST/PUT/
+# PATCH/DELETE replay (applications rotate them), then inject it.
+# [verify.auth.roles.csrf]
+# fetch_path = "/api/csrf-token"
+# extract = { json_pointer = "/csrfToken" }   # or { header = "X-CSRF-Token" }
+#                                             # or { regex = "name=\"_csrf\" value=\"([^\"]+)\"" }
+# inject  = { header = "X-CSRF-Token" }        # or { field = "_csrf" }
+
+# Sessions expire mid-engagement: a 401 (or an expired_regex match) triggers
+# one transparent re-login using the role's configured login flow.
+# expired_regex = "(?i)session (expired|invalid)"
+
+# Browser-captured sessions for SSO/OAuth/MFA targets. `feral auth import`
+# writes this block for you; the paths are read at startup.
+# playwright_state = "secrets/user_a.storageState.json"
+# token_key = "access_token"
+# cookies_file = "secrets/user_a.cookies.txt"
+# headers_file = "secrets/user_a.headers.txt"
 
 # Native ingestion: endpoints are persisted into the attack surface before the
 # first planning iteration. Burp's REST bridge is optional.

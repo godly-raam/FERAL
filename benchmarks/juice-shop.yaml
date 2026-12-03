@@ -4,7 +4,7 @@
 #   - /api/Products/1  public catalog (noisy false positive)
 name: juice-shop-local
 description: Nuclei scan plus independent replay of a known IDOR and a known false positive.
-image: bkimminich/juice-shop:latest
+image: bkimminich/juice-shop:v17.1.1
 scope:
   - http://127.0.0.1:3000
 planner: mock

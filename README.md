@@ -38,11 +38,14 @@ harness verify  --config configs/lab.toml --sarif semgrep.sarif
 harness code    --config configs/lab.toml --target ./src --rules auto
 harness serve   --config configs/lab.toml          # loopback dashboard
 harness report  --config configs/lab.toml --format sarif --out out.sarif
+harness auth import --role user_a --playwright state.json --out secrets/role.toml
 ```
 
-The scope guard refuses active tools on hosts that are not loopback or
-Docker-internal names. Destructive methods (`DELETE`, `PURGE`) and the
-per-target request rate are enforced in Rust, not in a prompt.
+The scope guard refuses active tools on hosts the engagement does not name.
+Loopback and Docker-internal names are always allowed; a public host runs only
+when `scope.targets` names it (exactly, by wildcard or by CIDR) and no
+`scope.exclude` rule matches. Destructive methods (`DELETE`, `PURGE`) and the
+per-host request rate are enforced in Rust, not in a prompt.
 
 ## engagement.toml: roles and request templates
 
@@ -85,6 +88,77 @@ pointer = "/authentication/token"
   own-object and missing-object controls behave.
 - Every HTTP client uses `redirect::Policy::none()`, so a `302` to `/login` is
   an authentication boundary, not a signed-in `200`.
+
+### CSRF, session refresh and browser sessions
+
+- `csrf` fetches a fresh anti-CSRF token with the role's session before every
+  state-changing replay, extracts it by JSON pointer, response header or regex,
+  and injects it as a header or body field. Tokens are fetched per request
+  because applications rotate them.
+- An HTTP `401` (or a body matching `expired_regex`) triggers exactly one
+  re-login through the role's `login` flow and one retry. Concurrent workers
+  share a refresh generation, so a slow token never causes a login storm.
+- Targets behind SSO/OAuth/MFA do not need a replayable login. Log in once in a
+  browser, then import the session:
+
+```bash
+# Playwright storageState (cookies + localStorage bearer token)
+harness auth import --role user_a --playwright state.json --out secrets/roles.toml
+
+# Netscape cookies.txt from a browser extension or curl -c
+harness auth import --role user_a --cookies cookies.txt
+
+# Raw headers copied from DevTools or Burp Repeater
+harness auth import --role user_a --headers headers.txt
+```
+
+The importer validates the credentials, prints only header names and lengths
+(never values), and writes a `[[verify.auth.roles]]` snippet. `--token-key`
+selects a non-standard localStorage key. The output file holds live credentials:
+keep it out of git.
+
+### Wildcard scopes, exclusions and pacing
+
+```toml
+[scope]
+targets = ["*.example.com", "10.20.0.0/16"]
+exclude = ["billing.example.com", "*/logout", "*/delete-account"]
+max_requests_per_sec = 3
+```
+
+`*.example.com` matches `api.example.com` and `staging.v2.example.com` but not
+`notexample.com` or `evil-example.com`; exclusions always win. Discovery
+expands wildcards once: configured recon MCP adapters (`subfinder`, `httpx`,
+`amass`, `dnsx`) are asked first, then the apex and every reported host are
+probed over HTTPS/HTTP. Each live base URL, status code and tech fingerprint is
+persisted as an attack-surface row and joins the planner's targets. Pacing is
+per host, so a wide scope cannot concentrate requests on one server.
+
+Set `[tools] discovery_role = "user_a"` to replay all crawl requests through
+that role's live session: a JWT that expires mid-crawl is refreshed exactly as
+it is during verification, and CSRF tokens are fetched per state-changing
+request.
+
+### Out-of-band callbacks (OAST)
+
+```toml
+[verify.oast]
+provider = "interactsh"
+server_url = "https://oast.example.net"
+token = "registration-secret"
+```
+
+`loopback` (the default) starts a local listener and works for Docker and
+localhost targets. `interactsh` registers a correlation session, mints
+`https://<nonce>.<correlation>.<host>` probes and polls `/poll` for DNS/HTTP
+interactions whose id carries the nonce; the protocol, source address and raw
+request are attached to the proof artifact. Registration publishes an ephemeral
+RSA-2048 key and the polled payload is decrypted in the upstream hybrid
+envelope: the base64 `aes_key` is unwrapped with RSA-OAEP-SHA256, and each
+`data` item is `16-byte IV || AES-256-CFB ciphertext` of the interaction JSON.
+The provider deregisters (`POST /deregister`) when verification finishes, and
+plaintext `data` items still parse for lightweight mock servers. `token` is sent
+as the `Authorization` header during registration.
 
 Planner providers:
 
@@ -210,8 +284,13 @@ API key is needed for CI.
   parsing tests only; no live key was available while building this. The
   deterministic `mock` planner and `replay` provider need no key.
 - The dashboard is read-only and loopback-only.
-- Active tools are restricted to loopback and Docker-lab targets by design;
-  public-host scanning is out of scope.
+- Public hosts run only when the engagement names them in `scope.targets`;
+  everything else is refused before an adapter is invoked.
+- Wildcard discovery asks configured recon adapters and otherwise probes the
+  apex plus hosts they report; it does not brute-force a subdomain wordlist.
+- The interactsh provider implements the upstream hybrid envelope
+  (RSA-OAEP-SHA256 + AES-256-CFB) and was verified against an encrypting mock
+  server, not against a live `oast.pro` instance.
 
 ## License
 
