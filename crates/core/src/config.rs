@@ -36,10 +36,16 @@ pub struct EngagementConfig {
     pub ledger: LedgerConfig,
 }
 
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(deny_unknown_fields, default)]
 pub struct ScopeConfig {
     pub targets: Vec<String>,
+    /// Patterns that are never touched, even when a target matches. Exclusions
+    /// always win (`billing.example.com`, `*/logout`).
+    pub exclude: Vec<String>,
+    /// Per-host request cap for discovery and replay. Unset keeps the safe
+    /// default (5 req/s).
+    pub max_requests_per_sec: Option<u32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -170,19 +176,50 @@ pub struct VerifyConfig {
     pub auth: AuthConfig,
     /// Container hardening for ephemeral verification targets.
     pub sandbox: SandboxConfig,
+    /// Out-of-band callback infrastructure for blind findings.
+    pub oast: OastConfig,
 }
 
 impl Default for VerifyConfig {
     fn default() -> Self {
         Self {
-            image: "bkimminich/juice-shop:latest".to_string(),
+            image: "bkimminich/juice-shop:v17.1.1".to_string(),
             port: 3000,
             startup_timeout_secs: 120,
             code_image: None,
             code_root: None,
             auth: AuthConfig::default(),
             sandbox: SandboxConfig::default(),
+            oast: OastConfig::default(),
         }
+    }
+}
+
+/// Where out-of-band interactions are observed.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct OastConfig {
+    /// `loopback` (local listener, the default) or `interactsh`.
+    pub provider: String,
+    /// Base URL of the interactsh server, e.g. `https://oast.example.net`.
+    pub server_url: Option<String>,
+    /// Optional registration token / correlation secret.
+    pub token: Option<String>,
+}
+
+impl Default for OastConfig {
+    fn default() -> Self {
+        Self {
+            provider: "loopback".to_string(),
+            server_url: None,
+            token: None,
+        }
+    }
+}
+
+impl OastConfig {
+    pub fn is_interactsh(&self) -> bool {
+        self.provider.eq_ignore_ascii_case("interactsh")
     }
 }
 
@@ -210,6 +247,51 @@ pub struct RoleConfig {
     /// Values extracted from login responses, addressable as `{name}` in
     /// templates and used as identity canaries for attribution.
     pub capture: Vec<CaptureConfig>,
+    /// Fresh-token lifecycle for state-changing replays.
+    pub csrf: Option<CsrfConfig>,
+    /// A response body matching this regex is treated as an expired session,
+    /// in addition to HTTP 401.
+    pub expired_regex: Option<String>,
+    /// Playwright `storageState` JSON captured from a logged-in browser.
+    pub playwright_state: Option<PathBuf>,
+    /// Netscape `cookies.txt` (browser extension or `curl -c`).
+    pub cookies_file: Option<PathBuf>,
+    /// Raw request headers copied from DevTools or Burp Repeater.
+    pub headers_file: Option<PathBuf>,
+    /// `localStorage` key holding the bearer token. Defaults to the common
+    /// names `token`, `access_token`, `id_token`, `jwt`.
+    pub token_key: Option<String>,
+}
+
+/// Fetch a fresh anti-CSRF token with the role's session before every
+/// state-changing replay, then inject it where the application expects it.
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(deny_unknown_fields, default)]
+pub struct CsrfConfig {
+    /// Page or API endpoint that serves the token (for example `/account`).
+    pub fetch_path: Option<String>,
+    pub extract: CsrfExtractConfig,
+    pub inject: CsrfInjectConfig,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(deny_unknown_fields, default)]
+pub struct CsrfExtractConfig {
+    /// JSON pointer into the fetch response, e.g. `/csrfToken`.
+    pub json_pointer: Option<String>,
+    /// Response header carrying the token, e.g. `X-CSRF-Token`.
+    pub header: Option<String>,
+    /// Regex with one capture group over the raw body.
+    pub regex: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(deny_unknown_fields, default)]
+pub struct CsrfInjectConfig {
+    /// Header to set on the replayed request.
+    pub header: Option<String>,
+    /// JSON (or form-encoded) field to set on the replayed request.
+    pub field: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -296,6 +378,11 @@ pub struct McpServerConfig {
 #[serde(deny_unknown_fields)]
 pub struct ToolsConfig {
     pub enabled: Vec<String>,
+    /// Role used for discovery crawling. When set, the web adapter replays its
+    /// requests through the role's live session (401 refresh, CSRF) rather
+    /// than stale static headers.
+    #[serde(default)]
+    pub discovery_role: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -364,6 +451,13 @@ impl EngagementConfig {
                 "agents.max_iterations must be at least 1".to_string(),
             ));
         }
+        if let Some(role) = &self.tools.discovery_role {
+            if role != "anon" && !self.verify.auth.roles.iter().any(|r| &r.name == role) {
+                return Err(HarnessError::Config(format!(
+                    "tools.discovery_role '{role}' is not a configured auth role"
+                )));
+            }
+        }
         if self.tools.enabled.is_empty() {
             return Err(HarnessError::Config(
                 "tools.enabled is empty: no adapters allowed for this engagement".to_string(),
@@ -407,6 +501,18 @@ impl EngagementConfig {
                 "verify.code_root is set but empty".to_string(),
             ));
         }
+        for (index, rule) in self.scope.exclude.iter().enumerate() {
+            if rule.trim().is_empty() {
+                return Err(HarnessError::Config(format!(
+                    "scope.exclude[{index}] is empty"
+                )));
+            }
+        }
+        if self.scope.max_requests_per_sec == Some(0) {
+            return Err(HarnessError::Config(
+                "scope.max_requests_per_sec must be at least 1".to_string(),
+            ));
+        }
         let mut seen = std::collections::HashSet::new();
         for role in &self.verify.auth.roles {
             if role.name.trim().is_empty() {
@@ -433,6 +539,45 @@ impl EngagementConfig {
                     )));
                 }
             }
+            if let Some(csrf) = &role.csrf {
+                if csrf.fetch_path.as_deref().unwrap_or("").trim().is_empty() {
+                    return Err(HarnessError::Config(format!(
+                        "auth role '{}' csrf requires fetch_path",
+                        role.name
+                    )));
+                }
+                if csrf.extract.json_pointer.is_none()
+                    && csrf.extract.header.is_none()
+                    && csrf.extract.regex.is_none()
+                {
+                    return Err(HarnessError::Config(format!(
+                        "auth role '{}' csrf.extract needs json_pointer, header or regex",
+                        role.name
+                    )));
+                }
+                if csrf.inject.header.is_none() && csrf.inject.field.is_none() {
+                    return Err(HarnessError::Config(format!(
+                        "auth role '{}' csrf.inject needs header or field",
+                        role.name
+                    )));
+                }
+                if let Some(pattern) = &csrf.extract.regex {
+                    regex::Regex::new(pattern).map_err(|err| {
+                        HarnessError::Config(format!(
+                            "auth role '{}' csrf.extract.regex is invalid: {err}",
+                            role.name
+                        ))
+                    })?;
+                }
+            }
+            if let Some(pattern) = &role.expired_regex {
+                regex::Regex::new(pattern).map_err(|err| {
+                    HarnessError::Config(format!(
+                        "auth role '{}' expired_regex is invalid: {err}",
+                        role.name
+                    ))
+                })?;
+            }
         }
         for server in &self.mcp.servers {
             if server.name.trim().is_empty() {
@@ -446,6 +591,27 @@ impl EngagementConfig {
                     server.name
                 )));
             }
+        }
+        let provider = self.verify.oast.provider.trim().to_ascii_lowercase();
+        if provider != "loopback" && provider != "interactsh" {
+            return Err(HarnessError::Config(format!(
+                "verify.oast.provider must be \"loopback\" or \"interactsh\", not '{}'",
+                self.verify.oast.provider
+            )));
+        }
+        if provider == "interactsh"
+            && self
+                .verify
+                .oast
+                .server_url
+                .as_deref()
+                .unwrap_or("")
+                .trim()
+                .is_empty()
+        {
+            return Err(HarnessError::Config(
+                "verify.oast.server_url is required for provider = \"interactsh\"".to_string(),
+            ));
         }
         if self.verify.sandbox.memory_mb == 0 {
             return Err(HarnessError::Config(

@@ -516,11 +516,22 @@ impl Orchestrator {
         let mut claimed: HashSet<String> = HashSet::new();
         let mut skipped: HashSet<String> = HashSet::new();
 
+        // Wildcard scopes are expanded once: live hosts join the planning
+        // targets, the `*.example.com` patterns themselves never do.
+        let mut plan_scope = scope.clone();
         for iteration in 0..self.max_iterations {
+            if iteration == 0 {
+                for target in self.discover_wildcards(scope, &mut summary).await {
+                    if !plan_scope.targets.contains(&target) {
+                        plan_scope.targets.push(target);
+                    }
+                }
+                plan_scope.targets.retain(|target| !target.contains('*'));
+            }
             self.discover(scope, &mut summary).await;
 
             let surface = self.ledger.attack_surface().await?;
-            let hypotheses = planner.plan(scope, &surface, &self.skills).await?;
+            let hypotheses = planner.plan(&plan_scope, &surface, &self.skills).await?;
             summary.hypotheses = summary.hypotheses.max(hypotheses.len());
             summary.iterations = iteration + 1;
 
@@ -556,6 +567,7 @@ impl Orchestrator {
                     &tokens,
                     &mut invocations,
                     &mut summary,
+                    &plan_scope,
                 )
                 .await?;
 
@@ -583,7 +595,11 @@ impl Orchestrator {
                 continue;
             };
             for target in &scope.targets {
-                if let Err(err) = scope::guard(target, tool.capabilities().mode) {
+                if target.contains('*') {
+                    // Expanded by `discover_wildcards`; a pattern is not a URL.
+                    continue;
+                }
+                if let Err(err) = scope::guard_in(target, tool.capabilities().mode, scope) {
                     tracing::warn!(target = %target, tool = %name, %err, "discovery refused");
                     summary.errors += 1;
                     continue;
@@ -633,6 +649,118 @@ impl Orchestrator {
         }
     }
 
+    /// Expand `*.example.com` scopes: ask configured recon adapters first, then
+    /// fall back to native HTTP(S) probing of the apex and any host those
+    /// adapters reported. Every live base URL, its status code and its tech
+    /// fingerprint is persisted, so the planner sees real hosts.
+    async fn discover_wildcards(
+        &self,
+        scope: &Scope,
+        summary: &mut EngagementSummary,
+    ) -> Vec<String> {
+        let patterns = scope.wildcards();
+        if patterns.is_empty() {
+            return Vec::new();
+        }
+        let mut candidates: Vec<String> = patterns
+            .iter()
+            .map(|pattern| pattern.trim_start_matches("*.").to_string())
+            .collect();
+
+        for name in &self.discovery_tools {
+            if !matches!(name.as_str(), "subfinder" | "httpx" | "amass" | "dnsx") {
+                continue;
+            }
+            let Some(tool) = self.registry.get(name) else {
+                continue;
+            };
+            for pattern in &patterns {
+                let task = ToolTask::new(
+                    pattern.clone(),
+                    VulnClass::Recon,
+                    "wildcard asset enumeration",
+                );
+                match tokio::time::timeout(self.task_timeout, tool.invoke(task)).await {
+                    Ok(Ok(output)) => {
+                        for finding in output.findings {
+                            if let Some(base) = base_url_of(&finding.location) {
+                                if scope.allows(&base) {
+                                    candidates.push(base);
+                                }
+                            }
+                        }
+                    }
+                    Ok(Err(err)) => {
+                        tracing::warn!(tool = %name, %err, "wildcard enumeration failed");
+                        summary.errors += 1;
+                    }
+                    Err(_) => {
+                        tracing::warn!(tool = %name, "wildcard enumeration timed out");
+                        summary.errors += 1;
+                    }
+                }
+            }
+        }
+
+        candidates.sort();
+        candidates.dedup();
+        let client = match reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(8))
+            .build()
+        {
+            Ok(client) => client,
+            Err(err) => {
+                tracing::warn!(%err, "wildcard probe client unavailable");
+                return Vec::new();
+            }
+        };
+
+        let mut live = Vec::new();
+        for candidate in candidates {
+            let bases = if candidate.starts_with("http://") || candidate.starts_with("https://") {
+                vec![candidate.clone()]
+            } else {
+                vec![
+                    format!("https://{candidate}"),
+                    format!("http://{candidate}"),
+                ]
+            };
+            for base in bases {
+                if !scope.allows(&base) {
+                    continue;
+                }
+                if let Err(err) = scope::guard_in(&base, ToolMode::Passive, scope) {
+                    tracing::warn!(%base, %err, "wildcard candidate rejected");
+                    continue;
+                }
+                match client.get(&base).send().await {
+                    Ok(response) => {
+                        let status = response.status().as_u16();
+                        let technology = technology_of(&response);
+                        let endpoint = Endpoint {
+                            target: base.clone(),
+                            method: "GET".to_string(),
+                            route: "/".to_string(),
+                            parameter: None,
+                            technology: Some(format!("HTTP {status}; {technology}")),
+                            source: "discovery:wildcard".to_string(),
+                        };
+                        if let Err(err) = self.ledger.record_endpoint(&endpoint).await {
+                            tracing::warn!(%err, "failed to record discovered wildcard host");
+                        }
+                        live.push(base);
+                        break;
+                    }
+                    Err(err) => {
+                        tracing::debug!(%base, %err, "wildcard candidate did not answer");
+                    }
+                }
+            }
+        }
+        live
+    }
+
     /// Execute the queue concurrently, bounded by `max_concurrency` and by the
     /// token lease. Returns how many tasks actually ran.
     async fn dispatch(
@@ -642,9 +770,10 @@ impl Orchestrator {
         tokens: &TokenLedger,
         invocations: &mut u64,
         summary: &mut EngagementSummary,
+        plan_scope: &Scope,
     ) -> Result<(usize, bool), HarnessError> {
         let permits = Arc::new(Semaphore::new(self.max_concurrency));
-        let rate = Arc::new(crate::scope::RateLimiter::new(self.requests_per_second));
+        let rate = Arc::new(crate::scope::HostRateLimiter::new(self.requests_per_second));
         let mut agents = JoinSet::new();
         let mut queue = queue.into_iter().peekable();
         let mut ran = 0usize;
@@ -674,6 +803,7 @@ impl Orchestrator {
                     enabled: enabled_tools.to_vec(),
                     verifier: self.verifier.clone(),
                     rate: Arc::clone(&rate),
+                    scope: plan_scope.clone(),
                 };
 
                 // Claim the dedupe key before dispatch, so a concurrent run
@@ -746,6 +876,48 @@ impl Orchestrator {
     }
 }
 
+/// `https://host[:port]/x` -> `https://host[:port]`; bare host is kept as a host.
+fn base_url_of(location: &str) -> Option<String> {
+    let trimmed = location.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        let url = url_like(trimmed)?;
+        return Some(url);
+    }
+    let host = trimmed.split(['/', '?']).next()?;
+    (!host.is_empty()).then(|| host.to_string())
+}
+
+fn url_like(location: &str) -> Option<String> {
+    let after_scheme = location.split_once("://")?;
+    let rest = after_scheme.1;
+    let host = rest.split(['/', '?', '#']).next()?;
+    if host.is_empty() {
+        return None;
+    }
+    Some(format!("{}://{host}", after_scheme.0))
+}
+
+fn technology_of(response: &reqwest::Response) -> String {
+    let mut parts = Vec::new();
+    for header in ["server", "x-powered-by", "via", "x-generator"] {
+        if let Some(value) = response
+            .headers()
+            .get(header)
+            .and_then(|value| value.to_str().ok())
+        {
+            parts.push(format!("{header}={value}"));
+        }
+    }
+    if parts.is_empty() {
+        "no tech headers".to_string()
+    } else {
+        parts.join("; ")
+    }
+}
+
 fn parameter_of(location: &str) -> Option<String> {
     let query = location.split_once('?')?.1;
     let pair = query.split('&').next()?;
@@ -758,7 +930,8 @@ struct RunEnv {
     task_timeout: Duration,
     enabled: Vec<String>,
     verifier: Option<Arc<dyn CandidateVerifier>>,
-    rate: Arc<crate::scope::RateLimiter>,
+    rate: Arc<crate::scope::HostRateLimiter>,
+    scope: Scope,
 }
 
 /// One agent's work: pick an adapter, enforce policy, invoke, record, verify.
@@ -778,7 +951,7 @@ async fn run_hypothesis(
     };
 
     let mode = tool.capabilities().mode;
-    if let Err(err) = scope::guard(&hypothesis.target, mode) {
+    if let Err(err) = scope::guard_in(&hypothesis.target, mode, &env.scope) {
         tracing::warn!(
             target = %hypothesis.target,
             tool = %tool.name(),
@@ -819,7 +992,7 @@ async fn run_hypothesis(
         "actor": hypothesis.actor,
     });
 
-    env.rate.acquire().await;
+    env.rate.acquire(&hypothesis.target).await;
     let started = std::time::Instant::now();
     match tokio::time::timeout(env.task_timeout, tool.invoke(task)).await {
         Ok(Ok(output)) => {

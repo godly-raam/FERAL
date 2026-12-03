@@ -13,14 +13,17 @@
 pub mod import;
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use serde_json::Value;
 
+use harness_core::scope::HostRateLimiter;
 use harness_core::tool::{
     Finding, SecurityTool, ToolCapabilities, ToolError, ToolMode, ToolOutput, ToolTask, VulnClass,
 };
+use harness_verify::{AuthContext, RequestTemplate};
 
 pub use import::{
     import_file, parse_burp_xml, parse_har, parse_openapi, parse_sarif, ImportedEndpoint,
@@ -48,6 +51,12 @@ pub struct HttpTool {
     client: reqwest::Client,
     sessions: BTreeMap<String, Session>,
     mode: ToolMode,
+    limiter: Option<Arc<HostRateLimiter>>,
+    /// When set, discovery requests are replayed through the role's live
+    /// session, so they get the same 401 refresh and CSRF handling as
+    /// verification instead of stale static headers.
+    auth: Option<Arc<AuthContext>>,
+    discovery_role: Option<String>,
 }
 
 impl HttpTool {
@@ -66,7 +75,23 @@ impl HttpTool {
                 .unwrap_or_else(|_| reqwest::Client::new()),
             sessions: BTreeMap::new(),
             mode: ToolMode::Active,
+            limiter: None,
+            auth: None,
+            discovery_role: None,
         }
+    }
+
+    /// Route requests through `auth` as `role` (see `[tools] discovery_role`).
+    pub fn with_auth_context(mut self, auth: Arc<AuthContext>, role: impl Into<String>) -> Self {
+        self.auth = Some(auth);
+        self.discovery_role = Some(role.into());
+        self
+    }
+
+    /// Pace requests per host, so a wide engagement never bursts one target.
+    pub fn with_rate_limit(mut self, per_second: Option<f64>) -> Self {
+        self.limiter = Some(Arc::new(HostRateLimiter::new(per_second)));
+        self
     }
 
     pub fn with_session(mut self, session: Session) -> Self {
@@ -79,17 +104,76 @@ impl HttpTool {
         self
     }
 
-    fn build(&self, target: &str, params: &Value) -> Result<reqwest::RequestBuilder, ToolError> {
+    /// Build a verifier request template from task params.
+    fn template(&self, params: &Value) -> RequestTemplate {
         let method = params
             .get("method")
             .and_then(Value::as_str)
             .unwrap_or("GET")
             .to_ascii_uppercase();
+        let path = params
+            .get("location")
+            .and_then(Value::as_str)
+            .unwrap_or("/")
+            .to_string();
+        let mut headers = BTreeMap::new();
+        if let Some(map) = params.get("headers").and_then(Value::as_object) {
+            for (name, value) in map {
+                if let Some(value) = value.as_str() {
+                    headers.insert(name.clone(), value.to_string());
+                }
+            }
+        }
+        RequestTemplate {
+            method,
+            path,
+            headers,
+            body: params.get("body").filter(|body| !body.is_null()).cloned(),
+        }
+    }
+
+    /// Perform the request either through the shared auth context or with the
+    /// adapter's own static sessions. Returns (status, location, body).
+    async fn exchange(&self, task: &ToolTask) -> Result<(u16, String, String), ToolError> {
+        if let (Some(auth), Some(default_role)) = (&self.auth, &self.discovery_role) {
+            let role = task
+                .params
+                .get("actor")
+                .and_then(Value::as_str)
+                .unwrap_or(default_role);
+            let template = self.template(&task.params);
+            let probe = auth
+                .send_named(&self.client, &task.target, &template, role, DEFAULT_TIMEOUT)
+                .await
+                .map_err(|err| ToolError::Execution(format!("request failed: {err}")))?;
+            return Ok((probe.status, probe.location.unwrap_or_default(), probe.text));
+        }
+
+        let request = self.build(&task.target, &task.params)?;
+        let response = request
+            .send()
+            .await
+            .map_err(|err| ToolError::Execution(format!("request failed: {err}")))?;
+        let status = response.status();
+        let location = response
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default()
+            .to_string();
+        let body = response
+            .text()
+            .await
+            .map_err(|err| ToolError::Execution(format!("cannot read body: {err}")))?;
+        Ok((status.as_u16(), location, body))
+    }
+
+    fn url_of(target: &str, params: &Value) -> String {
         let location = params
             .get("location")
             .and_then(Value::as_str)
             .unwrap_or(target);
-        let url = if location.starts_with("http://") || location.starts_with("https://") {
+        if location.starts_with("http://") || location.starts_with("https://") {
             location.to_string()
         } else {
             format!(
@@ -101,7 +185,16 @@ impl HttpTool {
                     format!("/{location}")
                 }
             )
-        };
+        }
+    }
+
+    fn build(&self, target: &str, params: &Value) -> Result<reqwest::RequestBuilder, ToolError> {
+        let method = params
+            .get("method")
+            .and_then(Value::as_str)
+            .unwrap_or("GET")
+            .to_ascii_uppercase();
+        let url = Self::url_of(target, params);
         let method = reqwest::Method::from_bytes(method.as_bytes())
             .map_err(|_| ToolError::Execution(format!("unsupported HTTP method '{method}'")))?;
         let mut request = self.client.request(method, url);
@@ -156,23 +249,12 @@ impl SecurityTool for HttpTool {
     }
 
     async fn invoke(&self, task: ToolTask) -> Result<ToolOutput, ToolError> {
-        let request = self.build(&task.target, &task.params)?;
-        let response = request
-            .send()
-            .await
-            .map_err(|err| ToolError::Execution(format!("request failed: {err}")))?;
-
-        let status = response.status();
-        let location = response
-            .headers()
-            .get(reqwest::header::LOCATION)
-            .and_then(|value| value.to_str().ok())
-            .unwrap_or_default()
-            .to_string();
-        let body = response
-            .text()
-            .await
-            .map_err(|err| ToolError::Execution(format!("cannot read body: {err}")))?;
+        if let Some(limiter) = &self.limiter {
+            limiter
+                .acquire(&Self::url_of(&task.target, &task.params))
+                .await;
+        }
+        let (status, location, body) = self.exchange(&task).await?;
         let snippet: String = body.chars().take(MAX_BODY).collect();
         let route = task
             .params
@@ -195,12 +277,12 @@ impl SecurityTool for HttpTool {
                         .and_then(Value::as_str)
                         .unwrap_or("GET"),
                     route,
-                    status.as_u16(),
+                    status,
                     body.len()
                 ),
                 0.5,
             )]
-        } else if status.is_success() && !status.is_redirection() {
+        } else if (200..300).contains(&status) {
             vec![Finding::new(
                 task.vuln_class,
                 route.clone(),
@@ -211,7 +293,7 @@ impl SecurityTool for HttpTool {
                         .and_then(Value::as_str)
                         .unwrap_or("GET"),
                     route,
-                    status.as_u16(),
+                    status,
                     location,
                     snippet.chars().take(200).collect::<String>()
                 ),
@@ -228,6 +310,60 @@ impl SecurityTool for HttpTool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn auth_context_routes_discovery_requests_through_the_role_session() {
+        use axum::http::{HeaderMap, StatusCode};
+        use axum::routing::get;
+        use axum::Router;
+
+        async fn private(headers: HeaderMap) -> StatusCode {
+            if headers
+                .get("authorization")
+                .and_then(|value| value.to_str().ok())
+                == Some("Bearer good")
+            {
+                StatusCode::OK
+            } else {
+                StatusCode::UNAUTHORIZED
+            }
+        }
+
+        let app = Router::new().route("/private", get(private));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let base = format!("http://{addr}");
+
+        let auth = AuthContext::default().with_role(harness_verify::Role {
+            name: "user_a".to_string(),
+            headers: [("Authorization".to_string(), "Bearer good".to_string())]
+                .into_iter()
+                .collect(),
+            values: BTreeMap::new(),
+        });
+        let tool = HttpTool::new().with_auth_context(Arc::new(auth), "user_a");
+        let mut task = ToolTask::new(base.clone(), VulnClass::Recon, "discovery crawl");
+        task.params = serde_json::json!({ "location": "/private" });
+
+        let output = tool.invoke(task).await.expect("invoke");
+        assert!(
+            output
+                .findings
+                .iter()
+                .any(|finding| finding.evidence.contains("HTTP 200")),
+            "the role's session must be applied: {:?}",
+            output.findings
+        );
+
+        // Unknown roles fail loudly instead of silently dropping the session.
+        let tool = HttpTool::new().with_auth_context(Arc::new(AuthContext::default()), "ghost");
+        let mut task = ToolTask::new(base, VulnClass::Recon, "discovery crawl");
+        task.params = serde_json::json!({ "location": "/private" });
+        assert!(tool.invoke(task).await.is_err());
+    }
 
     #[test]
     fn builds_absolute_and_relative_urls() {
