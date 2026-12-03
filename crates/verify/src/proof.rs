@@ -39,6 +39,8 @@ pub struct ProofArtifact {
     pub evidence: String,
     /// Commands/steps that reproduce the artifact against a fresh instance.
     pub reproducible_steps: Vec<String>,
+    /// Self-contained curl command with credentials masked.
+    pub curl: Option<String>,
 }
 
 impl ProofArtifact {
@@ -65,7 +67,13 @@ impl ProofArtifact {
             kind,
             evidence: truncate(&evidence, MAX_EVIDENCE),
             reproducible_steps,
+            curl: None,
         })
+    }
+
+    pub fn with_curl(mut self, curl: impl Into<String>) -> Self {
+        self.curl = Some(curl.into());
+        self
     }
 }
 

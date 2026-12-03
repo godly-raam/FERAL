@@ -1,29 +1,31 @@
-//! Callback verifier: proves a target initiated an out-of-band request that
-//! only this verification run could have triggered.
+//! Out-of-band callback verifier.
 //!
-//! The verifier starts a listener on the host, mints a per-run token, points
-//! the target's URL sink at `http://<docker-gateway>:<port>/<token>.png`, and
-//! only confirms when the target fetches that exact token. A token that was
-//! never sent is checked as a control, so a stale or spoofed hit cannot pass.
+//! The verifier starts a listener on the host, mints a per-run token, and
+//! replays the candidate request template with that token substituted wherever
+//! the template (or a URL-shaped parameter) says `{callback}`. It only confirms
+//! when the target itself fetches that exact token, and a control token that
+//! was never sent is never requested.
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use uuid::Uuid;
 
 use harness_core::tool::VulnClass;
 
+use crate::auth::{RequestTemplate, Role, REQUEST_TIMEOUT};
 use crate::engine::{Candidate, TargetContext, Verifier};
 use crate::error::VerifyError;
-use crate::juice::{create_session, path_of, REQUEST_TIMEOUT};
+use crate::http;
 use crate::proof::{ProofArtifact, ProofKind, Verdict};
 
 const CALLBACK_TIMEOUT: Duration = Duration::from_secs(10);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
-const MULTIPART_SINK: &str = "/profile/image/url";
+const URL_PARAMETER_HINTS: [&str; 6] = ["url", "uri", "link", "target", "image", "callback"];
 
 /// 1x1 transparent PNG, so image-fetching sinks treat the response as an image.
 const PNG: &[u8] = &[
@@ -162,7 +164,7 @@ impl Default for CallbackVerifier {
 impl CallbackVerifier {
     pub fn new() -> Self {
         Self {
-            client: reqwest::Client::new(),
+            client: http::client(),
             timeout: CALLBACK_TIMEOUT,
         }
     }
@@ -172,78 +174,51 @@ impl CallbackVerifier {
         self
     }
 
-    /// Juice Shop's image-link endpoint is multipart-only and takes the URL in
-    /// the `imageUrl` field; a JSON body is silently ignored by its parser.
-    /// A missing sink (non-Juice-Shop target) is recorded, not fatal.
-    async fn try_multipart_sink(
-        &self,
-        base: &str,
-        path: &str,
-        callback: &str,
-        probes: &mut Vec<String>,
-    ) -> Result<(), VerifyError> {
-        let session = match create_session(&self.client, base, "callback").await {
-            Ok(session) => session,
-            Err(err) => {
-                probes.push(format!("profile-image sink unavailable: {err}"));
-                return Ok(());
-            }
+    /// Templates that name the callback explicitly, plus a generic pass that
+    /// swaps every URL-shaped parameter for the callback URL.
+    fn probes(template: &RequestTemplate, callback: &str) -> Vec<RequestTemplate> {
+        let mut values = std::collections::BTreeMap::new();
+        values.insert("callback".to_string(), callback.to_string());
+        let rendered = template.render(&values);
+        let mut probes = vec![rendered.clone()];
+
+        if rendered.path.contains(callback) {
+            return probes;
+        }
+
+        let (route, query) = match rendered.path.split_once('?') {
+            Some((route, query)) => (route.to_string(), query.to_string()),
+            None => (rendered.path.clone(), String::new()),
         };
+        let mut keys: Vec<String> = query
+            .split('&')
+            .filter_map(|pair| pair.split_once('=').map(|(key, _)| key.to_string()))
+            .collect();
+        if keys.is_empty() {
+            keys = URL_PARAMETER_HINTS
+                .iter()
+                .map(|key| key.to_string())
+                .collect();
+        }
+        for key in keys {
+            let mut probe = rendered.clone();
+            probe.path = format!("{route}?{key}={}", encode(callback));
+            probes.push(probe);
+        }
 
-        let url = format!("{}{}", base.trim_end_matches('/'), path);
-        let form = reqwest::multipart::Form::new().text("imageUrl", callback.to_string());
-        let response = self
-            .client
-            .post(&url)
-            .timeout(REQUEST_TIMEOUT)
-            .multipart(form)
-            .header(reqwest::header::COOKIE, format!("token={}", session.token))
-            .send()
-            .await?;
-        probes.push(format!(
-            "POST {path} multipart imageUrl={callback} -> HTTP {}",
-            response.status()
-        ));
-        Ok(())
-    }
-
-    /// Generic probes for URL-bearing parameters on the candidate path.
-    async fn probe_parameters(
-        &self,
-        base: &str,
-        path: &str,
-        callback: &str,
-        probes: &mut Vec<String>,
-    ) {
-        let encoded: String = url::form_urlencoded::byte_serialize(callback.as_bytes()).collect();
-        let base_path = path.split('?').next().unwrap_or(path);
-        let mut urls = Vec::new();
-
-        if let Some((_, query)) = path.split_once('?') {
-            if let Some((key, _)) = query
-                .split('&')
-                .next()
-                .and_then(|pair| pair.split_once('='))
-            {
-                urls.push(format!("{base_path}?{key}={encoded}"));
+        if let Some(Value::Object(body)) = &rendered.body {
+            for key in body.keys() {
+                let mut probe = rendered.clone();
+                probe.body = Some(json!({ key: callback }));
+                probes.push(probe);
             }
         }
-        urls.push(format!("{base_path}?url={encoded}"));
-
-        for url in urls {
-            let target = format!("{}{}", base.trim_end_matches('/'), url);
-            match self
-                .client
-                .get(&target)
-                .timeout(REQUEST_TIMEOUT)
-                .send()
-                .await
-            {
-                Ok(response) => probes.push(format!("GET {url} -> HTTP {}", response.status())),
-                Err(err) => probes.push(format!("GET {url} -> error {err}")),
-            }
-        }
+        probes
     }
+}
+
+fn encode(value: &str) -> String {
+    url::form_urlencoded::byte_serialize(value.as_bytes()).collect()
 }
 
 #[async_trait]
@@ -261,36 +236,85 @@ impl Verifier for CallbackVerifier {
         let token = Uuid::new_v4().simple().to_string();
         let control = Uuid::new_v4().simple().to_string();
         let callback = listener.url(target.callback_host(), &token);
-        let path = path_of(&candidate.location)?;
+        let template = candidate.template()?;
+        let role = target
+            .auth()
+            .session_roles()
+            .first()
+            .map(|role| (*role).clone())
+            .unwrap_or_else(Role::anon);
 
         let mut probes = Vec::new();
         let mut hit = None;
-
-        let is_sink = path.contains(MULTIPART_SINK);
-        // A root-level candidate has no specific path to probe, so the known
-        // image-link sink is the meaningful replay for this target.
-        if is_sink || path == "/" {
-            let sink_path = if is_sink {
-                path.as_str()
-            } else {
-                MULTIPART_SINK
-            };
-            match self
-                .try_multipart_sink(target.base_url(), sink_path, &callback, &mut probes)
-                .await
+        for probe in CallbackVerifier::probes(&template, &callback) {
+            match http::send(
+                &self.client,
+                target.base_url(),
+                &probe,
+                &role,
+                REQUEST_TIMEOUT,
+            )
+            .await
             {
-                Ok(()) => hit = listener.wait_for(&token, PROBE_TIMEOUT).await,
-                Err(err) => probes.push(format!("sink request failed: {err}")),
+                Ok(response) => probes.push(format!(
+                    "{} {} -> HTTP {}",
+                    probe.method, probe.path, response.status
+                )),
+                Err(err) => probes.push(format!("{} {} -> error {err}", probe.method, probe.path)),
+            }
+            if let Some(found) = listener.wait_for(&token, PROBE_TIMEOUT).await {
+                hit = Some(found);
+                break;
             }
         }
 
-        if hit.is_none() && !is_sink {
-            self.probe_parameters(target.base_url(), &path, &callback, &mut probes)
-                .await;
-            hit = listener.wait_for(&token, PROBE_TIMEOUT).await;
+        // Some sinks only parse multipart bodies. Retry the templated body as
+        // a form before giving up; the field names come from the candidate,
+        // never from a hardcoded target schema.
+        if hit.is_none() {
+            if let Some(Value::Object(body)) = &template
+                .render(
+                    &[("callback".to_string(), callback.clone())]
+                        .into_iter()
+                        .collect(),
+                )
+                .body
+            {
+                let url = format!(
+                    "{}{}",
+                    target.base_url().trim_end_matches('/'),
+                    template.path
+                );
+                let mut form = reqwest::multipart::Form::new();
+                for (key, value) in body {
+                    let text = value
+                        .as_str()
+                        .map(str::to_string)
+                        .unwrap_or_else(|| value.to_string());
+                    form = form.text(key.clone(), text);
+                }
+                let mut request = self
+                    .client
+                    .post(&url)
+                    .timeout(REQUEST_TIMEOUT)
+                    .multipart(form);
+                for (name, value) in &role.headers {
+                    request = request.header(name, value);
+                }
+                match request.send().await {
+                    Ok(response) => probes.push(format!(
+                        "POST {} multipart -> HTTP {}",
+                        template.path,
+                        response.status()
+                    )),
+                    Err(err) => {
+                        probes.push(format!("POST {} multipart -> error {err}", template.path))
+                    }
+                }
+                hit = listener.wait_for(&token, PROBE_TIMEOUT).await;
+            }
         }
 
-        // One longer wait gives slow sinks a chance after the quick probes.
         if hit.is_none() {
             hit = listener.wait_for(&token, self.timeout).await;
         }
@@ -312,16 +336,21 @@ impl Verifier for CallbackVerifier {
             )));
         }
 
+        let curl = template.render(
+            &[("callback".to_string(), callback.clone())]
+                .into_iter()
+                .collect(),
+        );
+        let curl = curl.to_curl(target.base_url());
         let proof = ProofArtifact::new(
             ProofKind::Callback,
             format!(
-                "out-of-band callback: target fetched {callback} from {} ({} {}, UA '{}') after {}; control token {} was never requested",
+                "out-of-band callback: target fetched {callback} from {} ({} {}, UA '{}') after {}; control token {control} was never requested",
                 hit.peer,
                 hit.method,
                 hit.path,
                 hit.user_agent,
-                probes.join("; "),
-                control
+                probes.join("; ")
             ),
             vec![
                 "Start a fresh isolated target container".to_string(),
@@ -329,20 +358,16 @@ impl Verifier for CallbackVerifier {
                     "Start a callback listener on the host and mint token {token} (control {control})"
                 ),
                 format!(
-                    "Point the target's URL sink at http://{}:{}/{token}.png",
+                    "Send the candidate request with the URL parameter set to http://{}:{}/{token}.png",
                     target.callback_host(),
                     listener.port
                 ),
-                format!(
-                    "Observed {} {} from {}",
-                    hit.method, hit.path, hit.peer
-                ),
-                format!(
-                    "Candidate technique from the ledger: {}",
-                    candidate.technique
-                ),
+                format!("Observed {} {} from {}", hit.method, hit.path, hit.peer),
+                format!("Replay: {curl}"),
+                format!("Candidate technique from the ledger: {}", candidate.technique),
             ],
-        )?;
+        )?
+        .with_curl(curl);
         Ok(Some(Verdict::Confirmed(proof)))
     }
 }
@@ -371,6 +396,24 @@ mod tests {
             .expect("hit");
         assert!(hit.path.contains("abc.png"));
         assert!(!listener.saw("another-token"));
+    }
+
+    #[test]
+    fn probes_include_explicit_and_url_shaped_parameters() {
+        let template =
+            RequestTemplate::from_location(r#"POST /profile/image/url {"imageUrl":"{callback}"}"#)
+                .expect("template");
+        let probes = CallbackVerifier::probes(&template, "http://cb:9/t.png");
+        assert_eq!(
+            probes[0].body.as_ref().unwrap()["imageUrl"],
+            "http://cb:9/t.png"
+        );
+
+        let generic = RequestTemplate::get("/fetch?src=x");
+        let probes = CallbackVerifier::probes(&generic, "http://cb:9/t.png");
+        assert!(probes
+            .iter()
+            .any(|probe| probe.path.contains("src=http%3A%2F%2Fcb")));
     }
 
     #[test]

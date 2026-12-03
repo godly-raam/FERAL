@@ -1,4 +1,8 @@
+mod support;
+
 use std::time::Duration;
+
+use harness_verify::AuthContext;
 
 use harness_core::tool::VulnClass;
 use harness_verify::{Candidate, IdorVerifier, ProofKind, Sandbox, Verdict, Verifier};
@@ -9,6 +13,7 @@ fn candidate(location: &str, technique: &str) -> Candidate {
         location: location.to_string(),
         class: VulnClass::Idor,
         technique: technique.to_string(),
+        request: None,
     }
 }
 
@@ -23,6 +28,12 @@ async fn confirms_cross_account_basket_and_discards_public_catalog() {
     .expect("docker socket");
     let target = sandbox.spawn().await.expect("start isolated juice shop");
     let verifier = IdorVerifier::new();
+    let context = target
+        .context()
+        .with_auth(AuthContext::from_config(&support::juice_shop_auth()))
+        .authenticate()
+        .await
+        .expect("login flows");
 
     // Positive: a cross-account basket read, like the ledger's FoundCandidate.
     let positive = candidate(
@@ -30,7 +41,7 @@ async fn confirms_cross_account_basket_and_discards_public_catalog() {
         "change the numeric basket id and read another account's basket",
     );
     let verdict = verifier
-        .verify(&target.context(), &positive)
+        .verify(&context, &positive)
         .await
         .expect("verify")
         .expect("idor is supported");
@@ -39,7 +50,7 @@ async fn confirms_cross_account_basket_and_discards_public_catalog() {
         Verdict::Confirmed(proof) => {
             assert_eq!(proof.kind, ProofKind::DataLeak);
             assert!(proof.evidence.contains("cross-account read"));
-            assert!(proof.evidence.contains("own-basket control"));
+            assert!(proof.evidence.contains("own-object control"));
             assert!(proof.reproducible_steps.len() >= 5);
         }
         Verdict::Discarded { reason } => panic!("expected confirmation, discarded: {reason}"),
@@ -52,7 +63,7 @@ async fn confirms_cross_account_basket_and_discards_public_catalog() {
         "scanner flagged a numeric product endpoint as IDOR",
     );
     let verdict = verifier
-        .verify(&target.context(), &negative)
+        .verify(&context, &negative)
         .await
         .expect("verify")
         .expect("idor is supported");

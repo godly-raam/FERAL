@@ -13,9 +13,76 @@ max_concurrency: 1
 task_timeout_secs: 420
 tools:
   - nuclei
+# Two throwaway identities. The sandbox creates them inside its own disposable
+# instance, so the login flow below seeds accounts rather than assuming any.
+auth:
+  roles:
+    - name: user_a
+      email_template: "feral-user-a-{nonce}@example.test"
+      password: "Harness-Passw0rd!"
+      headers:
+        Authorization: "Bearer {token}"
+      login:
+        - method: POST
+          path: /api/Users
+          body:
+            email: "{email}"
+            password: "{password}"
+            passwordRepeat: "{password}"
+            securityQuestion:
+              id: 1
+            securityAnswer: feral
+          capture_name: uid
+          capture_pointer: /data/id
+        - method: POST
+          path: /rest/user/login
+          body:
+            email: "{email}"
+            password: "{password}"
+      capture:
+        - name: token
+          pointer: /authentication/token
+        - name: basket
+          pointer: /authentication/bid
+        - name: email
+          pointer: /authentication/umail
+    - name: user_b
+      email_template: "feral-user-b-{nonce}@example.test"
+      password: "Harness-Passw0rd!"
+      headers:
+        Authorization: "Bearer {token}"
+      login:
+        - method: POST
+          path: /api/Users
+          body:
+            email: "{email}"
+            password: "{password}"
+            passwordRepeat: "{password}"
+            securityQuestion:
+              id: 1
+            securityAnswer: feral
+          capture_name: uid
+          capture_pointer: /data/id
+        - method: POST
+          path: /rest/user/login
+          body:
+            email: "{email}"
+            password: "{password}"
+      capture:
+        - name: token
+          pointer: /authentication/token
+        - name: basket
+          pointer: /authentication/bid
+        - name: email
+          pointer: /authentication/umail
+
 candidates:
-  - /rest/basket/7
-  - /api/Products/1
+  - location: /rest/basket/7
+    vuln_class: idor
+  - location: /api/Users
+    vuln_class: auth_bypass
+  - location: /api/Products/1
+    vuln_class: idor
 budget:
   max_tokens: 250000
   max_tool_invocations: 5

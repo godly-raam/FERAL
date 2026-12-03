@@ -65,6 +65,7 @@ fn candidate(root: &std::path::Path, location: &str, class: VulnClass) -> Candid
         location: location.to_string(),
         class,
         technique: "semgrep static source analysis".to_string(),
+        request: None,
     }
 }
 

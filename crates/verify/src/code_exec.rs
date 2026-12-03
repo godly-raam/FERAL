@@ -14,10 +14,10 @@ use uuid::Uuid;
 
 use harness_core::tool::VulnClass;
 
+use crate::auth::{path_of, REQUEST_TIMEOUT};
 use crate::callback::CallbackListener;
 use crate::engine::{Candidate, TargetContext, Verifier};
 use crate::error::VerifyError;
-use crate::juice::{path_of, REQUEST_TIMEOUT};
 use crate::proof::{ProofArtifact, ProofKind, Verdict};
 
 const CALLBACK_TIMEOUT: Duration = Duration::from_secs(10);
@@ -215,6 +215,7 @@ mod tests {
             location: location.to_string(),
             class: VulnClass::Rce,
             technique: "append a shell command to the ping parameter".to_string(),
+            request: None,
         }
     }
 

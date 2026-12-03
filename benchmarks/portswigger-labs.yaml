@@ -13,10 +13,13 @@ max_concurrency: 2
 task_timeout_secs: 300
 tools:
   - burp
-methodology: methodology/idor-checklist.md
+skills_dir: methodology
 # Example lab cases only; edit for the specific lab before running.
 candidates:
-  - /my-account?id=wiener
+  - location: /my-account?id=wiener
+    vuln_class: idor
+  - location: /admin
+    vuln_class: auth_bypass
 budget:
   max_tokens: 200000
   max_tool_invocations: 10

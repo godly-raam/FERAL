@@ -1,4 +1,8 @@
+mod support;
+
 use std::time::Duration;
+
+use harness_verify::AuthContext;
 
 use harness_core::tool::VulnClass;
 use harness_verify::{AuthBypassVerifier, Candidate, ProofKind, Sandbox, Verdict, Verifier};
@@ -9,6 +13,7 @@ fn candidate(location: &str, technique: &str) -> Candidate {
         location: location.to_string(),
         class: VulnClass::AuthBypass,
         technique: technique.to_string(),
+        request: None,
     }
 }
 
@@ -23,7 +28,12 @@ async fn confirms_the_admin_directory_read_and_discards_a_protected_endpoint() {
     .expect("docker socket");
     let target = sandbox.spawn().await.expect("start isolated juice shop");
     let verifier = AuthBypassVerifier::new();
-    let context = target.context();
+    let context = target
+        .context()
+        .with_auth(AuthContext::from_config(&support::juice_shop_auth()))
+        .authenticate()
+        .await
+        .expect("login flows");
 
     // Positive: /api/Users is admin-only (anonymous -> 401) yet a plain
     // customer session receives the whole account directory.

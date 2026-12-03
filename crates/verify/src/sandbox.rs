@@ -11,6 +11,7 @@ use bollard::query_parameters::{
     CreateContainerOptions, RemoveContainerOptions, StartContainerOptions,
 };
 use bollard::Docker;
+use harness_core::config::SandboxConfig;
 
 use crate::engine::TargetContext;
 use crate::error::VerifyError;
@@ -22,6 +23,7 @@ pub struct Sandbox {
     image: String,
     port: u16,
     startup_timeout: Duration,
+    hardening: SandboxConfig,
 }
 
 impl Sandbox {
@@ -36,7 +38,15 @@ impl Sandbox {
             image: image.into(),
             port: port.max(1),
             startup_timeout,
+            hardening: SandboxConfig::default(),
         })
+    }
+
+    /// Apply resource, capability and filesystem limits to every ephemeral
+    /// verification container.
+    pub fn with_hardening(mut self, hardening: SandboxConfig) -> Self {
+        self.hardening = hardening;
+        self
     }
 
     /// Start one disposable target and wait until it answers HTTP.
@@ -58,11 +68,31 @@ impl Sandbox {
             }]),
         );
 
+        let mut tmpfs = HashMap::new();
+        if self.hardening.readonly_rootfs && self.hardening.tmpfs_mb > 0 {
+            tmpfs.insert(
+                "/tmp".to_string(),
+                format!("rw,noexec,nosuid,size={}m", self.hardening.tmpfs_mb),
+            );
+        }
+
         let config = ContainerCreateBody {
             image: Some(self.image.clone()),
             host_config: Some(HostConfig {
                 port_bindings: Some(bindings),
                 auto_remove: Some(true),
+                // Ephemeral, resource-capped and unprivileged: verification
+                // probes are untrusted by definition.
+                memory: Some((self.hardening.memory_mb as i64).saturating_mul(1024 * 1024)),
+                pids_limit: Some(self.hardening.pids_limit),
+                cap_drop: self.hardening.cap_drop_all.then(|| vec!["ALL".to_string()]),
+                security_opt: self
+                    .hardening
+                    .no_new_privileges
+                    .then(|| vec!["no-new-privileges:true".to_string()]),
+                readonly_rootfs: self.hardening.readonly_rootfs.then_some(true),
+                tmpfs: (!tmpfs.is_empty()).then_some(tmpfs),
+                network_mode: self.hardening.network.clone(),
                 ..Default::default()
             }),
             ..Default::default()
