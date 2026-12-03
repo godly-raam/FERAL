@@ -2,6 +2,8 @@
 //! against localhost/Docker/lab targets, never against public hosts.
 
 use std::net::IpAddr;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use url::Url;
 
@@ -107,6 +109,108 @@ fn classify(host: &str) -> TargetOrigin {
     }
 }
 
+/// Methods that change or remove server state. The harness never replays them
+/// unless an operator explicitly opts in; a planner cannot talk its way past
+/// this, because it is checked in Rust before any adapter is invoked.
+pub const DESTRUCTIVE_METHODS: [&str; 2] = ["DELETE", "PURGE"];
+
+/// Deterministic request policy. Scope allowlists come from the engagement,
+/// destructive methods are blocked here, and the rate limiter caps how fast a
+/// lab target is hit. Nothing about this is delegated to a model.
+#[derive(Debug, Clone)]
+pub struct Policy {
+    pub allowed_targets: Vec<String>,
+    pub allow_destructive_methods: bool,
+    pub max_requests_per_second: Option<f64>,
+}
+
+impl Policy {
+    pub fn for_scope(scope: &Scope) -> Self {
+        Self {
+            allowed_targets: scope.targets.clone(),
+            allow_destructive_methods: false,
+            max_requests_per_second: Some(5.0),
+        }
+    }
+
+    pub fn with_destructive_methods(mut self, allow: bool) -> Self {
+        self.allow_destructive_methods = allow;
+        self
+    }
+
+    pub fn with_rate_limit(mut self, per_second: Option<f64>) -> Self {
+        self.max_requests_per_second = per_second.filter(|rate| *rate > 0.0);
+        self
+    }
+
+    /// A target is only touched when it is one the operator configured.
+    pub fn allows_target(&self, target: &str) -> bool {
+        self.allowed_targets.iter().any(|allowed| allowed == target)
+    }
+
+    pub fn check_method(&self, method: &str) -> Result<(), ToolError> {
+        if self.allow_destructive_methods {
+            return Ok(());
+        }
+        let upper = method.to_ascii_uppercase();
+        if DESTRUCTIVE_METHODS.contains(&upper.as_str()) {
+            return Err(ToolError::OutOfScope(format!(
+                "{upper} is a destructive method; enable it explicitly in policy to replay it"
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Default policy: destructive methods blocked.
+pub fn guard_method(method: &str) -> Result<(), ToolError> {
+    let policy = Policy {
+        allowed_targets: Vec::new(),
+        allow_destructive_methods: false,
+        max_requests_per_second: None,
+    };
+    policy.check_method(method)
+}
+
+/// Spacing between outbound requests to one target. `acquire` never allows two
+/// callers inside the same interval.
+#[derive(Debug)]
+pub struct RateLimiter {
+    interval: Option<Duration>,
+    next: Mutex<Instant>,
+}
+
+impl RateLimiter {
+    pub fn new(per_second: Option<f64>) -> Self {
+        let interval = per_second
+            .filter(|rate| *rate > 0.0)
+            .map(|rate| Duration::from_secs_f64(1.0 / rate));
+        Self {
+            interval,
+            next: Mutex::new(Instant::now()),
+        }
+    }
+
+    pub async fn acquire(&self) {
+        let Some(interval) = self.interval else {
+            return;
+        };
+        let wait = {
+            let mut next = self
+                .next
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let now = Instant::now();
+            let scheduled = (*next).max(now);
+            *next = scheduled + interval;
+            scheduled.saturating_duration_since(now)
+        };
+        if !wait.is_zero() {
+            tokio::time::sleep(wait).await;
+        }
+    }
+}
+
 /// Refuse intrusive modes against public targets. Returns the inspected address.
 pub fn guard(target: &str, mode: ToolMode) -> Result<TargetAddress, ToolError> {
     let address = inspect(target)?;
@@ -146,6 +250,32 @@ mod tests {
             inspect("https://example.com/login").unwrap().origin,
             TargetOrigin::Public
         );
+    }
+
+    #[test]
+    fn destructive_methods_are_blocked_by_default() {
+        assert!(guard_method("GET").is_ok());
+        assert!(guard_method("POST").is_ok());
+        assert!(guard_method("delete").is_err());
+
+        let policy = Policy {
+            allowed_targets: vec!["http://127.0.0.1:3000".to_string()],
+            allow_destructive_methods: true,
+            max_requests_per_second: Some(5.0),
+        };
+        assert!(policy.check_method("DELETE").is_ok());
+        assert!(policy.allows_target("http://127.0.0.1:3000"));
+        assert!(!policy.allows_target("http://127.0.0.1:4000"));
+    }
+
+    #[tokio::test]
+    async fn rate_limiter_spaces_requests() {
+        let limiter = RateLimiter::new(Some(100.0));
+        let started = std::time::Instant::now();
+        limiter.acquire().await;
+        limiter.acquire().await;
+        limiter.acquire().await;
+        assert!(started.elapsed() >= Duration::from_millis(15));
     }
 
     #[test]

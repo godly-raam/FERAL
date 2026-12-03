@@ -13,6 +13,7 @@ pub mod ledger;
 pub mod orchestrator;
 pub mod planner;
 pub mod scope;
+pub mod skills;
 pub mod tool;
 
 pub use error::HarnessError;

@@ -9,7 +9,7 @@ pub enum HarnessError {
     Config(String),
 
     #[error("missing required secret: {0} (put it in .env, never commit it)")]
-    MissingSecret(&'static str),
+    MissingSecret(String),
 
     #[error("ledger error: {0}")]
     Ledger(#[from] sqlx::Error),

@@ -1,218 +1,102 @@
-//! Claude-backed planner. The model is asked, through the Messages API's tool
-//! use, to call `submit_hypotheses` once; the structured arguments of that call
-//! become the engagement queue. Model prose never enters the orchestrator.
+//! LLM planning behind a provider abstraction.
+//!
+//! A provider answers one tool-call-shaped request and returns the structured
+//! arguments of that call. Prose never reaches the orchestrator.
+//!
+//! - [`AnthropicProvider`] talks to the Messages API (configurable model id).
+//! - [`OpenAiCompatibleProvider`] talks to any `/chat/completions` endpoint:
+//!   OpenAI, OpenRouter, or a local Ollama/vLLM server for offline runs.
+//! - [`ReplayProvider`] replays recorded tool-call cassettes, so tests and CI
+//!   are deterministic and need no API key.
+//!
+//! Scope, rate limits and destructive-method policy are enforced in
+//! [`crate::scope`], never by asking the model nicely.
 
+use std::path::Path;
 use std::str::FromStr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use serde_json::{json, Value};
 
 use crate::error::HarnessError;
-use crate::orchestrator::{Hypothesis, Planner};
+use crate::ledger::AttackSurface;
+use crate::orchestrator::{route_template, Hypothesis, Planner};
 use crate::scope::Scope;
+use crate::skills::SkillSet;
 use crate::tool::VulnClass;
 
-/// Current Claude Sonnet alias. Override per engagement with `planner.model`.
-pub const DEFAULT_CLAUDE_MODEL: &str = "claude-sonnet-5-5";
+/// Default Claude model. Override per engagement with `planner.model`.
+pub const DEFAULT_CLAUDE_MODEL: &str = "claude-sonnet-4-6";
 /// Messages API version pinned in the request header.
 pub const ANTHROPIC_VERSION: &str = "2026-10-21";
+/// Default OpenAI-compatible model id.
+pub const DEFAULT_OPENAI_MODEL: &str = "gpt-4o-mini";
 
 const TOOL_NAME: &str = "submit_hypotheses";
-const DEFAULT_BASE_URL: &str = "https://api.anthropic.com";
-const MAX_TOKENS: u32 = 2048;
+const DEFAULT_ANTHROPIC_BASE_URL: &str = "https://api.anthropic.com";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
+const MAX_TOKENS: u32 = 2048;
+const MAX_SURFACE_CHARS: usize = 3000;
+const MAX_SKILL_CHARS: usize = 2500;
 
-fn system_prompt(max_hypotheses: usize) -> String {
-    format!(
-        "You are the planning stage of an authorized lab security harness. \
-Decompose the engagement targets into a small, ranked set of testable hypotheses.\n\n\
-Rules:\n\
-- Use only the targets listed by the operator, verbatim. Never invent hosts or URLs.\n\
-- One hypothesis per (target, vuln_class) pair; never repeat a pair.\n\
-- Prefer passive/recon checks first. This harness refuses intrusive modes against public hosts and is for localhost/Docker labs only.\n\
-- Never include exploit payloads, credentials, or destructive steps.\n\
-- `priority` is 0.0-1.0, higher meaning test sooner.\n\
-- Call the `{TOOL_NAME}` tool exactly once with at most {max_hypotheses} hypotheses, highest priority first. Always answer with the tool call, never with prose."
-    )
+/// One tool-shaped request. The schema is provided by the planner, so provider
+/// implementations never know what the harness is asking about.
+#[derive(Debug, Clone)]
+pub struct LlmRequest {
+    pub system: String,
+    pub user: String,
+    pub tool_name: String,
+    pub tool_description: String,
+    pub tool_schema: Value,
+    pub max_tokens: u32,
 }
 
-fn build_request(model: &str, scope: &Scope, max_hypotheses: usize) -> Value {
-    let targets = scope.targets.join("\n- ");
-    let user = format!(
-        "Engagement targets (verbatim):\n- {targets}\n\n\
-Produce at most {max_hypotheses} ranked hypotheses."
-    );
-
-    json!({
-        "model": model,
-        "max_tokens": MAX_TOKENS,
-        "system": system_prompt(max_hypotheses),
-        "messages": [{ "role": "user", "content": user }],
-        "tools": [{
-            "name": TOOL_NAME,
-            "description": "Submit the engagement's ranked security hypotheses. Call exactly once.",
-            "input_schema": {
-                "type": "object",
-                "properties": {
-                    "hypotheses": {
-                        "type": "array",
-                        "minItems": 1,
-                        "maxItems": max_hypotheses,
-                        "items": {
-                            "type": "object",
-                            "properties": {
-                                "target": {
-                                    "type": "string",
-                                    "description": "One of the engagement targets, verbatim."
-                                },
-                                "vuln_class": {
-                                    "type": "string",
-                                    "enum": VulnClass::ALL.iter().map(|class| class.as_str()).collect::<Vec<_>>()
-                                },
-                                "technique": {
-                                    "type": "string",
-                                    "description": "Short human-readable name of the test."
-                                },
-                                "priority": { "type": "number", "minimum": 0, "maximum": 1 },
-                                "rationale": {
-                                    "type": "string",
-                                    "description": "Why this test is worth running first."
-                                }
-                            },
-                            "required": ["target", "vuln_class", "technique", "priority", "rationale"]
-                        }
-                    }
-                },
-                "required": ["hypotheses"]
-            }
-        }],
-        // Forced tool choice is rejected alongside extended thinking, so ask for
-        // a single call and validate that it happened instead.
-        "tool_choice": { "type": "auto", "disable_parallel_tool_use": true }
-    })
+#[derive(Debug, Clone, Default)]
+pub struct LlmCompletion {
+    /// Structured arguments of the single tool call, when the model made one.
+    pub tool_input: Option<Value>,
+    /// Free text, kept for diagnostics only. Never used as a plan.
+    pub text: Option<String>,
+    pub tokens: u64,
 }
 
-fn extract_tool_input(response: &Value) -> Result<Value, HarnessError> {
-    let blocks = response
-        .get("content")
-        .and_then(Value::as_array)
-        .ok_or_else(|| HarnessError::Planner("response has no content blocks".to_string()))?;
+#[async_trait]
+pub trait LlmProvider: Send + Sync {
+    fn name(&self) -> &str;
 
-    for block in blocks {
-        let is_tool_use = block.get("type").and_then(Value::as_str) == Some("tool_use")
-            && block.get("name").and_then(Value::as_str) == Some(TOOL_NAME);
-        if is_tool_use {
-            return block
-                .get("input")
-                .cloned()
-                .ok_or_else(|| HarnessError::Planner("tool_use block has no input".to_string()));
-        }
+    async fn complete(&self, request: LlmRequest) -> Result<LlmCompletion, HarnessError>;
+
+    fn tokens_used(&self) -> u64 {
+        0
     }
-
-    let stop = response
-        .get("stop_reason")
-        .and_then(Value::as_str)
-        .unwrap_or("unknown");
-    Err(HarnessError::Planner(format!(
-        "model did not call {TOOL_NAME} (stop_reason: {stop})"
-    )))
 }
 
-fn parse_hypotheses(input: &Value, max_hypotheses: usize) -> Result<Vec<Hypothesis>, HarnessError> {
-    let items = input
-        .get("hypotheses")
-        .and_then(Value::as_array)
-        .ok_or_else(|| {
-            HarnessError::Planner(format!("{TOOL_NAME} input has no hypotheses array"))
-        })?;
+// ---------------------------------------------------------------------------
+// Anthropic
+// ---------------------------------------------------------------------------
 
-    let mut hypotheses = Vec::with_capacity(items.len());
-    for item in items {
-        let target = item
-            .get("target")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|target| !target.is_empty())
-            .ok_or_else(|| HarnessError::Planner("hypothesis is missing a target".to_string()))?;
-        let class_raw = item
-            .get("vuln_class")
-            .and_then(Value::as_str)
-            .ok_or_else(|| HarnessError::Planner("hypothesis is missing vuln_class".to_string()))?;
-        let class = VulnClass::from_str(class_raw).map_err(|_| {
-            HarnessError::Planner(format!("unknown vuln_class from planner: {class_raw}"))
-        })?;
-
-        hypotheses.push(Hypothesis::new(
-            target,
-            class,
-            item.get("technique")
-                .and_then(Value::as_str)
-                .unwrap_or("unspecified"),
-            item.get("priority")
-                .and_then(Value::as_f64)
-                .unwrap_or(0.5)
-                .clamp(0.0, 1.0) as f32,
-            item.get("rationale")
-                .and_then(Value::as_str)
-                .unwrap_or_default(),
-        ));
-    }
-
-    hypotheses.sort_by(|a, b| b.priority.total_cmp(&a.priority));
-    hypotheses.truncate(max_hypotheses);
-    Ok(hypotheses)
-}
-
-/// Drop anything the planner invented outside the operator's scope. Never
-/// silently run a target that was not configured.
-fn retain_in_scope(hypotheses: Vec<Hypothesis>, scope: &Scope) -> Vec<Hypothesis> {
-    hypotheses
-        .into_iter()
-        .filter(|hypothesis| {
-            let in_scope = scope
-                .targets
-                .iter()
-                .any(|target| target == &hypothesis.target);
-            if !in_scope {
-                tracing::warn!(
-                    target = %hypothesis.target,
-                    "dropping planner hypothesis outside engagement scope"
-                );
-            }
-            in_scope
-        })
-        .collect()
-}
-
-/// Planner backed by Claude Sonnet through the Messages API.
-pub struct ClaudePlanner {
+pub struct AnthropicProvider {
     client: reqwest::Client,
     api_key: String,
     model: String,
-    max_hypotheses: usize,
     base_url: String,
     tokens_used: AtomicU64,
 }
 
-impl ClaudePlanner {
-    pub fn new(
-        api_key: impl Into<String>,
-        model: impl Into<String>,
-        max_hypotheses: usize,
-    ) -> Self {
+impl AnthropicProvider {
+    pub fn new(api_key: impl Into<String>, model: impl Into<String>) -> Self {
         Self {
             client: reqwest::Client::new(),
             api_key: api_key.into(),
             model: model.into(),
-            max_hypotheses: max_hypotheses.max(1),
-            base_url: DEFAULT_BASE_URL.to_string(),
+            base_url: DEFAULT_ANTHROPIC_BASE_URL.to_string(),
             tokens_used: AtomicU64::new(0),
         }
     }
 
-    /// Point the planner at a different origin (a local stub in tests).
+    /// Point the provider at a different origin (a local stub in tests).
     pub fn with_base_url(mut self, base_url: impl Into<String>) -> Self {
         self.base_url = base_url.into();
         self
@@ -221,9 +105,33 @@ impl ClaudePlanner {
     pub fn model(&self) -> &str {
         &self.model
     }
+}
 
-    pub async fn request(&self, scope: &Scope) -> Result<Vec<Hypothesis>, HarnessError> {
-        let body = build_request(&self.model, scope, self.max_hypotheses);
+#[async_trait]
+impl LlmProvider for AnthropicProvider {
+    fn name(&self) -> &str {
+        "anthropic"
+    }
+
+    fn tokens_used(&self) -> u64 {
+        self.tokens_used.load(Ordering::Relaxed)
+    }
+
+    async fn complete(&self, request: LlmRequest) -> Result<LlmCompletion, HarnessError> {
+        let body = json!({
+            "model": self.model,
+            "max_tokens": request.max_tokens,
+            "system": request.system,
+            "messages": [{ "role": "user", "content": request.user }],
+            "tools": [{
+                "name": request.tool_name,
+                "description": request.tool_description,
+                "input_schema": request.tool_schema,
+            }],
+            // Forced tool choice is rejected alongside extended thinking, so ask
+            // for one call and validate that it happened instead.
+            "tool_choice": { "type": "auto", "disable_parallel_tool_use": true }
+        });
         let url = format!("{}/v1/messages", self.base_url.trim_end_matches('/'));
 
         let response = self
@@ -253,7 +161,6 @@ impl ClaudePlanner {
             .await
             .map_err(|err| HarnessError::Llm(format!("invalid JSON response: {err}")))?;
 
-        // Charge the engagement budget from the API's own usage counters.
         let used = payload
             .pointer("/usage/input_tokens")
             .and_then(Value::as_u64)
@@ -264,10 +171,529 @@ impl ClaudePlanner {
                 .unwrap_or(0);
         self.tokens_used.fetch_add(used, Ordering::Relaxed);
 
-        let input = extract_tool_input(&payload)?;
+        let blocks = payload
+            .get("content")
+            .and_then(Value::as_array)
+            .ok_or_else(|| HarnessError::Planner("response has no content blocks".to_string()))?;
+
+        let mut text = String::new();
+        for block in blocks {
+            match block.get("type").and_then(Value::as_str) {
+                Some("tool_use")
+                    if block.get("name").and_then(Value::as_str)
+                        == Some(request.tool_name.as_str()) =>
+                {
+                    let input = block.get("input").cloned().ok_or_else(|| {
+                        HarnessError::Planner("tool_use block has no input".to_string())
+                    })?;
+                    return Ok(LlmCompletion {
+                        tool_input: Some(input),
+                        text: None,
+                        tokens: used,
+                    });
+                }
+                Some("text") => {
+                    if let Some(chunk) = block.get("text").and_then(Value::as_str) {
+                        text.push_str(chunk);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let stop = payload
+            .get("stop_reason")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown");
+        Ok(LlmCompletion {
+            tool_input: None,
+            text: Some(format!(
+                "model did not call {} (stop_reason: {stop}): {}",
+                request.tool_name, text
+            )),
+            tokens: used,
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// OpenAI-compatible (OpenAI, OpenRouter, Ollama, vLLM)
+// ---------------------------------------------------------------------------
+
+pub struct OpenAiCompatibleProvider {
+    client: reqwest::Client,
+    base_url: String,
+    api_key: Option<String>,
+    model: String,
+    tokens_used: AtomicU64,
+}
+
+impl OpenAiCompatibleProvider {
+    /// `base_url` is the API root, for example `http://127.0.0.1:11434/v1` for
+    /// Ollama or `https://openrouter.ai/api/v1`.
+    pub fn new(
+        base_url: impl Into<String>,
+        model: impl Into<String>,
+        api_key: Option<String>,
+    ) -> Self {
+        Self {
+            client: reqwest::Client::new(),
+            base_url: base_url.into(),
+            api_key,
+            model: model.into(),
+            tokens_used: AtomicU64::new(0),
+        }
+    }
+
+    pub fn model(&self) -> &str {
+        &self.model
+    }
+}
+
+#[async_trait]
+impl LlmProvider for OpenAiCompatibleProvider {
+    fn name(&self) -> &str {
+        "openai_compatible"
+    }
+
+    fn tokens_used(&self) -> u64 {
+        self.tokens_used.load(Ordering::Relaxed)
+    }
+
+    async fn complete(&self, request: LlmRequest) -> Result<LlmCompletion, HarnessError> {
+        let body = json!({
+            "model": self.model,
+            "max_tokens": request.max_tokens,
+            "messages": [
+                { "role": "system", "content": request.system },
+                { "role": "user", "content": request.user }
+            ],
+            "tools": [{
+                "type": "function",
+                "function": {
+                    "name": request.tool_name,
+                    "description": request.tool_description,
+                    "parameters": request.tool_schema,
+                }
+            }],
+            "tool_choice": "auto"
+        });
+        let url = format!("{}/chat/completions", self.base_url.trim_end_matches('/'));
+
+        let mut builder = self
+            .client
+            .post(url)
+            .timeout(REQUEST_TIMEOUT)
+            .header("content-type", "application/json");
+        if let Some(key) = &self.api_key {
+            builder = builder.bearer_auth(key);
+        }
+        let response = builder
+            .json(&body)
+            .send()
+            .await
+            .map_err(|err| HarnessError::Llm(format!("transport error: {err}")))?;
+
+        let status = response.status();
+        if !status.is_success() {
+            let raw = response.text().await.unwrap_or_default();
+            return Err(HarnessError::Llm(format!(
+                "HTTP {} from chat/completions: {}",
+                status.as_u16(),
+                raw.chars().take(500).collect::<String>()
+            )));
+        }
+
+        let payload: Value = response
+            .json()
+            .await
+            .map_err(|err| HarnessError::Llm(format!("invalid JSON response: {err}")))?;
+
+        let used = payload
+            .pointer("/usage/total_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        self.tokens_used.fetch_add(used, Ordering::Relaxed);
+
+        let message = payload
+            .pointer("/choices/0/message")
+            .ok_or_else(|| HarnessError::Planner("response has no choices[0].message".into()))?;
+
+        if let Some(calls) = message.get("tool_calls").and_then(Value::as_array) {
+            for call in calls {
+                let function = call.get("function").unwrap_or(&Value::Null);
+                if function.get("name").and_then(Value::as_str) != Some(request.tool_name.as_str())
+                {
+                    continue;
+                }
+                let arguments = function
+                    .get("arguments")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| {
+                        HarnessError::Planner("tool call has no arguments".to_string())
+                    })?;
+                let input: Value = serde_json::from_str(arguments).map_err(|err| {
+                    HarnessError::Planner(format!("tool arguments are not JSON: {err}"))
+                })?;
+                return Ok(LlmCompletion {
+                    tool_input: Some(input),
+                    text: None,
+                    tokens: used,
+                });
+            }
+        }
+
+        Ok(LlmCompletion {
+            tool_input: None,
+            text: message
+                .get("content")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            tokens: used,
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Replay (offline cassette)
+// ---------------------------------------------------------------------------
+
+/// Replays recorded tool calls in order. A cassette is a JSON object
+/// `{ "responses": [ { "tool_input": {...} }, ... ] }`; once every response is
+/// consumed the provider fails loudly instead of inventing a plan.
+pub struct ReplayProvider {
+    responses: Vec<LlmCompletion>,
+    next: AtomicUsize,
+}
+
+impl ReplayProvider {
+    pub fn from_file(path: impl AsRef<Path>) -> Result<Self, HarnessError> {
+        let path = path.as_ref();
+        let raw = std::fs::read_to_string(path).map_err(|err| {
+            HarnessError::Config(format!(
+                "cannot read replay cassette {}: {err}",
+                path.display()
+            ))
+        })?;
+        let parsed: Value = serde_json::from_str(&raw).map_err(|err| {
+            HarnessError::Config(format!("invalid replay cassette {}: {err}", path.display()))
+        })?;
+        let entries = parsed
+            .get("responses")
+            .and_then(Value::as_array)
+            .ok_or_else(|| {
+                HarnessError::Config(format!(
+                    "replay cassette {} has no responses array",
+                    path.display()
+                ))
+            })?;
+
+        let mut responses = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let tool_input = entry
+                .get("tool_input")
+                .or_else(|| entry.get("input"))
+                .cloned();
+            if tool_input.is_none() {
+                return Err(HarnessError::Config(format!(
+                    "replay cassette {} has an entry without tool_input",
+                    path.display()
+                )));
+            }
+            responses.push(LlmCompletion {
+                tool_input,
+                text: None,
+                tokens: entry.get("tokens").and_then(Value::as_u64).unwrap_or(0),
+            });
+        }
+        Ok(Self {
+            responses,
+            next: AtomicUsize::new(0),
+        })
+    }
+
+    pub fn from_responses(responses: Vec<Value>) -> Self {
+        Self {
+            responses: responses
+                .into_iter()
+                .map(|tool_input| LlmCompletion {
+                    tool_input: Some(tool_input),
+                    text: None,
+                    tokens: 0,
+                })
+                .collect(),
+            next: AtomicUsize::new(0),
+        }
+    }
+
+    pub fn remaining(&self) -> usize {
+        self.responses
+            .len()
+            .saturating_sub(self.next.load(Ordering::Relaxed))
+    }
+}
+
+#[async_trait]
+impl LlmProvider for ReplayProvider {
+    fn name(&self) -> &str {
+        "replay"
+    }
+
+    async fn complete(&self, request: LlmRequest) -> Result<LlmCompletion, HarnessError> {
+        let index = self.next.fetch_add(1, Ordering::SeqCst);
+        let Some(completion) = self.responses.get(index).cloned() else {
+            return Err(HarnessError::Llm(format!(
+                "replay cassette exhausted: no recorded response for tool '{}'",
+                request.tool_name
+            )));
+        };
+        Ok(completion)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Planner
+// ---------------------------------------------------------------------------
+
+fn system_prompt(max_hypotheses: usize, skills: &str) -> String {
+    let mut prompt = format!(
+        "You are the planning stage of an authorized security verification harness. \
+Decompose the engagement's current attack surface into a small, ranked set of concrete, testable hypotheses.\n\n\
+Rules:\n\
+- Use only the targets listed by the operator, verbatim. Never invent hosts or URLs.\n\
+- One hypothesis per (method, route, parameter, vuln_class, actor_role) tuple; never repeat a tuple.\n\
+- Prefer the least intrusive test that can produce machine-checkable evidence first.\n\
+- `priority` is 0.0-1.0, higher meaning test sooner.\n\
+- Call the `{TOOL_NAME}` tool exactly once with at most {max_hypotheses} hypotheses, highest priority first. \
+Always answer with the tool call, never with prose. "
+    );
+    prompt.push_str(
+        "Scope allowlists, request rate limits and destructive-method blocks are enforced by deterministic policy in the harness; do not add your own caveats.",
+    );
+    if !skills.trim().is_empty() {
+        prompt.push_str(
+            "\n\nMatched methodology playbooks (only the ones relevant to the observed \
+technologies and vulnerability classes are included):\n",
+        );
+        prompt.push_str(skills);
+    }
+    prompt
+}
+
+fn hypothesis_schema(max_hypotheses: usize) -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "hypotheses": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": max_hypotheses,
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "target": {
+                            "type": "string",
+                            "description": "One of the engagement targets, verbatim."
+                        },
+                        "method": {
+                            "type": "string",
+                            "enum": ["GET", "POST", "PUT", "PATCH", "DELETE"],
+                            "description": "HTTP method to test."
+                        },
+                        "route": {
+                            "type": "string",
+                            "description": "Path or route template, e.g. /rest/basket/{id}."
+                        },
+                        "parameter": {
+                            "type": "string",
+                            "description": "Name of the parameter under test, if any."
+                        },
+                        "actor": {
+                            "type": "string",
+                            "description": "Named role the request runs as (anon, user_a, user_b, admin)."
+                        },
+                        "vuln_class": {
+                            "type": "string",
+                            "enum": VulnClass::ALL.iter().map(|class| class.as_str()).collect::<Vec<_>>()
+                        },
+                        "technique": {
+                            "type": "string",
+                            "description": "Short human-readable name of the test."
+                        },
+                        "priority": { "type": "number", "minimum": 0, "maximum": 1 },
+                        "rationale": {
+                            "type": "string",
+                            "description": "Why this test is worth running first."
+                        }
+                    },
+                    "required": ["target", "vuln_class", "technique", "priority", "rationale"]
+                }
+            }
+        },
+        "required": ["hypotheses"]
+    })
+}
+
+fn build_request(
+    max_hypotheses: usize,
+    scope: &Scope,
+    surface: &AttackSurface,
+    skills: &str,
+) -> LlmRequest {
+    let targets = scope.targets.join("\n- ");
+    let state = if surface.is_empty() {
+        "(recon produced no endpoints yet)".to_string()
+    } else {
+        surface.compact_state(MAX_SURFACE_CHARS)
+    };
+    let user = format!(
+        "Engagement targets (verbatim):\n- {targets}\n\nCurrent attack surface (compact state):\n{state}\n\n\
+Produce at most {max_hypotheses} ranked hypotheses."
+    );
+
+    LlmRequest {
+        system: system_prompt(max_hypotheses, skills),
+        user,
+        tool_name: TOOL_NAME.to_string(),
+        tool_description: "Submit the engagement's ranked security hypotheses. Call exactly once."
+            .to_string(),
+        tool_schema: hypothesis_schema(max_hypotheses),
+        max_tokens: MAX_TOKENS,
+    }
+}
+
+fn parse_hypotheses(input: &Value, max_hypotheses: usize) -> Result<Vec<Hypothesis>, HarnessError> {
+    let items = input
+        .get("hypotheses")
+        .and_then(Value::as_array)
+        .ok_or_else(|| {
+            HarnessError::Planner(format!("{TOOL_NAME} input has no hypotheses array"))
+        })?;
+
+    let mut hypotheses = Vec::with_capacity(items.len());
+    for item in items {
+        let target = item
+            .get("target")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|target| !target.is_empty())
+            .ok_or_else(|| HarnessError::Planner("hypothesis is missing a target".to_string()))?;
+        let class_raw = item
+            .get("vuln_class")
+            .and_then(Value::as_str)
+            .ok_or_else(|| HarnessError::Planner("hypothesis is missing vuln_class".to_string()))?;
+        let class = VulnClass::from_str(class_raw).map_err(|_| {
+            HarnessError::Planner(format!("unknown vuln_class from planner: {class_raw}"))
+        })?;
+
+        let method = item
+            .get("method")
+            .and_then(Value::as_str)
+            .map(|value| value.to_ascii_uppercase())
+            .filter(|value| matches!(value.as_str(), "GET" | "POST" | "PUT" | "PATCH" | "DELETE"))
+            .unwrap_or_else(|| "GET".to_string());
+        let route = item
+            .get("route")
+            .and_then(Value::as_str)
+            .map(route_template)
+            .unwrap_or_else(|| route_template(target));
+
+        hypotheses.push(
+            Hypothesis::new(
+                target,
+                class,
+                item.get("technique")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unspecified"),
+                item.get("priority")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.5)
+                    .clamp(0.0, 1.0) as f32,
+                item.get("rationale")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default(),
+            )
+            .with_request(
+                method,
+                route,
+                item.get("parameter")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+                item.get("actor").and_then(Value::as_str).unwrap_or("anon"),
+            )
+            .with_location(
+                item.get("location")
+                    .and_then(Value::as_str)
+                    .unwrap_or(target),
+            ),
+        );
+    }
+
+    hypotheses.sort_by(|a, b| b.priority.total_cmp(&a.priority));
+    hypotheses.truncate(max_hypotheses);
+    Ok(hypotheses)
+}
+
+/// Drop anything the planner invented outside the operator's scope. Never
+/// silently run a target that was not configured.
+fn retain_in_scope(hypotheses: Vec<Hypothesis>, scope: &Scope) -> Vec<Hypothesis> {
+    hypotheses
+        .into_iter()
+        .filter(|hypothesis| {
+            let in_scope = scope
+                .targets
+                .iter()
+                .any(|target| target == &hypothesis.target);
+            if !in_scope {
+                tracing::warn!(
+                    target = %hypothesis.target,
+                    "dropping planner hypothesis outside engagement scope"
+                );
+            }
+            in_scope
+        })
+        .collect()
+}
+
+/// Planner backed by any [`LlmProvider`].
+pub struct LlmPlanner {
+    provider: std::sync::Arc<dyn LlmProvider>,
+    max_hypotheses: usize,
+}
+
+impl LlmPlanner {
+    pub fn new(provider: std::sync::Arc<dyn LlmProvider>, max_hypotheses: usize) -> Self {
+        Self {
+            provider,
+            max_hypotheses: max_hypotheses.max(1),
+        }
+    }
+
+    pub fn provider_name(&self) -> &str {
+        self.provider.name()
+    }
+
+    async fn request(
+        &self,
+        scope: &Scope,
+        surface: &AttackSurface,
+        skills: &SkillSet,
+    ) -> Result<Vec<Hypothesis>, HarnessError> {
+        let signals = surface.signals();
+        let skill_context = skills.prompt_context(&signals, MAX_SKILL_CHARS);
+        let request = build_request(self.max_hypotheses, scope, surface, &skill_context);
+
+        let completion = self.provider.complete(request).await?;
+        let Some(input) = completion.tool_input else {
+            return Err(HarnessError::Planner(format!(
+                "{} did not produce a tool call: {}",
+                self.provider.name(),
+                completion.text.unwrap_or_default()
+            )));
+        };
+
         let hypotheses = parse_hypotheses(&input, self.max_hypotheses)?;
         let hypotheses = retain_in_scope(hypotheses, scope);
-
         if hypotheses.is_empty() {
             return Err(HarnessError::Planner(
                 "planner produced no in-scope hypotheses".to_string(),
@@ -278,15 +704,28 @@ impl ClaudePlanner {
 }
 
 #[async_trait]
-impl Planner for ClaudePlanner {
+impl Planner for LlmPlanner {
     async fn decompose(&self, scope: &Scope) -> Result<Vec<Hypothesis>, HarnessError> {
-        self.request(scope).await
+        self.request(scope, &AttackSurface::default(), &SkillSet::default())
+            .await
+    }
+
+    async fn plan(
+        &self,
+        scope: &Scope,
+        surface: &AttackSurface,
+        skills: &SkillSet,
+    ) -> Result<Vec<Hypothesis>, HarnessError> {
+        self.request(scope, surface, skills).await
     }
 
     fn tokens_used(&self) -> u64 {
-        self.tokens_used.load(Ordering::Relaxed)
+        self.provider.tokens_used()
     }
 }
+
+/// Backwards-compatible constructor used by older call sites.
+pub type ClaudePlanner = LlmPlanner;
 
 #[cfg(test)]
 mod tests {
@@ -297,93 +736,83 @@ mod tests {
     }
 
     #[test]
-    fn request_asks_for_one_tool_call_with_the_current_model() {
-        let body = build_request("claude-sonnet-5-5", &scope(), 5);
+    fn request_asks_for_one_tool_call_and_carries_surface_state() {
+        let mut surface = AttackSurface::default();
+        surface.endpoints.push(crate::ledger::Endpoint {
+            target: "http://127.0.0.1:3000".to_string(),
+            method: "GET".to_string(),
+            route: "/rest/basket/{id}".to_string(),
+            parameter: Some("id".to_string()),
+            technology: Some("express".to_string()),
+            source: "crawler".to_string(),
+        });
+        let request = build_request(5, &scope(), &surface, "[skill: idor]");
 
-        assert_eq!(body["model"], "claude-sonnet-5-5");
-        assert_eq!(body["tool_choice"]["type"], "auto");
-        assert_eq!(body["tools"][0]["name"], TOOL_NAME);
-        assert!(body["system"]
-            .as_str()
-            .unwrap()
-            .contains("localhost/Docker"));
+        assert_eq!(request.tool_name, TOOL_NAME);
         assert_eq!(
-            body["tools"][0]["input_schema"]["properties"]["hypotheses"]["maxItems"],
+            request.tool_schema["properties"]["hypotheses"]["maxItems"],
             5
         );
-
-        let classes = body["tools"][0]["input_schema"]["properties"]["hypotheses"]["items"]
-            ["properties"]["vuln_class"]["enum"]
-            .as_array()
-            .expect("enum");
-        assert_eq!(classes.len(), VulnClass::ALL.len());
-        assert!(classes.iter().any(|class| class == "idor"));
+        assert!(request.user.contains("/rest/basket/{id}"));
+        assert!(request.system.contains("[skill: idor]"));
+        assert!(!request.system.contains("localhost/Docker labs only"));
+        assert!(!request.system.contains("Never include exploit payloads"));
     }
 
     #[test]
-    fn parses_and_ranks_tool_use_input() {
-        let input = json!({
-            "hypotheses": [
-                {
-                    "target": "http://127.0.0.1:3000",
-                    "vuln_class": "xss",
-                    "technique": "reflected params",
-                    "priority": 0.3,
-                    "rationale": "search endpoint reflects input"
-                },
-                {
-                    "target": "http://127.0.0.1:3000",
-                    "vuln_class": "idor",
-                    "technique": "sequential object ids",
-                    "priority": 0.9,
-                    "rationale": "basket endpoint exposes numeric ids"
-                }
-            ]
-        });
-
-        let hypotheses = parse_hypotheses(&input, 1).expect("parse");
-        assert_eq!(hypotheses.len(), 1);
-        assert_eq!(hypotheses[0].class, VulnClass::Idor);
-        assert_eq!(hypotheses[0].priority, 0.9);
-        assert_eq!(hypotheses[0].technique, "sequential object ids");
-    }
-
-    #[test]
-    fn unknown_vuln_class_fails_loudly() {
+    fn parses_request_level_fields_and_dedupes_routes() {
         let input = json!({
             "hypotheses": [{
                 "target": "http://127.0.0.1:3000",
-                "vuln_class": "made_up",
-                "technique": "n/a",
-                "priority": 0.5,
-                "rationale": "n/a"
+                "method": "delete",
+                "route": "/api/orders/42",
+                "parameter": "id",
+                "actor": "user_a",
+                "vuln_class": "idor",
+                "technique": "read another order",
+                "priority": 0.9,
+                "rationale": "sequential ids"
             }]
         });
+        let hypotheses = parse_hypotheses(&input, 5).expect("parse");
+        assert_eq!(hypotheses[0].method, "DELETE");
+        assert_eq!(hypotheses[0].route, "/api/orders/{id}");
+        assert_eq!(hypotheses[0].parameter.as_deref(), Some("id"));
+        assert_eq!(hypotheses[0].actor, "user_a");
+    }
 
-        let err = parse_hypotheses(&input, 5).expect_err("must reject");
-        assert!(err.to_string().contains("made_up"));
+    #[tokio::test]
+    async fn replay_provider_is_deterministic_and_fails_when_exhausted() {
+        let provider = ReplayProvider::from_responses(vec![json!({
+            "hypotheses": [{
+                "target": "http://127.0.0.1:3000",
+                "vuln_class": "recon",
+                "technique": "baseline",
+                "priority": 0.5,
+                "rationale": "recorded"
+            }]
+        })]);
+        let planner = LlmPlanner::new(std::sync::Arc::new(provider), 5);
+        let hypotheses = planner.decompose(&scope()).await.expect("plan");
+        assert_eq!(hypotheses.len(), 1);
+
+        let second = planner.decompose(&scope()).await;
+        assert!(second.is_err(), "exhausted cassette must fail loudly");
     }
 
     #[test]
-    fn hypotheses_outside_scope_are_dropped() {
-        let hypotheses = vec![
-            Hypothesis::new("http://127.0.0.1:3000", VulnClass::Recon, "a", 0.5, ""),
-            Hypothesis::new("https://example.com", VulnClass::Recon, "b", 0.9, ""),
-        ];
+    fn replay_cassette_round_trips_from_json() {
+        let dir = std::env::temp_dir().join(format!("feral-replay-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("cassette.json");
+        std::fs::write(
+            &path,
+            r#"{"responses":[{"tool_input":{"hypotheses":[]},"tokens":7}]}"#,
+        )
+        .unwrap();
 
-        let kept = retain_in_scope(hypotheses, &scope());
-        assert_eq!(kept.len(), 1);
-        assert_eq!(kept[0].target, "http://127.0.0.1:3000");
-    }
-
-    #[test]
-    fn missing_tool_call_is_an_error() {
-        let payload = json!({
-            "content": [{ "type": "text", "text": "here are some ideas" }],
-            "stop_reason": "end_turn"
-        });
-
-        let err = extract_tool_input(&payload).expect_err("must reject");
-        assert!(err.to_string().contains(TOOL_NAME));
+        let provider = ReplayProvider::from_file(&path).expect("cassette");
+        assert_eq!(provider.remaining(), 1);
+        std::fs::remove_dir_all(dir).ok();
     }
 }

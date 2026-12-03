@@ -17,6 +17,7 @@ use thiserror::Error;
 use uuid::Uuid;
 
 use crate::error::HarnessError;
+use crate::skills::Signals;
 use crate::tool::{UnknownVulnClass, VulnClass};
 
 const SCHEMA: &[&str] = &[
@@ -43,6 +44,51 @@ const SCHEMA: &[&str] = &[
         ts         TEXT NOT NULL
     )",
     "CREATE INDEX IF NOT EXISTS idx_proofs_ledger ON proofs (ledger_id)",
+    // Structured attack surface. Sub-agents write compact rows here; the
+    // supervisor planner only ever reads this state, never raw HTTP bodies.
+    "CREATE TABLE IF NOT EXISTS endpoints (
+        id          INTEGER PRIMARY KEY AUTOINCREMENT,
+        target      TEXT NOT NULL,
+        method      TEXT NOT NULL,
+        route       TEXT NOT NULL,
+        parameter   TEXT,
+        technology  TEXT,
+        source      TEXT NOT NULL,
+        ts          TEXT NOT NULL,
+        UNIQUE(target, method, route, parameter)
+    )",
+    "CREATE TABLE IF NOT EXISTS identities (
+        id          INTEGER PRIMARY KEY AUTOINCREMENT,
+        target      TEXT NOT NULL,
+        role        TEXT NOT NULL,
+        identifiers TEXT NOT NULL,
+        ts          TEXT NOT NULL,
+        UNIQUE(target, role)
+    )",
+    "CREATE TABLE IF NOT EXISTS hypotheses (
+        id           TEXT PRIMARY KEY,
+        dedupe_key   TEXT NOT NULL UNIQUE,
+        target       TEXT NOT NULL,
+        method       TEXT NOT NULL,
+        route        TEXT NOT NULL,
+        parameter    TEXT,
+        vuln_class   TEXT NOT NULL,
+        actor_role   TEXT NOT NULL,
+        technique    TEXT NOT NULL,
+        priority     REAL NOT NULL,
+        status       TEXT NOT NULL,
+        ts           TEXT NOT NULL
+    )",
+    "CREATE TABLE IF NOT EXISTS verdicts (
+        id            INTEGER PRIMARY KEY AUTOINCREMENT,
+        dedupe_key    TEXT NOT NULL,
+        ledger_id     TEXT,
+        outcome       TEXT NOT NULL,
+        kind          TEXT,
+        evidence      TEXT NOT NULL,
+        ts            TEXT NOT NULL
+    )",
+    "CREATE INDEX IF NOT EXISTS idx_verdicts_key ON verdicts (dedupe_key)",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -143,6 +189,8 @@ pub struct ProofRecord {
     pub kind: Option<String>,
     pub evidence: String,
     pub steps: Vec<String>,
+    /// Copy-pasteable, self-contained reproduction command (redacted).
+    pub curl: Option<String>,
     pub timestamp: DateTime<Utc>,
 }
 
@@ -161,8 +209,14 @@ impl ProofRecord {
             kind,
             evidence: evidence.into(),
             steps,
+            curl: None,
             timestamp: Utc::now(),
         }
+    }
+
+    pub fn with_curl(mut self, curl: impl Into<String>) -> Self {
+        self.curl = Some(curl.into());
+        self
     }
 }
 
@@ -233,6 +287,17 @@ impl Ledger {
         .await?;
         if has_chain == 0 {
             sqlx::query("ALTER TABLE ledger ADD COLUMN chain_id TEXT")
+                .execute(&self.pool)
+                .await?;
+        }
+        // Reproductions gained a ready-to-paste curl command.
+        let has_curl: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM pragma_table_info('proofs') WHERE name = 'curl'",
+        )
+        .fetch_one(&self.pool)
+        .await?;
+        if has_curl == 0 {
+            sqlx::query("ALTER TABLE proofs ADD COLUMN curl TEXT")
                 .execute(&self.pool)
                 .await?;
         }
@@ -352,8 +417,8 @@ impl Ledger {
         let steps = serde_json::to_string(&proof.steps)
             .map_err(|err| HarnessError::CorruptRow(format!("proof steps: {err}")))?;
         sqlx::query(
-            "INSERT INTO proofs (id, ledger_id, outcome, kind, evidence, steps, ts)
-             VALUES (?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO proofs (id, ledger_id, outcome, kind, evidence, steps, curl, ts)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(proof.id.to_string())
         .bind(proof.ledger_id.to_string())
@@ -361,6 +426,7 @@ impl Ledger {
         .bind(proof.kind.as_deref())
         .bind(&proof.evidence)
         .bind(steps)
+        .bind(proof.curl.as_deref())
         .bind(proof.timestamp.to_rfc3339())
         .execute(&self.pool)
         .await?;
@@ -369,7 +435,7 @@ impl Ledger {
 
     pub async fn proofs(&self) -> Result<Vec<ProofRecord>, HarnessError> {
         let rows = sqlx::query(
-            "SELECT id, ledger_id, outcome, kind, evidence, steps, ts
+            "SELECT id, ledger_id, outcome, kind, evidence, steps, curl, ts
              FROM proofs ORDER BY ts ASC, rowid ASC",
         )
         .fetch_all(&self.pool)
@@ -398,6 +464,7 @@ impl Ledger {
                     steps: serde_json::from_str(&steps).map_err(|err| {
                         HarnessError::CorruptRow(format!("proof steps '{steps}': {err}"))
                     })?,
+                    curl: row.try_get("curl")?,
                     timestamp: DateTime::parse_from_rfc3339(&ts)
                         .map_err(|err| HarnessError::CorruptRow(format!("proof ts '{ts}': {err}")))?
                         .with_timezone(&Utc),
@@ -415,6 +482,354 @@ impl Ledger {
 
     pub async fn is_empty(&self) -> Result<bool, HarnessError> {
         Ok(self.len().await? == 0)
+    }
+
+    /// Idempotent surface write: the same endpoint discovered twice is one row.
+    pub async fn record_endpoint(&self, endpoint: &Endpoint) -> Result<(), HarnessError> {
+        sqlx::query(
+            "INSERT OR IGNORE INTO endpoints (target, method, route, parameter, technology, source, ts)
+             VALUES (?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&endpoint.target)
+        .bind(&endpoint.method)
+        .bind(&endpoint.route)
+        .bind(endpoint.parameter.clone().unwrap_or_default())
+        .bind(endpoint.technology.as_deref())
+        .bind(&endpoint.source)
+        .bind(Utc::now().to_rfc3339())
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn endpoints(&self) -> Result<Vec<Endpoint>, HarnessError> {
+        let rows = sqlx::query(
+            "SELECT target, method, route, parameter, technology, source
+             FROM endpoints ORDER BY target, route, method",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter()
+            .map(|row| {
+                let parameter: String = row.try_get("parameter")?;
+                Ok(Endpoint {
+                    target: row.try_get("target")?,
+                    method: row.try_get("method")?,
+                    route: row.try_get("route")?,
+                    parameter: (!parameter.is_empty()).then_some(parameter),
+                    technology: row.try_get("technology")?,
+                    source: row.try_get("source")?,
+                })
+            })
+            .collect()
+    }
+
+    /// Idempotent per (target, role): a later login replaces the identifiers.
+    pub async fn record_identity(&self, identity: &IdentityRecord) -> Result<(), HarnessError> {
+        let identifiers = serde_json::to_string(&identity.identifiers)
+            .map_err(|err| HarnessError::CorruptRow(format!("identifiers: {err}")))?;
+        sqlx::query(
+            "INSERT INTO identities (target, role, identifiers, ts) VALUES (?, ?, ?, ?)
+             ON CONFLICT(target, role) DO UPDATE SET identifiers = excluded.identifiers, ts = excluded.ts",
+        )
+        .bind(&identity.target)
+        .bind(&identity.role)
+        .bind(identifiers)
+        .bind(Utc::now().to_rfc3339())
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn identities(&self) -> Result<Vec<IdentityRecord>, HarnessError> {
+        let rows = sqlx::query("SELECT target, role, identifiers FROM identities ORDER BY role")
+            .fetch_all(&self.pool)
+            .await?;
+        rows.iter()
+            .map(|row| {
+                let identifiers: String = row.try_get("identifiers")?;
+                Ok(IdentityRecord {
+                    target: row.try_get("target")?,
+                    role: row.try_get("role")?,
+                    identifiers: serde_json::from_str(&identifiers).map_err(|err| {
+                        HarnessError::CorruptRow(format!("identifiers '{identifiers}': {err}"))
+                    })?,
+                })
+            })
+            .collect()
+    }
+
+    /// Record a claimed hypothesis. Returns false when the dedupe key already
+    /// exists, so concurrent agents cannot claim the same work twice.
+    pub async fn record_hypothesis(
+        &self,
+        hypothesis: &HypothesisRecord,
+    ) -> Result<bool, HarnessError> {
+        let affected = sqlx::query(
+            "INSERT OR IGNORE INTO hypotheses
+             (id, dedupe_key, target, method, route, parameter, vuln_class, actor_role, technique, priority, status, ts)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(hypothesis.id.to_string())
+        .bind(&hypothesis.dedupe_key)
+        .bind(&hypothesis.target)
+        .bind(&hypothesis.method)
+        .bind(&hypothesis.route)
+        .bind(hypothesis.parameter.clone().unwrap_or_default())
+        .bind(hypothesis.vuln_class.as_str())
+        .bind(&hypothesis.actor_role)
+        .bind(&hypothesis.technique)
+        .bind(hypothesis.priority as f64)
+        .bind(&hypothesis.status)
+        .bind(Utc::now().to_rfc3339())
+        .execute(&self.pool)
+        .await?
+        .rows_affected();
+        Ok(affected > 0)
+    }
+
+    pub async fn hypothesis_seen(&self, dedupe_key: &str) -> Result<bool, HarnessError> {
+        let row = sqlx::query("SELECT 1 FROM hypotheses WHERE dedupe_key = ? LIMIT 1")
+            .bind(dedupe_key)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(row.is_some())
+    }
+
+    pub async fn set_hypothesis_status(
+        &self,
+        dedupe_key: &str,
+        status: &str,
+    ) -> Result<(), HarnessError> {
+        sqlx::query("UPDATE hypotheses SET status = ? WHERE dedupe_key = ?")
+            .bind(status)
+            .bind(dedupe_key)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn hypotheses(&self) -> Result<Vec<HypothesisRecord>, HarnessError> {
+        let rows = sqlx::query(
+            "SELECT id, dedupe_key, target, method, route, parameter, vuln_class, actor_role, technique, priority, status
+             FROM hypotheses ORDER BY priority DESC, rowid ASC",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter()
+            .map(|row| {
+                let id: String = row.try_get("id")?;
+                let class: String = row.try_get("vuln_class")?;
+                let parameter: String = row.try_get("parameter")?;
+                Ok(HypothesisRecord {
+                    id: Uuid::parse_str(&id).map_err(|err| {
+                        HarnessError::CorruptRow(format!("hypothesis id '{id}': {err}"))
+                    })?,
+                    dedupe_key: row.try_get("dedupe_key")?,
+                    target: row.try_get("target")?,
+                    method: row.try_get("method")?,
+                    route: row.try_get("route")?,
+                    parameter: (!parameter.is_empty()).then_some(parameter),
+                    vuln_class: VulnClass::from_str(&class).map_err(|err: UnknownVulnClass| {
+                        HarnessError::CorruptRow(err.to_string())
+                    })?,
+                    actor_role: row.try_get("actor_role")?,
+                    technique: row.try_get("technique")?,
+                    priority: row.try_get::<f64, _>("priority")? as f32,
+                    status: row.try_get("status")?,
+                })
+            })
+            .collect()
+    }
+
+    pub async fn record_verdict(&self, verdict: &VerdictRecord) -> Result<(), HarnessError> {
+        sqlx::query(
+            "INSERT INTO verdicts (dedupe_key, ledger_id, outcome, kind, evidence, ts)
+             VALUES (?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&verdict.dedupe_key)
+        .bind(verdict.ledger_id.map(|id| id.to_string()))
+        .bind(&verdict.outcome)
+        .bind(verdict.kind.as_deref())
+        .bind(&verdict.evidence)
+        .bind(Utc::now().to_rfc3339())
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn verdicts(&self) -> Result<Vec<VerdictRecord>, HarnessError> {
+        let rows = sqlx::query(
+            "SELECT dedupe_key, ledger_id, outcome, kind, evidence FROM verdicts ORDER BY id ASC",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter()
+            .map(|row| {
+                let ledger_id: Option<String> = row.try_get("ledger_id")?;
+                Ok(VerdictRecord {
+                    dedupe_key: row.try_get("dedupe_key")?,
+                    ledger_id: ledger_id
+                        .map(|id| {
+                            Uuid::parse_str(&id).map_err(|err| {
+                                HarnessError::CorruptRow(format!("verdict ledger_id '{id}': {err}"))
+                            })
+                        })
+                        .transpose()?,
+                    outcome: row.try_get("outcome")?,
+                    kind: row.try_get("kind")?,
+                    evidence: row.try_get("evidence")?,
+                })
+            })
+            .collect()
+    }
+
+    /// The whole compact state graph the supervisor iterates over.
+    pub async fn attack_surface(&self) -> Result<AttackSurface, HarnessError> {
+        Ok(AttackSurface {
+            endpoints: self.endpoints().await?,
+            identities: self.identities().await?,
+            hypotheses: self.hypotheses().await?,
+            verdicts: self.verdicts().await?,
+        })
+    }
+}
+
+/// One discovered request surface entry. Route templates keep placeholders
+/// (`/orders/{id}`) so two concrete ids dedupe to the same hypothesis.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Endpoint {
+    pub target: String,
+    pub method: String,
+    pub route: String,
+    pub parameter: Option<String>,
+    pub technology: Option<String>,
+    pub source: String,
+}
+
+/// Named actor observed during recon/login, with its non-secret identifiers
+/// (account ids, masked emails). Values are used for attribution, never for
+/// authentication: credentials stay in the verifier's process memory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IdentityRecord {
+    pub target: String,
+    pub role: String,
+    pub identifiers: Vec<String>,
+}
+
+/// A planner hypothesis, stored in the structured state the supervisor reads
+/// back on the next iteration. No response bodies are stored here.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HypothesisRecord {
+    pub id: Uuid,
+    pub dedupe_key: String,
+    pub target: String,
+    pub method: String,
+    pub route: String,
+    pub parameter: Option<String>,
+    pub vuln_class: VulnClass,
+    pub actor_role: String,
+    pub technique: String,
+    pub priority: f32,
+    pub status: String,
+}
+
+/// A verifier verdict attached to a hypothesis. `evidence` is the redacted
+/// proof summary already recorded next to the ledger row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerdictRecord {
+    pub dedupe_key: String,
+    pub ledger_id: Option<Uuid>,
+    pub outcome: String,
+    pub kind: Option<String>,
+    pub evidence: String,
+}
+
+/// Compact, high-signal engagement state. The supervisor planner sees this,
+/// not raw scanner output, so its context stays bounded for long engagements.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct AttackSurface {
+    pub endpoints: Vec<Endpoint>,
+    pub identities: Vec<IdentityRecord>,
+    pub hypotheses: Vec<HypothesisRecord>,
+    pub verdicts: Vec<VerdictRecord>,
+}
+
+impl AttackSurface {
+    pub fn is_empty(&self) -> bool {
+        self.endpoints.is_empty() && self.hypotheses.is_empty() && self.verdicts.is_empty()
+    }
+
+    /// Signals for progressive skill loading: technologies and classes seen so
+    /// far plus discovered routes.
+    pub fn signals(&self) -> Signals {
+        let mut signals = Signals::default();
+        for endpoint in &self.endpoints {
+            signals.push_route(endpoint.route.clone());
+            if let Some(tech) = &endpoint.technology {
+                signals.push_technology(tech.clone());
+            }
+        }
+        for hypothesis in &self.hypotheses {
+            signals.push_class(hypothesis.vuln_class);
+        }
+        signals
+    }
+
+    /// Bounded textual state for the planner prompt, at most `max_chars`.
+    pub fn compact_state(&self, max_chars: usize) -> String {
+        let mut out = String::new();
+        out.push_str("endpoints:\n");
+        for endpoint in &self.endpoints {
+            let parameter = endpoint
+                .parameter
+                .as_deref()
+                .map(|name| format!("?{name}="))
+                .unwrap_or_default();
+            out.push_str(&format!(
+                "- {} {}{}{}{}\n",
+                endpoint.method,
+                endpoint.target,
+                endpoint.route,
+                parameter,
+                endpoint
+                    .technology
+                    .as_deref()
+                    .map(|tech| format!(" [{tech}]"))
+                    .unwrap_or_default()
+            ));
+            if out.len() >= max_chars {
+                break;
+            }
+        }
+        if !self.identities.is_empty() {
+            out.push_str("identities:\n");
+            for identity in &self.identities {
+                out.push_str(&format!(
+                    "- {} ({})\n",
+                    identity.role,
+                    identity.identifiers.join(", ")
+                ));
+            }
+        }
+        if !self.hypotheses.is_empty() {
+            out.push_str("tested:\n");
+            for hypothesis in &self.hypotheses {
+                out.push_str(&format!(
+                    "- {} {} {} ({}, {}) -> {}\n",
+                    hypothesis.method,
+                    hypothesis.route,
+                    hypothesis.vuln_class.as_str(),
+                    hypothesis.parameter.as_deref().unwrap_or("no parameter"),
+                    hypothesis.actor_role,
+                    hypothesis.status
+                ));
+                if out.len() >= max_chars {
+                    break;
+                }
+            }
+        }
+        out.chars().take(max_chars).collect()
     }
 }
 
