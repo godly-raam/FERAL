@@ -8,9 +8,10 @@ use std::time::{Duration, Instant};
 use bollard::config::ContainerCreateBody;
 use bollard::models::{HostConfig, PortBinding};
 use bollard::query_parameters::{
-    CreateContainerOptions, RemoveContainerOptions, StartContainerOptions,
+    CreateContainerOptions, CreateImageOptions, RemoveContainerOptions, StartContainerOptions,
 };
 use bollard::Docker;
+use futures_util::StreamExt;
 use harness_core::config::SandboxConfig;
 
 use crate::engine::TargetContext;
@@ -102,7 +103,21 @@ impl Sandbox {
             platform: String::new(),
         };
 
-        let created = self.docker.create_container(Some(options), config).await?;
+        // A fresh clone has no local lab images yet: pull on demand instead of
+        // panicking with a 404 from the daemon.
+        let mut created = self
+            .docker
+            .create_container(Some(options.clone()), config.clone())
+            .await;
+        if let Err(bollard::errors::Error::DockerResponseServerError {
+            status_code: 404, ..
+        }) = &created
+        {
+            tracing::info!(image = %self.image, "image not present locally, pulling");
+            self.pull_image().await?;
+            created = self.docker.create_container(Some(options), config).await;
+        }
+        let created = created?;
         let id = created.id;
         if id.is_empty() {
             return Err(VerifyError::Response(
@@ -174,6 +189,27 @@ impl Sandbox {
             gateway,
             stopped: false,
         })
+    }
+
+    /// Pull `self.image`, draining the progress stream so the pull completes
+    /// before the caller retries `create_container`.
+    async fn pull_image(&self) -> Result<(), VerifyError> {
+        let options = CreateImageOptions {
+            from_image: Some(self.image.clone()),
+            ..Default::default()
+        };
+        let mut stream = self.docker.create_image(Some(options), None, None);
+        while let Some(progress) = stream.next().await {
+            let info = progress?;
+            if let Some(detail) = info.error_detail {
+                return Err(VerifyError::Response(format!(
+                    "docker pull {} failed: {}",
+                    self.image,
+                    detail.message.unwrap_or_default()
+                )));
+            }
+        }
+        Ok(())
     }
 }
 

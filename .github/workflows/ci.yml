@@ -17,5 +17,14 @@ jobs:
         run: cargo fmt --all --check
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
-      - name: Test
+      # semgrep_code_vuln.rs runs the real `semgrep` binary (no stub).
+      - name: Install semgrep
+        run: |
+          pipx install semgrep
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: Pull external lab images
+        run: |
+          docker pull bkimminich/juice-shop:latest
+          docker pull python:3.12-slim
+      - name: Run test suite
         run: cargo test --workspace
