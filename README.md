@@ -1,358 +1,218 @@
-# AI Security Harness
+# FERAL
 
-An autonomous, evidence-first security testing harness written in Rust. Agents
-propose ranked hypotheses, a single adapter trait runs the tools, every attempt
-lands in an append-only SQLite ledger, and nothing is called a finding until an
-independent replay inside a disposable container produces a machine-checkable
-proof artifact.
+A code-assisted, multi-role web/API exploit **verification** harness written in
+Rust. FERAL runs a closed loop — discover, plan, execute, verify — and only
+calls something a finding when an independent replay inside a disposable
+container produces a machine-checkable proof artifact. Scan noise is the
+default outcome; a proof is the exception.
 
-Built for lab and localhost targets only. The scope guard refuses active tools
-on anything that is not loopback/Docker.
+Scope is deliberately narrow: authenticated Web/API discovery plus
+deterministic SAST-to-DAST verification. There is no binary exploitation, no
+fuzzing engine and no report-only mode that trusts a scanner.
 
-## Status at a glance
+## Quickstart
 
-- **Live-verified here:** IDOR, SSRF callback, auth bypass and code execution
-  verifiers against Juice Shop and the bundled lab images; the ASan crash
-  verifier and the semgrep/code-vuln verifier against their fixtures; chains
-  against Juice Shop; the dashboard's false-positive metric.
-- **Deferred, not live-run:** the Claude planner and Claude chain reasoner. They
-  are covered by request/parse tests only, because no `HARNESS_LLM_API_KEY` is
-  available in this environment. Everything else works with the deterministic
-  rule-based planner and needs no API key.
-- **Deferred, not implemented:** a browser-driving adapter (headless Chromium is
-  installed but nothing drives it yet).
+```bash
+# build
+cargo build --release          # binary: target/release/harness
+
+# offline end-to-end demo, no API key, no host installs
+docker compose up --build
+cat reports/juice-shop.md
+```
+
+Against your own lab target:
+
+```bash
+cp configs/engagement.example.toml configs/lab.toml
+$EDITOR configs/lab.toml         # scope, roles, tools, ledger
+./target/release/harness engage --config configs/lab.toml
+./target/release/harness report --config configs/lab.toml --format markdown
+```
+
+Other commands:
+
+```bash
+harness ingest  --config configs/lab.toml --file api.json --file session.har
+harness verify  --config configs/lab.toml --sarif semgrep.sarif
+harness code    --config configs/lab.toml --target ./src --rules auto
+harness serve   --config configs/lab.toml          # loopback dashboard
+harness report  --config configs/lab.toml --format sarif --out out.sarif
+```
+
+The scope guard refuses active tools on hosts that are not loopback or
+Docker-internal names. Destructive methods (`DELETE`, `PURGE`) and the
+per-target request rate are enforced in Rust, not in a prompt.
+
+## engagement.toml: roles and request templates
+
+Roles are named actors (`anon` is implicit). Each role either carries static
+headers or replays a login flow; captured values become `{placeholders}` in
+later steps, headers and verifier templates.
+
+```toml
+[[verify.auth.roles]]
+name = "user_a"
+email_template = "feral-a-{nonce}@example.test"
+password = "Harness-Passw0rd!"
+headers = { Authorization = "Bearer {token}" }
+
+[[verify.auth.roles.login]]
+method = "POST"
+path = "/api/Users"
+body = { email = "{email}", password = "{password}" }
+capture_name = "uid"
+capture_pointer = "/data/id"
+
+[[verify.auth.roles.login]]
+method = "POST"
+path = "/rest/user/login"
+body = { email = "{email}", password = "{password}" }
+
+[[verify.auth.roles.capture]]
+name = "token"
+pointer = "/authentication/token"
+```
+
+- `capture` reads a JSON pointer from the last login response; set `header`
+  instead to read a response header.
+- Login steps and verifier requests accept any method, custom headers, a query
+  string in `path`, and a JSON body. Form bodies can be sent by setting
+  `Content-Type: application/x-www-form-urlencoded` in the step headers.
+- Captured identifiers (never tokens) are used to attribute leaked data to an
+  account. A cross-account read is only confirmed when the response carries the
+  other role's identifiers, the anonymous control is denied, and the
+  own-object and missing-object controls behave.
+- Every HTTP client uses `redirect::Policy::none()`, so a `302` to `/login` is
+  an authentication boundary, not a signed-in `200`.
+
+Planner providers:
+
+| provider | use |
+| --- | --- |
+| `mock` | deterministic baseline, no network, used by the demo and CI |
+| `anthropic` | `claude-sonnet-4-6`, needs `HARNESS_LLM_API_KEY` |
+| `openai_compatible` | Ollama, vLLM, OpenRouter, OpenAI via `base_url` |
+| `replay` | recorded cassettes, no key, fully reproducible |
+
+```toml
+[planner]
+backend = "llm"
+provider = "openai_compatible"
+base_url = "http://127.0.0.1:11434/v1"
+model = "llama3.1"
+api_key_env = ""
+```
+
+## Authoring a skill
+
+Skills are plain Markdown with YAML frontmatter. There are no embeddings: a
+skill is injected only when recon or code analysis produces a matching
+technology, vulnerability class or route trigger.
+
+```
+~/.feral/skills/*.md     user-wide playbooks
+.feral/skills/*.md       engagement-local playbooks
+.feral/notes.md          engagement notes, always included (bounded)
+```
+
+```markdown
+---
+name: access-control-and-session
+vuln_classes: idor, auth_bypass
+triggers: basket, order, invoice, admin
+tech: express, node
+---
+
+# Access control
+
+- Swap numeric object ids between two accounts and require the other
+  account's identifiers in the response.
+```
+
+Point `skills.dir` at a repository directory (for example `methodology/`) to
+ship playbooks with an engagement. `skills.max_chars` caps the injected body.
 
 ## Architecture
 
 ```
-                    ┌──────────────────────────────┐
- engagement.toml ──▶│ config (scope, tools, budget) │
-                    └──────────────┬───────────────┘
-                                   ▼
-              ┌────────────────────────────────────────┐
-              │ planner                                 │
-              │  mock | Claude tool-use | methodology   │◀── SQLite vector store
-              └──────────────────┬─────────────────────┘    (chunk + embed + top-k)
-                                 ▼
-              ┌────────────────────────────────────────┐
-              │ orchestrator                            │
-              │  claim dedup · concurrency · budget     │
-              └───────┬─────────────────────────┬──────┘
-                      ▼                         ▼
-             ┌─────────────────┐      ┌──────────────────┐
-             │ SecurityTool     │      │ ledger (SQLite)  │
-             │ nuclei · burp    │─────▶│ attempts         │
-             │ radare2·semgrep  │      │ proofs           │
-             └─────────────────┘      └────────┬─────────┘
-                                               ▼
-                                    ┌──────────────────────┐
-                                    │ verifier             │
-                                    │ fresh Docker per case│
-                                    └──────────┬───────────┘
-                                               ▼
-                                  confirmed + proof, or discarded
-                                               ▼
-                                   report.md · live dashboard (SSE)
+engagement.toml ──▶ config (scope, roles, tools, budget, sandbox)
+                            │
+                            ▼
+       ┌──────────── closed loop (crates/core) ─────────────┐
+       │ discovery/import ─▶ AttackSurface (SQLite ledger)  │
+       │        │                                           │
+       │        ▼                                           │
+       │ planner (mock | anthropic | openai | replay)       │
+       │   + matched skills only                            │
+       │        │                                           │
+       │        ▼                                           │
+       │ concurrent adapters (http, burp, nuclei, semgrep,  │
+       │   mcp) ─▶ FoundCandidate                           │
+       │        │                                           │
+       │        ▼                                           │
+       │ verify (crates/verify): fresh container per case   │
+       │   IDOR · auth bypass · SSRF · code exec · code vuln│
+       │        │                                           │
+       │        ▼                                           │
+       │ Confirmed + ProofArtifact, or Discarded + reason   │
+       └────────────────────────────────────────────────────┘
+                            │
+                            ▼
+             Markdown · JSON · SARIF 2.1.0 · dashboard
 ```
 
-### Design rules
+Design rules:
 
-- **One adapter trait.** Every tool implements `SecurityTool`
-  (`crates/core/src/tool.rs`): name, capabilities, `invoke`. The orchestrator
-  picks the least intrusive enabled adapter that covers the hypothesis class and
-  never hardcodes a tool name.
-- **Structured ledger, not a shared scratchpad.** `crates/core/src/ledger.rs`
-  stores typed attempts. Agents dedup against it, runs resume from it, and the
-  dashboard/report read it. Attempt rows are append-only; the only mutation is a
-  verifier verdict (`found_candidate` → `confirmed`/`discarded`), and the proof
-  row is written first.
-- **Nothing is confirmed without proof.** `crates/verify` replays a candidate in
-  a fresh, auto-removed container on a random loopback port. The IDOR verifier
-  registers two throwaway accounts and requires a cross-account read plus an
-  own-object and a missing-object control; a 200 alone never confirms. The
-  callback verifier starts a host listener, mints a per-run token, drives the
-  target's URL sink, and confirms only when the target fetches that exact token
-  (with an unsent control token checked too). The auth-bypass verifier compares
-  no session, a plain customer session and a second account: it confirms only
-  when the anonymous control is denied yet the customer session is served another
-  account's data (horizontal) or privileged account records (vertical), and
-  discards correctly protected endpoints with the expected-vs-actual status. The
-  code-exec verifier splices shell payloads into the candidate parameter and
-  confirms only when the isolated target executes one and calls back with this
-  run's token. The semgrep/code-vuln verifier generates a reproduction program,
-  runs it in a networkless container against the vulnerable source and again
-  after applying the proposed fix, and confirms only when the effect is present
-  in the first run and absent in the second. Verdicts carry a `data_leak`,
-  `callback`, `auth_bypass`, `code_exec` or `code_vuln` proof artifact.
-- **Chains are graphs of verified steps.** A second pass over confirmed rows
-  proposes escalations (a privileged listing exposing object ids, a URL sink
-  exposing internal services). Each proposal is written back as a
-  `found_candidate` with a shared `chain_id` and must survive its own verifier;
-  the report renders the sequence, never a narrative. `chain` runs the pass with
-  the rule reasoner, or Claude when the planner is `llm`.
-- **Bounded context.** `crates/rag` chunks markdown playbooks, embeds them with
-  a deterministic local hashing embedder (no API key), and retrieves top-k.
-  A 3.5 MB playbook and a 1 KB playbook inject the same bounded slice
-  (~1.2 KB cap; measured 1,000 vs 1,200 chars).
-- **Budgets, not logs.** Caps are checked before every dispatch. Tool
-  invocations use pre-commit accounting: one is reserved at dispatch and
-  refunded if the step never reaches an adapter. Tokens settle when a step
-  completes, so a token-capped run serializes steps to keep the cap exact rather
-  than letting concurrent steps overshoot it. Hitting a cap halts the run and
-  reports partial results.
+- **One adapter trait.** `SecurityTool` (`crates/core/src/tool.rs`) is the only
+  way a tool runs. Adapters are interchangeable: native HTTP, passive Burp REST
+  bridge, nuclei, semgrep, or any MCP server declared in `engagement.toml`.
+- **Typed state, not a scratchpad.** Endpoints, identities, hypotheses and
+  verdicts are rows in `crates/core/src/ledger.rs`. Sub-agents summarize into
+  those rows; raw response bodies and scanner logs never enter the supervisor
+  context. Dedupe keys are `(method, normalized route, parameter, class,
+  actor)`, so one domain can hold many real findings.
+- **Budgeted concurrency.** In-flight tasks lease tokens atomically
+  (`AtomicU64`) before dispatch and settle afterwards, so `max_concurrency`
+  runs at full width while `budget.max_tokens` remains a hard cap.
+- **Nothing confirmed without proof.** Each verifier re-runs in a fresh,
+  auto-removed container on a random loopback port with cap-drop, no-new-
+  privileges, memory/PID caps and an optional read-only root filesystem.
+- **Actionable output.** Every confirmed finding carries a copy-pasteable
+  `curl` replay (credentials masked), side-by-side role evidence and a
+  structural diff.
 
-## Why Rust
+## Repository layout
 
-- One static binary for the CLI, dashboard and report; no runtime, no JVM, no
-  Python venv to keep alive on an operator's laptop.
-- The ledger, adapter registry and proof types are compiler-checked, so a new
-  adapter cannot silently emit an unparseable finding into the ledger.
-- Predictable latency and memory with 8 concurrent long scans, and no GC pause
-  while a wall-clock timeout is being enforced.
-- Embedded SQLite (`sqlx`) keeps the whole state on disk with no service to
-  deploy; Docker access is a typed client (`bollard`), not shelled-out text.
+| path | contents |
+| --- | --- |
+| `crates/core` | config, scope/rate policy, ledger, planner providers, skills, closed loop |
+| `crates/verify` | auth context, request templates, JSON diffing, verifiers, sandbox |
+| `crates/adapters` | `web` (native HTTP + OpenAPI/HAR/Burp/SARIF import), `burp`, `nuclei`, `semgrep`, `mcp`, `mock` |
+| `crates/cli` | `harness` binary, reporting (Markdown/JSON/SARIF), benchmark runner |
+| `crates/api` | read-only ledger dashboard |
+| `methodology` | example progressive skill playbook |
+| `benchmarks` | local lab cases with known results |
 
-## Quick start
+## Testing
 
-Prerequisites: Rust toolchain, Docker daemon, and (for live scans) nuclei with
-templates. The sample target is OWASP Juice Shop:
+`cargo test --workspace` runs unit tests plus Docker-backed integration tests
+for the Juice Shop roles and the bundled command-injection and SSRF lab images.
+The `mock` planner and `replay` provider keep orchestration tests offline; no
+API key is needed for CI.
 
-```bash
-docker run -d --name juice-shop -p 127.0.0.1:3000:3000 bkimminich/juice-shop:latest
-```
+## Status and limitations
 
-Run an engagement, then independently verify every candidate:
+- Live-verified locally: IDOR, auth bypass, SSRF callback and code execution
+  against Juice Shop and the lab images; code-vuln verification against the
+  semgrep fixture; Markdown/JSON/SARIF export.
+- The Anthropic/OpenAI-compatible planner paths are covered by request and
+  parsing tests only; no live key was available while building this. The
+  deterministic `mock` planner and `replay` provider need no key.
+- The dashboard is read-only and loopback-only.
+- Active tools are restricted to loopback and Docker-lab targets by design;
+  public-host scanning is out of scope.
 
-```bash
-cargo run -q -- engage  --config configs/engagement.example.toml
-cargo run -q -- verify  --config configs/engagement.example.toml
-```
+## License
 
-Static source scan: semgrep turns each hit into its own ledger row, and
-`verify` replays it with a generated reproduction (see
-[Code scanning](#code-scanning-semgrep) for the required settings):
-
-```bash
-cargo run -q -- code   --config configs/engagement.example.toml \
-  --target crates/verify/tests/fixtures/semgrep_lab \
-  --rules  crates/verify/tests/fixtures/semgrep_lab/rules
-cargo run -q -- verify --config configs/engagement.example.toml
-```
-
-Second planning pass: propose multi-step chains from the confirmed findings, then
-replay each proposed step through its own verifier:
-
-```bash
-cargo run -q -- chain   --config configs/engagement.example.toml
-cargo run -q -- verify  --config configs/engagement.example.toml
-cargo run -q -- report  --config configs/engagement.example.toml
-```
-
-Plan from a methodology playbook instead of the baseline planner:
-
-```bash
-cargo run -q -- engage --config configs/engagement.example.toml \
-  --methodology methodology/idor-checklist.md
-```
-
-Live dashboard (read-only, loopback):
-
-```bash
-cargo run -q -- serve --config configs/engagement.example.toml --bind 127.0.0.1:8081
-# http://127.0.0.1:8081  — live ledger + proof artifacts over SSE
-```
-
-Markdown report and a lab benchmark:
-
-```bash
-cargo run -q -- report --config configs/engagement.example.toml --out state/report.md
-cargo run -q -- benchmark --benchmark benchmarks/juice-shop.yaml
-```
-
-Budget caps and adapter allowlists can be set in the config file
-(`[budget]`, `[tools]`) or overridden per run:
-
-```bash
-cargo run -q -- engage --config configs/engagement.example.toml \
-  --tools nuclei --budget-invocations 20 --budget-tokens 250000
-```
-
-## Verifiers
-
-Every row in the ledger is replayed by the verifier registered for its class.
-A verifier only produces a proof artifact; if it cannot, the row is either
-discarded with the reason it found or left pending.
-
-| verifier | class | what it requires before confirming | proof kind |
-|---|---|---|---|
-| IDOR | `idor` | two throwaway accounts registered, a cross-account read, plus an own-object and a missing-object control | `data_leak` |
-| Callback | `ssrf` | a host listener, a per-run token, the target fetching that exact token, and an unsent control token that never arrives | `callback` |
-| Auth bypass | `auth_bypass` | the anonymous control is denied first, then a customer session is served another account's data (horizontal) or privileged records (vertical) | `auth_bypass` |
-| Code execution | `rce` | a shell payload spliced into a parameter executes and calls back with this run's token; the run fails if the token is never sent | `code_exec` |
-| Crash (binary) | `rce` (`<binary>:import/…`) | the sample re-run under AddressSanitizer exits non-zero *and* prints a sanitizer signature, for one bounded input | `code_exec` |
-| Code vuln (semgrep) | any class on a semgrep row | the generated reproduction shows the flaw against the source tree and stops showing it after the proposed fix is applied | `code_vuln` |
-
-A status code or a scanner match alone never confirms anything; only the proof
-artifact written by `crates/verify` does.
-
-## Chains
-
-A chain is a graph of independently verified rows, not a narrative. Every
-ledger row has an optional `chain_id`. The `chain` pass reads confirmed rows,
-proposes escalations (a privileged listing that exposes object ids, a URL sink
-that exposes internal services), writes each proposal back as a
-`found_candidate` carrying the shared `chain_id`, and links the parent rows to
-that id. Each proposed step must then survive `verify` on its own; a chain in the
-report shows which steps were confirmed, which were discarded, and why. Chain
-reasoning is rule-based by default and uses Claude only when
-`planner.backend = "llm"`.
-
-## Live false-positive rate
-
-The dashboard (`serve`) shows a `false_positive_rate` metric over verified rows
-only: `discarded / (confirmed + discarded)`. Pending `found_candidate` rows never
-count, so a run in progress cannot look clean or dirty because of work that has
-not been replayed yet. The same number is in the report as `verification
-false-positive rate`.
-
-## Running the crash verifier
-
-The binary/RE path needs a sanitizer-instrumented image and the sample path
-inside it:
-
-```bash
-docker build -q -t harness-crash-lab:v1 crates/verify/tests/fixtures/crash_lab
-```
-
-```toml
-[verify]
-crash_image = "harness-crash-lab:v1"   # without it, binary candidates are skipped
-crash_binary = "/vuln"                 # path of the sample inside that image
-```
-
-`radare2` produces the candidates (`tools.enabled = ["radare2"]` with a binary
-path as scope target); the verifier re-runs the sample with a bounded input set
-in `--network none` and confirms only on a non-zero exit plus an AddressSanitizer
-signature.
-
-### Code scanning (semgrep)
-
-```bash
-# install once
-pipx install semgrep
-
-cargo run -q -- code --config configs/engagement.example.toml \
-  --target ./some/source/tree --rules auto
-```
-
-Every result becomes a ledger row located at `<file>:<line>#semgrep:<rule id>`.
-Verification needs the runtime image and the code root:
-
-```toml
-[verify]
-code_image = "python:3.12-slim"   # interpreter that runs the reproduction
-code_root  = "./some/source/tree"
-```
-
-The reproduction recipe (`<code_root>/.harness/probes.json`) is written by the
-tester and keyed by rule id. It names the callable to drive and the payload (or
-the constant to measure) plus the proposed fix as a `find`/`replace` pair; the
-verifier generates the script, runs it in a networkless container on a copy of
-the tree, and then re-runs it with the fix applied. No recipe, or no fix, means
-no proof: the row stays pending. semgrep's own default `.semgrepignore` skips
-`test/`, `vendor/` and similar trees, so point `--target` at the source root; a
-scan that reads zero files is an error, never an empty success.
-
-## Benchmarks
-
-`benchmarks/juice-shop.yaml` runs a live nuclei scan against local Juice Shop,
-then replays a known IDOR (`/rest/basket/7`) and a known noisy false positive
-(`/api/Products/1`) in disposable containers.
-
-Measured on 2026-11-30 (Juice Shop v20.5.0, nuclei 14,484 templates, Docker local,
-mock planner so the numbers isolate scan + verification cost):
-
-| metric | value |
-|---|---|
-| wall clock (scan + verification) | 103.5 s |
-| adapter invocations | 1 nuclei scan (94.4 s) |
-| verified candidates | 2 seeded lab cases |
-| labs solved / attempted | 1 / 2 (IDOR confirmed) |
-| false positives discarded | 1 (`/api/Products/1`) |
-| verification false-positive rate | 50% |
-| tool-seconds per confirmed finding | 94.4 s |
-| tokens per confirmed finding | 0 (no LLM used in this benchmark) |
-
-The nuclei scan itself surfaced one candidate whose class (recon) has no
-verifier yet, so it was reported as skipped rather than confirmed or discarded.
-That is deliberate: unknown classes are never silently dropped. With the Claude
-planner the same run adds `usage.input_tokens + usage.output_tokens` per plan to
-the ledger and the budget.
-
-Reproduce with `cargo run -q -- benchmark --benchmark benchmarks/juice-shop.yaml`.
-Results are written to `benchmarks/reports/<name>.md`, including per-finding
-proof artifacts, tokens, tool-seconds and the verification false-positive rate.
-
-`benchmarks/portswigger-labs.yaml` is a template: PortSwigger labs are public,
-and the scope guard refuses active tools outside loopback, so expose the lab on
-a local port before running it.
-
-## Adding an adapter
-
-1. Implement `SecurityTool` in a new crate under `crates/adapters/<name>`:
-   declare `name`, `capabilities` (which `VulnClass` values it can attempt and
-   whether it is passive or active), and `invoke` returning `ToolOutput` with
-   structured `Finding`s. Parse raw tool output inside the adapter; raw text
-   never reaches the planner or the LLM.
-2. Add a deterministic test with a fixture of the tool's real output.
-3. Register it in `build_registry` in `crates/cli/src/main.rs` and add its name
-   to `tools.enabled` in the engagement config. Unknown names fail loudly
-   rather than running with fewer tools than configured.
-
-## Guardrails
-
-- Active adapters only run against loopback/Docker targets; the scope guard
-  rejects everything else before invocation.
-- Secrets come from `.env` only (`HARNESS_LLM_API_KEY`); a missing key is a hard
-  error, never an empty default.
-- Verification containers are disposable, bound to `127.0.0.1` on a random
-  port, and force-removed after each candidate.
-- No real bug-bounty scope is configured anywhere in this repository.
-
-## Status / limitations
-
-- Verification implements six live verifiers: IDOR replay, out-of-band SSRF
-  callbacks, auth bypass (anonymous control plus two customer sessions), code
-  execution (injected shell payload plus callback listener), a binary crash
-  verifier (sample re-run under AddressSanitizer in a networkless container) and
-  a semgrep/code-vuln verifier (generated reproduction plus fix differential).
-  The callback verifier drives Juice Shop's multipart `/profile/image/url` sink
-  (and generic URL parameters for other targets); the code-exec verifier
-  confirms against the deliberately vulnerable `tests/fixtures/cmd_lab` image and
-  discards its sanitised route; the crash verifier confirms on
-  `tests/fixtures/crash_lab` and discards the bounded equivalent; the code-vuln
-  verifier confirms a shell injection and a hardcoded token on
-  `tests/fixtures/semgrep_lab` and discards a hit whose payload is ignored.
-  Classes without a verifier (for example XSS) are skipped, not confirmed.
-- Chain reasoning is rule-based by default and Claude-backed when
-  `planner.backend = "llm"`. **The LLM planner and LLM chain reasoner have never
-  been run live here**: no `HARNESS_LLM_API_KEY` was available, so they are
-  covered by request/parse tests only. Treat every LLM-driven number as
-  unmeasured until you run it with your own key.
-- The report is a standalone markdown pentest export: scope, method, chains,
-  severity-grouped findings with reproduction steps, and the cost / FP summary.
-  The dashboard additionally shows a live false-positive rate over verified
-  candidates (pending candidates never count).
-- The Burp adapter reads proxy history through a loopback bridge; Burp Community
-  has no scanner/REST API, so live Burp scanning needs Burp Professional.
-- Adapter coverage is nuclei, burp (proxy history), radare2 (static binary
-  analysis), semgrep (static source analysis) and mock. Ghidra and
-  ffuf/sqlmap/nmap are not implemented. `semgrep` is an external dependency
-  (`pipx install semgrep`); the adapter fails loudly when it is missing.
-- Code-vuln reproduction recipes are per rule and per project
-  (`.harness/probes.json`); the verifier does not invent a call graph, so an
-  unmapped rule leaves its row pending rather than guessing.
-- The Tier 3 autonomous-browser step is not implemented (headless Chromium is
-  installed, but no adapter drives it).
-- The dashboard is read-only and intended for loopback use; it is not hardened
-  for multi-user or internet exposure.
+Apache-2.0. See [LICENSE](LICENSE).

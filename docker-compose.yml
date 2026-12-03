@@ -1,0 +1,36 @@
+# End-to-end demo with no API spend: the deterministic mock planner drives the
+# closed loop, and every candidate is replayed in its own disposable container.
+#
+#   docker compose up --build
+#   open reports/juice-shop.md
+#
+# The harness talks to the host Docker daemon to spawn isolation containers, so
+# it needs the socket mounted. `network_mode: host` lets it reach the published
+# ports of those containers on loopback.
+services:
+  juice-shop:
+    image: bkimminich/juice-shop:latest
+    ports:
+      - "127.0.0.1:3000:3000"
+
+  feral:
+    build: .
+    depends_on:
+      - juice-shop
+    network_mode: host
+    # The entrypoint reads the socket's group id at boot, so this works
+    # unchanged on hosts where docker is gid 988, 999 or 0.
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ./benchmarks:/work/benchmarks
+      - ./configs:/work/configs
+      - ./reports:/work/reports
+      - ./state:/work/state
+    # Swap in configs/engagement.example.toml and an Ollama/replay planner for a
+    # different target; this path needs no key at all.
+    command:
+      - benchmark
+      - --benchmark
+      - benchmarks/juice-shop.yaml
+      - --out
+      - reports/juice-shop.md

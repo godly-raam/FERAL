@@ -5,6 +5,7 @@
 .env.*
 !.env.example
 state/
+reports/*.md
 *.db
 *.db-shm
 *.db-wal

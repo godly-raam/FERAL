@@ -7,39 +7,56 @@ targets = ["http://127.0.0.1:3000"]
 
 [planner]
 # "mock" runs the deterministic baseline planner with no API calls.
-# "llm" calls Claude through tool use and needs HARNESS_LLM_API_KEY in .env.
+# "llm" uses the provider below and needs the configured API key env var.
 backend = "mock"
 max_hypotheses = 5
-# model = "claude-sonnet-5-5" # defaults to the current Claude Sonnet
+# provider = "anthropic"          # anthropic | openai_compatible | replay
+# model = "claude-sonnet-4-6"
+# api_key_env = "HARNESS_LLM_API_KEY"
+#
+# Offline / zero-cost options:
+# provider = "openai_compatible"
+# base_url = "http://127.0.0.1:11434/v1"   # local Ollama or vLLM
+# model = "llama3.1"
+# api_key_env = ""                        # local servers usually need no key
+#
+# Deterministic CI replay of recorded tool calls:
+# provider = "replay"
+# replay_file = "configs/replay-demo.json"
 
 [agents]
-# At most this many agents invoke tools at the same time.
+# Agents that may invoke tools at the same time.
 max_concurrency = 8
-# Cancel a single tool invocation after this many seconds (real scans are slow).
+# Cancel a single tool invocation after this many seconds.
 task_timeout_secs = 120
+# Closed-loop iterations (discover -> plan -> execute -> verify).
+max_iterations = 8
+# Outbound requests per second against each target.
+requests_per_second = 5.0
+# Tokens reserved per in-flight task before dispatch. Unset derives it from
+# budget.max_tokens / max_concurrency.
+# token_lease = 500
 
 [tools]
-# "nuclei"  = live CLI scan (active, lab targets only).
+# "http"    = native multi-session HTTP adapter (no Burp required).
 # "burp"    = read proxy history from a loopback reburp bridge (passive).
-# "radare2" = static analysis of a target binary (passive).
-# "semgrep" = static analysis of a source tree (passive; needs semgrep installed).
+# "nuclei"  = live CLI scan (active, lab targets only).
+# "semgrep" = static analysis of a source tree (passive).
+# Any name declared under [[mcp.servers]] is also a valid adapter.
 enabled = ["mock"]
 
 [budget]
-# Hard caps checked before every step; unset = unlimited. A capped run stops
-# dispatching and reports partial results instead of overspending. Tool
-# invocations are reserved at dispatch and refunded if a step never runs. A
-# token cap runs steps one at a time, because a step's cost is only known when
-# it completes.
+# Hard caps checked before every dispatch; unset = unlimited. In-flight tasks
+# reserve a lease, so concurrency is bounded by the cap instead of serialized.
 # max_tokens = 250000
 # max_tool_invocations = 40
 
-[methodology]
-# Optional markdown playbook. When `file` is set the planner ingests it,
-# embeds it locally and plans from the top-k retrieved techniques only.
-# file = "methodology/idor-checklist.md"
-path = "state/methodology.db"
-top_k = 5
+[skills]
+# Progressive Markdown playbooks. Only skills whose frontmatter matches the
+# observed technologies / vulnerability classes are injected into a prompt.
+# dir = "methodology"
+# notes = ".feral/notes.md"
+max_chars = 2500
 
 [verify]
 # Every candidate is replayed against a fresh container on a random loopback
@@ -47,15 +64,99 @@ top_k = 5
 image = "bkimminich/juice-shop:latest"
 port = 3000
 startup_timeout_secs = 120
-# Optional: sanitizer-instrumented sample image for the binary/RE crash
-# verifier. Without it, binary candidates are skipped rather than confirmed.
-# crash_image = "harness-crash-lab:v1"
-# crash_binary = "/vuln"
-#
-# Optional: runtime image for semgrep/code-vuln reproductions. Without it,
-# `harness code` findings stay pending instead of being confirmed.
+
+# Optional: runtime image for semgrep/code-vuln reproductions.
 # code_image = "python:3.12-slim"
 # code_root = "crates/verify/tests/fixtures/semgrep_lab"
+
+[verify.sandbox]
+# Ephemeral container hardening. `readonly_rootfs` is off by default because
+# most app images write at startup; turn it on when the target supports it.
+readonly_rootfs = false
+memory_mb = 1024
+pids_limit = 512
+cap_drop_all = true
+no_new_privileges = true
+# network = "none"      # explicit egress restriction when the target allows it
+tmpfs_mb = 64
+
+# Named roles map to HTTP headers or a replayable login flow. `anon` is implicit.
+# Captured values are addressable as `{name}` in later steps, headers and
+# verifier templates, and are used to attribute leaked data to an account.
+[[verify.auth.roles]]
+name = "user_a"
+email_template = "feral-user-a-{nonce}@example.test"
+password = "Harness-Passw0rd!"
+headers = { Authorization = "Bearer {token}" }
+
+[[verify.auth.roles.login]]
+method = "POST"
+path = "/api/Users"
+body = { email = "{email}", password = "{password}", passwordRepeat = "{password}", securityQuestion = { id = 1 }, securityAnswer = "feral" }
+capture_name = "uid"
+capture_pointer = "/data/id"
+
+[[verify.auth.roles.login]]
+method = "POST"
+path = "/rest/user/login"
+body = { email = "{email}", password = "{password}" }
+
+[[verify.auth.roles.capture]]
+name = "token"
+pointer = "/authentication/token"
+
+[[verify.auth.roles.capture]]
+name = "basket"
+pointer = "/authentication/bid"
+
+[[verify.auth.roles.capture]]
+name = "email"
+pointer = "/authentication/umail"
+
+[[verify.auth.roles]]
+name = "user_b"
+email_template = "feral-user-b-{nonce}@example.test"
+password = "Harness-Passw0rd!"
+headers = { Authorization = "Bearer {token}" }
+
+[[verify.auth.roles.login]]
+method = "POST"
+path = "/api/Users"
+body = { email = "{email}", password = "{password}", passwordRepeat = "{password}", securityQuestion = { id = 1 }, securityAnswer = "feral" }
+capture_name = "uid"
+capture_pointer = "/data/id"
+
+[[verify.auth.roles.login]]
+method = "POST"
+path = "/rest/user/login"
+body = { email = "{email}", password = "{password}" }
+
+[[verify.auth.roles.capture]]
+name = "token"
+pointer = "/authentication/token"
+
+[[verify.auth.roles.capture]]
+name = "basket"
+pointer = "/authentication/bid"
+
+[[verify.auth.roles.capture]]
+name = "email"
+pointer = "/authentication/umail"
+
+# Native ingestion: endpoints are persisted into the attack surface before the
+# first planning iteration. Burp's REST bridge is optional.
+[ingest]
+# openapi = ["specs/openapi.json"]
+# har = ["captures/session.har"]
+# burp_xml = ["exports/burp.xml"]
+# sarif = ["semgrep.sarif"]
+
+# External MCP servers become adapters without modifying Rust code.
+# [[mcp.servers]]
+# name = "caido"
+# command = "npx"
+# args = ["-y", "@caido/mcp-server"]
+# tool = "scan"
 
 [ledger]
 path = "state/juice-shop-local.db"

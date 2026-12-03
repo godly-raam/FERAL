@@ -627,16 +627,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "harness-adapters-mock"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "harness-core",
- "tokio",
-]
-
-[[package]]
-name = "harness-adapters-nuclei"
+name = "harness-adapters-mcp"
 version = "0.1.0"
 dependencies = [
  "async-trait",
@@ -647,7 +638,16 @@ dependencies = [
 ]
 
 [[package]]
-name = "harness-adapters-radare2"
+name = "harness-adapters-mock"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "harness-core",
+ "tokio",
+]
+
+[[package]]
+name = "harness-adapters-nuclei"
 version = "0.1.0"
 dependencies = [
  "async-trait",
@@ -669,6 +669,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "harness-adapters-web"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "harness-core",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "url",
+]
+
+[[package]]
 name = "harness-api"
 version = "0.1.0"
 dependencies = [
@@ -684,19 +698,21 @@ dependencies = [
 name = "harness-cli"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "chrono",
  "clap",
  "dotenvy",
  "harness-adapters-burp",
+ "harness-adapters-mcp",
  "harness-adapters-mock",
  "harness-adapters-nuclei",
- "harness-adapters-radare2",
  "harness-adapters-semgrep",
+ "harness-adapters-web",
  "harness-api",
  "harness-core",
- "harness-rag",
  "harness-verify",
  "serde",
+ "serde_json",
  "serde_yaml",
  "tokio",
  "tracing",
@@ -719,18 +735,6 @@ dependencies = [
  "tracing",
  "url",
  "uuid",
-]
-
-[[package]]
-name = "harness-rag"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "chrono",
- "harness-core",
- "sqlx",
- "tokio",
- "tracing",
 ]
 
 [[package]]
