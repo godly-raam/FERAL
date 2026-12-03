@@ -24,7 +24,7 @@ jobs:
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
       - name: Pull external lab images
         run: |
-          docker pull bkimminich/juice-shop:latest
+          docker pull bkimminich/juice-shop:v17.1.1
           docker pull python:3.12-slim
       - name: Run test suite
         run: cargo test --workspace

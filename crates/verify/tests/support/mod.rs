@@ -67,5 +67,6 @@ fn role(name: &str) -> RoleConfig {
                 header: None,
             },
         ],
+        ..RoleConfig::default()
     }
 }

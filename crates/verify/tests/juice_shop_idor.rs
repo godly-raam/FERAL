@@ -20,7 +20,7 @@ fn candidate(location: &str, technique: &str) -> Candidate {
 #[tokio::test]
 async fn confirms_cross_account_basket_and_discards_public_catalog() {
     let sandbox = Sandbox::connect(
-        "bkimminich/juice-shop:latest",
+        "bkimminich/juice-shop:v17.1.1",
         3000,
         Duration::from_secs(120),
     )
@@ -30,7 +30,7 @@ async fn confirms_cross_account_basket_and_discards_public_catalog() {
     let verifier = IdorVerifier::new();
     let context = target
         .context()
-        .with_auth(AuthContext::from_config(&support::juice_shop_auth()))
+        .with_auth(AuthContext::from_config(&support::juice_shop_auth()).expect("auth roles"))
         .authenticate()
         .await
         .expect("login flows");

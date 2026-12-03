@@ -9,7 +9,7 @@
 # ports of those containers on loopback.
 services:
   juice-shop:
-    image: bkimminich/juice-shop:latest
+    image: bkimminich/juice-shop:v17.1.1
     ports:
       - "127.0.0.1:3000:3000"
 
