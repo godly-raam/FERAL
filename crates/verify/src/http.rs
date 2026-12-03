@@ -5,6 +5,7 @@
 //! request into a signed-out `200 OK` page — the classic false positive this
 //! harness must not produce.
 
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use serde_json::Value;
@@ -26,6 +27,8 @@ pub fn client() -> reqwest::Client {
 pub struct Probe {
     pub status: u16,
     pub location: Option<String>,
+    /// Response headers keyed by lowercase name, for CSRF token carriage.
+    pub headers: BTreeMap<String, String>,
     pub body: Value,
     pub text: String,
     /// Number of bytes the target returned, for body-size controls.
@@ -114,6 +117,16 @@ pub async fn send(
         .get(reqwest::header::LOCATION)
         .and_then(|value| value.to_str().ok())
         .map(str::to_string);
+    let headers: BTreeMap<String, String> = response
+        .headers()
+        .iter()
+        .filter_map(|(name, value)| {
+            value
+                .to_str()
+                .ok()
+                .map(|value| (name.as_str().to_ascii_lowercase(), value.to_string()))
+        })
+        .collect();
     let text: String = response
         .text()
         .await
@@ -126,6 +139,7 @@ pub async fn send(
     Ok(Probe {
         status,
         location,
+        headers,
         body,
         bytes: text.len(),
         text,
@@ -171,6 +185,7 @@ mod tests {
         let redirect = Probe {
             status: 302,
             location: Some("/login?next=/api/Users".to_string()),
+            headers: BTreeMap::new(),
             body: Value::Null,
             text: String::new(),
             bytes: 0,
@@ -181,6 +196,7 @@ mod tests {
         let forbidden = Probe {
             status: 403,
             location: None,
+            headers: BTreeMap::new(),
             body: Value::Null,
             text: String::new(),
             bytes: 0,

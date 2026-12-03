@@ -1,6 +1,7 @@
 mod benchmark;
 mod report;
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -110,10 +111,39 @@ enum Command {
         #[arg(long, default_value = "markdown")]
         format: String,
     },
+    /// Import a browser-captured session and mint a role snippet
+    Auth {
+        #[command(subcommand)]
+        command: AuthCommand,
+    },
     /// Run a lab benchmark described by a YAML file, then write its report
     Benchmark {
         #[arg(long = "benchmark")]
         benchmark: PathBuf,
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand)]
+enum AuthCommand {
+    /// Import storageState / cookies.txt / DevTools headers as a named role
+    Import {
+        #[arg(long)]
+        role: String,
+        /// Playwright `storageState` JSON exported from a logged-in browser
+        #[arg(long)]
+        playwright: Option<PathBuf>,
+        /// localStorage key holding the bearer token
+        #[arg(long = "token-key")]
+        token_key: Option<String>,
+        /// Netscape cookies.txt (browser extension or `curl -c`)
+        #[arg(long)]
+        cookies: Option<PathBuf>,
+        /// Raw header block copied from DevTools or Burp Repeater
+        #[arg(long)]
+        headers: Option<PathBuf>,
+        /// Write the role snippet here instead of stdout
         #[arg(long)]
         out: Option<PathBuf>,
     },
@@ -185,8 +215,132 @@ async fn run() -> Result<(), HarnessError> {
             out,
             format,
         } => write_report(&config, out.as_deref(), &format).await,
+        Command::Auth { command } => match command {
+            AuthCommand::Import {
+                role,
+                playwright,
+                token_key,
+                cookies,
+                headers,
+                out,
+            } => auth_import(
+                &role,
+                playwright.as_deref(),
+                token_key.as_deref(),
+                cookies.as_deref(),
+                headers.as_deref(),
+                out.as_deref(),
+            ),
+        },
         Command::Benchmark { benchmark, out } => benchmark::run(&benchmark, out.as_deref()).await,
     }
+}
+
+/// Turn a browser-captured session into a ready-to-paste `[[verify.auth.roles]]`
+/// entry. Values are validated for shape but never printed: only their names.
+fn auth_import(
+    role: &str,
+    playwright: Option<&Path>,
+    token_key: Option<&str>,
+    cookies: Option<&Path>,
+    headers: Option<&Path>,
+    out: Option<&Path>,
+) -> Result<(), HarnessError> {
+    if role.trim().is_empty() {
+        return Err(HarnessError::Config("--role is empty".to_string()));
+    }
+    if role == "anon" {
+        return Err(HarnessError::Config(
+            "'anon' is implicit; import a named role".to_string(),
+        ));
+    }
+    if playwright.is_none() && cookies.is_none() && headers.is_none() {
+        return Err(HarnessError::Config(
+            "pass at least one of --playwright, --cookies or --headers".to_string(),
+        ));
+    }
+
+    let config = harness_core::config::RoleConfig {
+        name: role.to_string(),
+        playwright_state: playwright.map(Path::to_path_buf),
+        token_key: token_key.map(str::to_string),
+        cookies_file: cookies.map(Path::to_path_buf),
+        headers_file: headers.map(Path::to_path_buf),
+        ..Default::default()
+    };
+    let session = harness_verify::load_role_session(&config)
+        .map_err(|err| HarnessError::Config(format!("session import failed: {err}")))?;
+    if session.is_empty() {
+        return Err(HarnessError::Config(
+            "imported session has no usable headers".to_string(),
+        ));
+    }
+    if let Some(authorization) = session.headers.get("Authorization") {
+        if !authorization.starts_with("Bearer ") {
+            return Err(HarnessError::Config(
+                "Authorization header is not a bearer token".to_string(),
+            ));
+        }
+        let token = authorization.trim_start_matches("Bearer ");
+        if !token.contains('.') {
+            eprintln!("warning: bearer token is not a JWT; confirm it is not an opaque session id");
+        }
+    }
+
+    let sources: Vec<String> = [
+        playwright.map(|path| format!("playwright:{}", path.display())),
+        cookies.map(|path| format!("cookies:{}", path.display())),
+        headers.map(|path| format!("headers:{}", path.display())),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+
+    println!("role:    {role}");
+    println!("sources: {}", sources.join(", "));
+    for name in session.header_names() {
+        let length = session.headers.get(&name).map(String::len).unwrap_or(0);
+        println!("header:  {name} (redacted, {length} bytes)");
+    }
+
+    let snippet = role_snippet_toml(role, &session.headers);
+    match out {
+        Some(path) => {
+            std::fs::write(path, &snippet)?;
+            println!(
+                "wrote:   {} (contains live credentials; keep it out of git)",
+                path.display()
+            );
+        }
+        None => print!("{snippet}"),
+    }
+    Ok(())
+}
+
+fn role_snippet_toml(role: &str, headers: &BTreeMap<String, String>) -> String {
+    let mut header_table = toml::value::Table::new();
+    for (name, value) in headers {
+        header_table.insert(name.clone(), toml::Value::String(value.clone()));
+    }
+    let mut entry = toml::value::Table::new();
+    entry.insert("name".to_string(), toml::Value::String(role.to_string()));
+    entry.insert("headers".to_string(), toml::Value::Table(header_table));
+
+    let mut auth = toml::value::Table::new();
+    auth.insert(
+        "roles".to_string(),
+        toml::Value::Array(vec![toml::Value::Table(entry)]),
+    );
+    let mut verify = toml::value::Table::new();
+    verify.insert("auth".to_string(), toml::Value::Table(auth));
+    let mut root = toml::value::Table::new();
+    root.insert("verify".to_string(), toml::Value::Table(verify));
+
+    let mut rendered = toml::to_string_pretty(&toml::Value::Table(root)).unwrap_or_default();
+    if !rendered.ends_with('\n') {
+        rendered.push('\n');
+    }
+    rendered
 }
 
 async fn engage(config_path: &Path, overrides: EngageOverrides) -> Result<(), HarnessError> {
@@ -281,9 +435,19 @@ impl CandidateVerifier for EngineVerifier {
 }
 
 /// Build the verification engine (code verifier first, then web verifiers).
-fn build_engine(config: &EngagementConfig, sandbox: Sandbox) -> VerificationEngine {
+fn build_engine(
+    config: &EngagementConfig,
+    sandbox: Sandbox,
+) -> Result<VerificationEngine, HarnessError> {
     let sandbox = sandbox.with_hardening(config.verify.sandbox.clone());
-    let auth = AuthContext::from_config(&config.verify.auth);
+    let rate = config
+        .scope
+        .max_requests_per_sec
+        .map(f64::from)
+        .or(config.agents.requests_per_second);
+    let auth = AuthContext::from_config(&config.verify.auth)
+        .map_err(|err| HarnessError::Config(format!("auth roles: {err}")))?
+        .with_rate_limit(rate);
     let engine = match &config.verify.code_image {
         Some(image) => {
             let root = config
@@ -299,11 +463,15 @@ fn build_engine(config: &EngagementConfig, sandbox: Sandbox) -> VerificationEngi
         }
         None => VerificationEngine::new(sandbox, Box::new(IdorVerifier::new())),
     };
-    engine
-        .with_verifier(Box::new(CallbackVerifier::new()))
+    let mut callback = CallbackVerifier::new();
+    if config.verify.oast.is_interactsh() {
+        callback = callback.with_oast(config.verify.oast.clone());
+    }
+    Ok(engine
+        .with_verifier(Box::new(callback))
         .with_verifier(Box::new(AuthBypassVerifier::new()))
         .with_verifier(Box::new(CodeExecVerifier::new()))
-        .with_auth(auth)
+        .with_auth(auth))
 }
 
 pub(crate) async fn run_engagement(
@@ -322,7 +490,7 @@ pub(crate) async fn run_engagement(
     .await;
     let verifier = match sandbox {
         Ok(sandbox) => Some(Arc::new(EngineVerifier {
-            engine: Arc::new(build_engine(config, sandbox)),
+            engine: Arc::new(build_engine(config, sandbox)?),
         }) as Arc<dyn CandidateVerifier>),
         Err(err) => {
             tracing::warn!(%err, "verification sandbox unavailable; candidates stay pending");
@@ -356,7 +524,9 @@ pub(crate) async fn run_engagement(
         orchestrator = orchestrator.with_verifier(verifier);
     }
 
-    let scope = Scope::new(config.scope.targets.clone());
+    let scope = Scope::new(config.scope.targets.clone())
+        .with_exclude(config.scope.exclude.clone())
+        .with_rate_limit(config.scope.max_requests_per_sec);
     let summary = orchestrator
         .run(planner, &scope, &config.tools.enabled)
         .await?;
@@ -454,7 +624,7 @@ pub(crate) async fn verify_config(config: &EngagementConfig) -> Result<VerifySta
     )
     .await
     .map_err(|err| HarnessError::Config(format!("verification sandbox unavailable: {err}")))?;
-    let engine = build_engine(config, sandbox);
+    let engine = build_engine(config, sandbox)?;
 
     for entry in candidates {
         let candidate = Candidate {
@@ -832,7 +1002,18 @@ fn build_registry(config: &EngagementConfig) -> Result<ToolRegistry, HarnessErro
             "semgrep" => registry.register(Arc::new(SemgrepTool::new())),
             // Native multi-session HTTP: no Burp required.
             "http" => {
-                let mut tool = HttpTool::new();
+                let rate = config
+                    .scope
+                    .max_requests_per_sec
+                    .map(f64::from)
+                    .or(config.agents.requests_per_second);
+                let mut tool = HttpTool::new().with_rate_limit(rate);
+                if let Some(role) = &config.tools.discovery_role {
+                    let auth = AuthContext::from_config(&config.verify.auth).map_err(|err| {
+                        HarnessError::Config(format!("discovery auth roles: {err}"))
+                    })?;
+                    tool = tool.with_auth_context(Arc::new(auth), role.clone());
+                }
                 for role in &config.verify.auth.roles {
                     tool = tool.with_session(harness_adapters_web::Session {
                         name: role.name.clone(),

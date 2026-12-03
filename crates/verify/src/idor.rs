@@ -40,11 +40,12 @@ impl IdorVerifier {
 
     async fn probe(
         &self,
+        auth: &AuthContext,
         base: &str,
         template: &crate::auth::RequestTemplate,
         role: &Role,
     ) -> Result<Probe, VerifyError> {
-        http::send(
+        auth.send(
             &self.client,
             base,
             template,
@@ -84,13 +85,14 @@ fn attributable(role: &Role, path: &str) -> Vec<String> {
 
 async fn send_as(
     verifier: &IdorVerifier,
+    auth: &AuthContext,
     base: &str,
     template: &crate::auth::RequestTemplate,
     role: &Role,
     label: &str,
 ) -> Result<Probe, VerifyError> {
     verifier
-        .probe(base, template, role)
+        .probe(auth, base, template, role)
         .await
         .map_err(|err| VerifyError::Response(format!("{label} request failed: {err}")))
 }
@@ -112,6 +114,7 @@ impl Verifier for IdorVerifier {
             return Ok(None);
         };
         let base = target.base_url();
+        let auth = target.auth();
         let template = candidate.template()?;
 
         // B's object, read as A: this is the attack.
@@ -127,6 +130,7 @@ impl Verifier for IdorVerifier {
 
         let anon = send_as(
             self,
+            auth,
             base,
             &attack_template,
             &Role::anon(),
@@ -146,7 +150,7 @@ impl Verifier for IdorVerifier {
             ))));
         }
 
-        let b_view = send_as(self, base, &attack_template, &b, "owner control").await?;
+        let b_view = send_as(self, auth, base, &attack_template, &b, "owner control").await?;
         if !b_view.is_success() || identity_hits(&b_view.body, &b_identifiers).is_empty() {
             return Ok(Some(Verdict::discarded(format!(
                 "owner control failed: {} {} as {} returned HTTP {} without the owner's identifiers",
@@ -154,7 +158,7 @@ impl Verifier for IdorVerifier {
             ))));
         }
 
-        let attack = send_as(self, base, &attack_template, &a, "cross-account").await?;
+        let attack = send_as(self, auth, base, &attack_template, &a, "cross-account").await?;
         if !attack.is_success() {
             return Ok(Some(Verdict::discarded(format!(
                 "cross-account read denied: {} {} as {} returned HTTP {}",
@@ -202,7 +206,7 @@ impl Verifier for IdorVerifier {
             path: own_path.clone(),
             ..own_template
         };
-        let own = send_as(self, base, &own_template, &a, "own-object control").await?;
+        let own = send_as(self, auth, base, &own_template, &a, "own-object control").await?;
         if !own.is_success() {
             return Ok(Some(Verdict::discarded(format!(
                 "own-object control failed: {} returned HTTP {} to its owner",
@@ -242,7 +246,8 @@ impl Verifier for IdorVerifier {
                     path: path.clone(),
                     ..attack_template.clone()
                 };
-                let missing = send_as(self, base, &template, &a, "missing-object control").await?;
+                let missing =
+                    send_as(self, auth, base, &template, &a, "missing-object control").await?;
                 // An envelope such as `{"status":"success","data":null}` is a
                 // normal "nothing here" answer. What must not happen is the
                 // fabricated identifier returning the owner's data.
@@ -518,8 +523,14 @@ mod tests {
         let user_a = auth().role("user_a").cloned().expect("user_a");
         let user_b = auth().role("user_b").cloned().expect("user_b");
 
-        let a_view = verifier.probe(&base, &template, &user_a).await.expect("a");
-        let b_view = verifier.probe(&base, &template, &user_b).await.expect("b");
+        let a_view = verifier
+            .probe(&auth(), &base, &template, &user_a)
+            .await
+            .expect("a");
+        let b_view = verifier
+            .probe(&auth(), &base, &template, &user_b)
+            .await
+            .expect("b");
         assert!(a_view.is_success() && b_view.is_success());
         assert!(
             diff_json(&a_view.body, &b_view.body).equal,

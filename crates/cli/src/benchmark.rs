@@ -140,6 +140,7 @@ impl BenchmarkSpec {
             name: self.name.clone(),
             scope: ScopeConfig {
                 targets: self.scope.clone(),
+                ..ScopeConfig::default()
             },
             planner: PlannerConfig {
                 backend,
@@ -161,6 +162,7 @@ impl BenchmarkSpec {
                 } else {
                     self.tools.clone()
                 },
+                discovery_role: None,
             },
             budget: BudgetConfig {
                 max_tokens: self.budget.max_tokens,

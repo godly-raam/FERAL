@@ -7,10 +7,17 @@ license.workspace = true
 description = "Isolated replay sandbox and proof-artifact engine"
 
 [dependencies]
+aes.workspace = true
 async-trait.workspace = true
+base64.workspace = true
+cfb-mode.workspace = true
 bollard = "0.22"
 futures-util = "0.3"
 harness-core = { path = "../core" }
+rand.workspace = true
+regex.workspace = true
+rsa.workspace = true
+sha2.workspace = true
 reqwest.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

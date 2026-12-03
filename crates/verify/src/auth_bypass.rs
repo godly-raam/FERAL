@@ -35,11 +35,12 @@ impl AuthBypassVerifier {
 
     async fn probe(
         &self,
+        auth: &AuthContext,
         base: &str,
         template: &RequestTemplate,
         role: &Role,
     ) -> Result<Probe, VerifyError> {
-        http::send(
+        auth.send(
             &self.client,
             base,
             template,
@@ -88,7 +89,8 @@ impl Verifier for AuthBypassVerifier {
         let base = target.base_url();
         let template = candidate.template()?;
 
-        let anon = self.probe(base, &template, &Role::anon()).await?;
+        let auth = target.auth();
+        let anon = self.probe(auth, base, &template, &Role::anon()).await?;
         if anon.is_success() {
             return Ok(Some(Verdict::discarded(format!(
                 "no authentication boundary: {} {} answered HTTP {} without a session",
@@ -112,8 +114,10 @@ impl Verifier for AuthBypassVerifier {
                 if attack_template.path != own_template.path
                     || attack_template.path != template.path
                 {
-                    let attack = self.probe(base, &attack_template, &accounts.low).await?;
-                    let owner = self.probe(base, &attack_template, other).await?;
+                    let attack = self
+                        .probe(auth, base, &attack_template, &accounts.low)
+                        .await?;
+                    let owner = self.probe(auth, base, &attack_template, other).await?;
                     if attack.is_success()
                         && owner.is_success()
                         && !identity_hits(&attack.body, &other_identifiers).is_empty()
@@ -170,7 +174,7 @@ the owner {} receives HTTP {}; anonymous request -> HTTP {}; structural diff: {}
 
         // Vertical: the low-privilege session itself reaches records only an
         // admin or another account should see.
-        let user = self.probe(base, &template, &accounts.low).await?;
+        let user = self.probe(auth, base, &template, &accounts.low).await?;
         if !user.is_success() {
             return Ok(Some(Verdict::discarded(format!(
                 "correctly protected: {} {} returned HTTP {} to {} after HTTP {} anonymously",
@@ -244,7 +248,6 @@ the same request without a session returned HTTP {}",
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
     use std::net::SocketAddr;
 
     use axum::extract::{Path, State};
@@ -325,30 +328,26 @@ mod tests {
     }
 
     fn auth() -> AuthContext {
-        AuthContext {
-            roles: BTreeMap::new(),
-            configured: true,
-            config: Default::default(),
-        }
-        .with_role(Role::anon())
-        .with_role(Role {
-            name: "user_a".to_string(),
-            headers: [("x-user".to_string(), "1".to_string())]
-                .into_iter()
-                .collect(),
-            values: [("email".to_string(), "a@example.test".to_string())]
-                .into_iter()
-                .collect(),
-        })
-        .with_role(Role {
-            name: "user_b".to_string(),
-            headers: [("x-user".to_string(), "2".to_string())]
-                .into_iter()
-                .collect(),
-            values: [("email".to_string(), "b@example.test".to_string())]
-                .into_iter()
-                .collect(),
-        })
+        AuthContext::default()
+            .with_role(Role::anon())
+            .with_role(Role {
+                name: "user_a".to_string(),
+                headers: [("x-user".to_string(), "1".to_string())]
+                    .into_iter()
+                    .collect(),
+                values: [("email".to_string(), "a@example.test".to_string())]
+                    .into_iter()
+                    .collect(),
+            })
+            .with_role(Role {
+                name: "user_b".to_string(),
+                headers: [("x-user".to_string(), "2".to_string())]
+                    .into_iter()
+                    .collect(),
+                values: [("email".to_string(), "b@example.test".to_string())]
+                    .into_iter()
+                    .collect(),
+            })
     }
 
     fn candidate(location: &str) -> Candidate {

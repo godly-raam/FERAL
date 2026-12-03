@@ -20,7 +20,10 @@ pub mod idor;
 pub mod proof;
 pub mod sandbox;
 
-pub use auth::{AuthContext, RequestTemplate, Role};
+pub use auth::{
+    load_role_session, parse_header_block, parse_netscape_cookies, parse_playwright_state,
+    AuthContext, ImportedSession, RequestTemplate, Role,
+};
 pub use auth_bypass::AuthBypassVerifier;
 pub use callback::CallbackVerifier;
 pub use code_exec::CodeExecVerifier;
