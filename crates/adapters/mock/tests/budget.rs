@@ -97,13 +97,14 @@ async fn invocation_cap_halts_and_keeps_partial_results() {
 }
 
 #[tokio::test]
-async fn token_cap_serializes_steps_so_it_cannot_overshoot() {
+async fn token_lease_bounds_concurrent_dispatch() {
     let ledger = Ledger::in_memory().await.expect("ledger");
-    // Concurrency 4 would previously dispatch four 60-token steps before any
-    // spend was visible, blowing a 100-token cap. A token-capped run now runs
-    // one step at a time, so the cap is exact.
+    // Steps run concurrently, but each one reserves a 50-token lease before
+    // dispatch. Two leases fit the 100-token cap; the third cannot reserve and
+    // the run halts instead of overspending.
     let orchestrator = Orchestrator::new(registry(60), ledger, "agent-1")
         .with_max_concurrency(4)
+        .with_token_lease(50)
         .with_budget(Budget {
             max_tokens: Some(100),
             max_tool_invocations: None,

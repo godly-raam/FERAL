@@ -3,13 +3,15 @@
 //! runs.
 
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 use std::time::Instant;
 
 use serde::Deserialize;
 
 use harness_core::config::{
-    AgentsConfig, BudgetConfig, EngagementConfig, LedgerConfig, MethodologyConfig, PlannerConfig,
-    PlannerKind, ScopeConfig, ToolsConfig, VerifyConfig,
+    AgentsConfig, AuthConfig, BudgetConfig, EngagementConfig, IngestConfig, LedgerConfig,
+    McpConfig, PlannerConfig, PlannerKind, ProviderKind, ScopeConfig, SkillsConfig, ToolsConfig,
+    VerifyConfig,
 };
 use harness_core::ledger::{AttemptResult, Ledger, LedgerEntry};
 use harness_core::tool::VulnClass;
@@ -28,6 +30,10 @@ pub struct BenchmarkSpec {
     pub scope: Vec<String>,
     #[serde(default = "default_planner")]
     pub planner: String,
+    #[serde(default)]
+    pub provider: Option<String>,
+    #[serde(default)]
+    pub replay_file: Option<PathBuf>,
     #[serde(default = "default_max_hypotheses")]
     pub max_hypotheses: usize,
     #[serde(default)]
@@ -37,16 +43,47 @@ pub struct BenchmarkSpec {
     #[serde(default)]
     pub tools: Vec<String>,
     #[serde(default)]
-    pub methodology: Option<PathBuf>,
+    pub skills_dir: Option<PathBuf>,
+    /// Known lab cases: a path like `/rest/basket/7`, a full URL, or an object
+    /// with an explicit `vuln_class`.
     #[serde(default)]
-    pub methodology_db: Option<PathBuf>,
-    /// Known lab cases: a path like `/rest/basket/7` or a full URL.
+    pub candidates: Vec<BenchmarkCandidate>,
+    /// Named roles for authenticated replay, exactly as in an engagement.
     #[serde(default)]
-    pub candidates: Vec<String>,
+    pub auth: AuthConfig,
     #[serde(default)]
     pub budget: BudgetSpec,
     #[serde(default = "default_ledger")]
     pub ledger: PathBuf,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+pub enum BenchmarkCandidate {
+    Simple(String),
+    Detailed {
+        location: String,
+        #[serde(default = "default_vuln_class")]
+        vuln_class: String,
+    },
+}
+
+impl BenchmarkCandidate {
+    fn location(&self) -> &str {
+        match self {
+            BenchmarkCandidate::Simple(location) => location,
+            BenchmarkCandidate::Detailed { location, .. } => location,
+        }
+    }
+
+    fn class(&self) -> VulnClass {
+        match self {
+            BenchmarkCandidate::Simple(_) => VulnClass::Idor,
+            BenchmarkCandidate::Detailed { vuln_class, .. } => {
+                VulnClass::from_str(vuln_class).unwrap_or(VulnClass::Idor)
+            }
+        }
+    }
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -68,6 +105,10 @@ fn default_ledger() -> PathBuf {
     PathBuf::from("state/benchmark.db")
 }
 
+fn default_vuln_class() -> String {
+    "idor".to_string()
+}
+
 impl BenchmarkSpec {
     pub fn to_config(&self) -> Result<EngagementConfig, HarnessError> {
         let backend = match self.planner.as_str() {
@@ -79,10 +120,21 @@ impl BenchmarkSpec {
                 )))
             }
         };
+        let provider = match self.provider.as_deref().unwrap_or("anthropic") {
+            "anthropic" => ProviderKind::Anthropic,
+            "openai_compatible" | "openai-compatible" => ProviderKind::OpenaiCompatible,
+            "replay" => ProviderKind::Replay,
+            other => {
+                return Err(HarnessError::Config(format!(
+                    "benchmark provider '{other}' is not implemented"
+                )))
+            }
+        };
         let mut verify = VerifyConfig::default();
         if let Some(image) = &self.image {
             verify.image = image.clone();
         }
+        verify.auth = self.auth.clone();
 
         let config = EngagementConfig {
             name: self.name.clone(),
@@ -93,10 +145,15 @@ impl BenchmarkSpec {
                 backend,
                 max_hypotheses: self.max_hypotheses,
                 model: None,
+                provider,
+                base_url: None,
+                api_key_env: None,
+                replay_file: self.replay_file.clone(),
             },
             agents: AgentsConfig {
                 max_concurrency: self.max_concurrency.unwrap_or(8),
                 task_timeout_secs: self.task_timeout_secs.unwrap_or(120),
+                ..AgentsConfig::default()
             },
             tools: ToolsConfig {
                 enabled: if self.tools.is_empty() {
@@ -109,15 +166,13 @@ impl BenchmarkSpec {
                 max_tokens: self.budget.max_tokens,
                 max_tool_invocations: self.budget.max_tool_invocations,
             },
-            methodology: MethodologyConfig {
-                path: self
-                    .methodology_db
-                    .clone()
-                    .unwrap_or_else(|| PathBuf::from("state/methodology.db")),
-                file: self.methodology.clone(),
-                top_k: 5,
+            skills: SkillsConfig {
+                dir: self.skills_dir.clone(),
+                ..SkillsConfig::default()
             },
             verify,
+            ingest: IngestConfig::default(),
+            mcp: McpConfig::default(),
             ledger: LedgerConfig {
                 path: self.ledger.clone(),
             },
@@ -154,9 +209,10 @@ pub async fn run(spec_path: &Path, out: Option<&Path>) -> Result<(), HarnessErro
     let ledger = Ledger::open(&config.ledger.path).await?;
     let base = config.scope.targets.first().cloned().unwrap_or_default();
     let mut seeded = 0usize;
-    for location in &spec.candidates {
+    for candidate in &spec.candidates {
+        let location = candidate.location();
         let target = if location.starts_with("http://") || location.starts_with("https://") {
-            location.clone()
+            location.to_string()
         } else {
             format!(
                 "{}{}",
@@ -167,7 +223,7 @@ pub async fn run(spec_path: &Path, out: Option<&Path>) -> Result<(), HarnessErro
         ledger
             .record(&LedgerEntry::new(
                 target,
-                VulnClass::Idor,
+                candidate.class(),
                 format!("benchmark seed: known lab case {location}"),
                 "benchmark-seed",
                 AttemptResult::FoundCandidate,

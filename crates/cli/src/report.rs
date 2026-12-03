@@ -60,11 +60,15 @@ pub fn render(
         config.tools.enabled.join(", "),
         config.agents.max_concurrency
     );
-    let methodology = match &config.methodology.file {
-        Some(path) => format!("{} (top_k {})", path.display(), config.methodology.top_k),
-        None => "no methodology file ingested".to_string(),
+    let skills = match &config.skills.dir {
+        Some(dir) => format!(
+            "{} (progressive, max {})",
+            dir.display(),
+            config.skills.max_chars
+        ),
+        None => "~/.feral/skills + ./.feral/skills (progressive)".to_string(),
     };
-    let _ = writeln!(out, "- Methodology: {methodology}");
+    let _ = writeln!(out, "- Skills: {skills}");
     let _ = writeln!(
         out,
         "- Budgets: tokens {} | tool invocations {}\n",
@@ -186,6 +190,9 @@ pub fn render(
                         proof.kind.as_deref().unwrap_or("unspecified")
                     );
                     let _ = writeln!(out, "- Evidence: {}", escape(&proof.evidence));
+                    if let Some(curl) = &proof.curl {
+                        let _ = writeln!(out, "- Reproduce with:\n\n```bash\n{curl}\n```\n");
+                    }
                     if !proof.steps.is_empty() {
                         let _ = writeln!(out, "- Reproduce:");
                         for step in &proof.steps {
@@ -318,6 +325,153 @@ fn format_duration(duration: Duration) -> String {
 
 fn escape(text: &str) -> String {
     text.replace('|', "\\|").replace('\n', " ")
+}
+
+/// Machine-readable export. Every confirmed finding carries its proof kind,
+/// evidence and reproduction command; discarded candidates keep the reason.
+pub fn render_json(
+    config: &EngagementConfig,
+    entries: &[LedgerEntry],
+    proofs: &[ProofRecord],
+) -> Result<String, serde_json::Error> {
+    let confirmed: Vec<&LedgerEntry> = entries
+        .iter()
+        .filter(|entry| entry.result == AttemptResult::Confirmed)
+        .collect();
+    let discarded: Vec<&LedgerEntry> = entries
+        .iter()
+        .filter(|entry| entry.result == AttemptResult::Discarded)
+        .collect();
+
+    let findings: Vec<serde_json::Value> = confirmed
+        .iter()
+        .map(|entry| {
+            let proof = proof_for(proofs, entry);
+            let kind = proof.and_then(|proof| proof.kind.as_deref());
+            let (severity, impact) = severity_for(entry.hypothesis, kind);
+            serde_json::json!({
+                "title": format!("{} at {}", entry.hypothesis.as_str(), entry.endpoint_or_target),
+                "severity": severity,
+                "impact": impact,
+                "vuln_class": entry.hypothesis.as_str(),
+                "endpoint": entry.endpoint_or_target,
+                "technique": entry.technique,
+                "chain_id": entry.chain_id,
+                "proof": proof.map(|proof| serde_json::json!({
+                    "kind": proof.kind,
+                    "evidence": proof.evidence,
+                    "steps": proof.steps,
+                    "curl": proof.curl,
+                })),
+            })
+        })
+        .collect();
+
+    let discarded_rows: Vec<serde_json::Value> = discarded
+        .iter()
+        .map(|entry| {
+            serde_json::json!({
+                "endpoint": entry.endpoint_or_target,
+                "vuln_class": entry.hypothesis.as_str(),
+                "technique": entry.technique,
+                "reason": proof_for(proofs, entry).map(|proof| proof.evidence.clone()),
+            })
+        })
+        .collect();
+
+    serde_json::to_string_pretty(&serde_json::json!({
+        "tool": "feral",
+        "engagement": config.name,
+        "generated": Utc::now().to_rfc3339(),
+        "scope": config.scope.targets,
+        "summary": {
+            "attempts": entries.len(),
+            "confirmed": confirmed.len(),
+            "discarded": discarded.len(),
+        },
+        "findings": findings,
+        "discarded_candidates": discarded_rows,
+    }))
+}
+
+/// SARIF 2.1.0 export, so findings land in the same dashboards as static
+/// analysis results.
+pub fn render_sarif(
+    config: &EngagementConfig,
+    entries: &[LedgerEntry],
+    proofs: &[ProofRecord],
+) -> Result<String, serde_json::Error> {
+    let mut rules = Vec::new();
+    let mut seen_rules = std::collections::BTreeSet::new();
+    for class in VulnClass::ALL {
+        if entries.iter().any(|entry| entry.hypothesis == class) {
+            seen_rules.insert(class.as_str());
+            rules.push(serde_json::json!({
+                "id": format!("feral/{}", class.as_str()),
+                "name": class.as_str(),
+                "shortDescription": { "text": format!("Verified {} finding", class.as_str()) },
+                "properties": { "tags": ["security", "feral"] },
+            }));
+        }
+    }
+    let _ = seen_rules;
+
+    let mut results = Vec::new();
+    for entry in entries
+        .iter()
+        .filter(|entry| entry.result == AttemptResult::Confirmed)
+    {
+        let proof = proof_for(proofs, entry);
+        let kind = proof.and_then(|proof| proof.kind.as_deref());
+        let (severity, impact) = severity_for(entry.hypothesis, kind);
+        let level = match severity {
+            "Critical" | "High" => "error",
+            "Medium" => "warning",
+            _ => "note",
+        };
+        let mut properties = serde_json::json!({
+            "vuln_class": entry.hypothesis.as_str(),
+            "impact": impact,
+            "proof_kind": kind,
+            "technique": entry.technique,
+        });
+        if let Some(proof) = proof {
+            properties["evidence"] = serde_json::json!(proof.evidence);
+            if let Some(curl) = &proof.curl {
+                properties["reproduction"] = serde_json::json!(curl);
+            }
+        }
+        results.push(serde_json::json!({
+            "ruleId": format!("feral/{}", entry.hypothesis.as_str()),
+            "level": level,
+            "message": { "text": proof.map(|proof| proof.evidence.clone()).unwrap_or_else(|| entry.technique.clone()) },
+            "locations": [{
+                "physicalLocation": {
+                    "artifactLocation": { "uri": entry.endpoint_or_target },
+                    "region": { "startLine": 1 }
+                }
+            }],
+            "properties": properties,
+        }));
+    }
+
+    serde_json::to_string_pretty(&serde_json::json!({
+        "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+        "version": "2.1.0",
+        "runs": [{
+            "tool": {
+                "driver": {
+                    "name": "feral",
+                    "informationUri": "https://github.com/godly-raam/feral",
+                    "rules": rules
+                }
+            },
+            "originalUriBaseIds": {
+                "ENGAGEMENT": { "uri": format!("file://{}/", config.name) }
+            },
+            "results": results
+        }]
+    }))
 }
 
 #[cfg(test)]

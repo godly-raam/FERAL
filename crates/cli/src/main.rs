@@ -6,31 +6,41 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
+use async_trait::async_trait;
 use clap::{Parser, Subcommand};
 use harness_adapters_burp::BurpTool;
+use harness_adapters_mcp::{McpServer, McpTool};
 use harness_adapters_mock::MockTool;
 use harness_adapters_nuclei::NucleiTool;
-use harness_adapters_radare2::Radare2Tool;
 use harness_adapters_semgrep::SemgrepTool;
+use harness_adapters_web::{import, HttpTool};
 use harness_core::chain::{ChainReasoner, ClaudeChainReasoner, RuleChainReasoner};
-use harness_core::config::{self, EngagementConfig, PlannerKind};
-use harness_core::ledger::{AttemptResult, Ledger, LedgerEntry, ProofRecord};
+use harness_core::config::{self, EngagementConfig, PlannerKind, ProviderKind};
+use harness_core::ledger::{AttemptResult, Endpoint, Ledger, LedgerEntry, ProofRecord};
 use harness_core::orchestrator::{
-    Budget, EngagementSummary, MockPlanner, Orchestrator, Planner, ToolRegistry,
+    Budget, CandidateVerifier, EngagementSummary, Hypothesis, MockPlanner, Orchestrator, Planner,
+    ToolRegistry, VerifiedProof,
 };
-use harness_core::planner::{ClaudePlanner, DEFAULT_CLAUDE_MODEL};
+use harness_core::planner::{
+    AnthropicProvider, LlmPlanner, LlmProvider, OpenAiCompatibleProvider, ReplayProvider,
+    DEFAULT_CLAUDE_MODEL, DEFAULT_OPENAI_MODEL,
+};
 use harness_core::scope::Scope;
+use harness_core::skills::SkillSet;
 use harness_core::tool::{Finding, SecurityTool, ToolTask, VulnClass};
 use harness_core::HarnessError;
-use harness_rag::{MethodologyPlanner, MethodologyStore};
 use harness_verify::{
-    AuthBypassVerifier, CallbackVerifier, Candidate, CodeExecVerifier, CodeVulnVerifier,
-    CrashVerifier, IdorVerifier, Sandbox, Verdict, VerificationEngine,
+    AuthBypassVerifier, AuthContext, CallbackVerifier, Candidate, CodeExecVerifier,
+    CodeVulnVerifier, IdorVerifier, RequestTemplate, Sandbox, Verdict, VerificationEngine,
 };
 use tracing_subscriber::EnvFilter;
 
 #[derive(Parser)]
-#[command(name = "harness", version, about = "AI security harness control plane")]
+#[command(
+    name = "feral",
+    version,
+    about = "Code-assisted web/API exploit verification harness"
+)]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -38,13 +48,10 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Run one engagement from a config file
+    /// Run one closed-loop engagement from a config file
     Engage {
         #[arg(long, default_value = "configs/engagement.example.toml")]
         config: PathBuf,
-        /// Ingest this markdown playbook and plan from retrieved techniques
-        #[arg(long)]
-        methodology: Option<PathBuf>,
         /// Comma-separated adapter allowlist, overriding tools.enabled
         #[arg(long)]
         tools: Option<String>,
@@ -55,10 +62,13 @@ enum Command {
         #[arg(long = "budget-invocations")]
         budget_invocations: Option<u64>,
     },
-    /// Re-run FoundCandidate ledger rows in an isolated container before confirming
+    /// Re-run FoundCandidate ledger rows in isolated containers before confirming
     Verify {
         #[arg(long, default_value = "configs/engagement.example.toml")]
         config: PathBuf,
+        /// Queue findings from a semgrep SARIF file before replaying
+        #[arg(long)]
+        sarif: Option<PathBuf>,
     },
     /// Scan a source tree with semgrep and queue each hit for code verification
     Code {
@@ -70,6 +80,13 @@ enum Command {
         /// semgrep rule config: "auto" (registry) or a local file/directory
         #[arg(long, default_value = "auto")]
         rules: String,
+    },
+    /// Import OpenAPI, HAR or Burp XML endpoints into the attack surface
+    Ingest {
+        #[arg(long, default_value = "configs/engagement.example.toml")]
+        config: PathBuf,
+        #[arg(long = "file", required = true)]
+        files: Vec<PathBuf>,
     },
     /// Second planning pass: propose multi-step chains from confirmed findings
     Chain {
@@ -83,12 +100,15 @@ enum Command {
         #[arg(long, default_value = "127.0.0.1:8081")]
         bind: String,
     },
-    /// Render a markdown report from the ledger and proof artifacts
+    /// Render a report from the ledger and proof artifacts
     Report {
         #[arg(long, default_value = "configs/engagement.example.toml")]
         config: PathBuf,
         #[arg(long)]
         out: Option<PathBuf>,
+        /// markdown (default), json or sarif
+        #[arg(long, default_value = "markdown")]
+        format: String,
     },
     /// Run a lab benchmark described by a YAML file, then write its report
     Benchmark {
@@ -101,7 +121,6 @@ enum Command {
 
 #[derive(Debug, Default)]
 struct EngageOverrides {
-    methodology: Option<PathBuf>,
     tools: Option<String>,
     budget_tokens: Option<u64>,
     budget_invocations: Option<u64>,
@@ -130,7 +149,6 @@ async fn run() -> Result<(), HarnessError> {
     match cli.command {
         Command::Engage {
             config,
-            methodology,
             tools,
             budget_tokens,
             budget_invocations,
@@ -138,7 +156,6 @@ async fn run() -> Result<(), HarnessError> {
             engage(
                 &config,
                 EngageOverrides {
-                    methodology,
                     tools,
                     budget_tokens,
                     budget_invocations,
@@ -146,8 +163,12 @@ async fn run() -> Result<(), HarnessError> {
             )
             .await
         }
-        Command::Verify { config } => {
-            let stats = run_verification(&config).await?;
+        Command::Verify { config, sarif } => {
+            let config = EngagementConfig::load(&config)?;
+            if let Some(sarif) = sarif.as_deref() {
+                seed_sarif(&config, sarif).await?;
+            }
+            let stats = verify_config(&config).await?;
             stats.report();
             Ok(())
         }
@@ -156,9 +177,14 @@ async fn run() -> Result<(), HarnessError> {
             target,
             rules,
         } => code_scan(&config, target.as_deref(), &rules).await,
+        Command::Ingest { config, files } => ingest(&config, &files).await,
         Command::Chain { config } => chain_pass(&config).await,
         Command::Serve { config, bind } => serve(&config, &bind).await,
-        Command::Report { config, out } => write_report(&config, out.as_deref()).await,
+        Command::Report {
+            config,
+            out,
+            format,
+        } => write_report(&config, out.as_deref(), &format).await,
         Command::Benchmark { benchmark, out } => benchmark::run(&benchmark, out.as_deref()).await,
     }
 }
@@ -167,8 +193,8 @@ async fn engage(config_path: &Path, overrides: EngageOverrides) -> Result<(), Ha
     let mut config = EngagementConfig::load(config_path)?;
     apply_overrides(&mut config, overrides);
 
-    let planner = build_planner_for(&config).await?;
-    tracing::info!(engagement = %config.name, "starting engagement");
+    let planner = build_planner(&config)?;
+    tracing::info!(engagement = %config.name, provider = planner_provider_name(&config), "starting engagement");
     let (summary, ledger_entries) = run_engagement(&config, planner.as_ref()).await?;
 
     println!();
@@ -176,10 +202,18 @@ async fn engage(config_path: &Path, overrides: EngageOverrides) -> Result<(), Ha
     Ok(())
 }
 
-fn apply_overrides(config: &mut EngagementConfig, overrides: EngageOverrides) {
-    if let Some(path) = overrides.methodology {
-        config.methodology.file = Some(path);
+fn planner_provider_name(config: &EngagementConfig) -> &'static str {
+    match config.planner.backend {
+        PlannerKind::Mock => "mock",
+        PlannerKind::Llm => match config.planner.provider {
+            ProviderKind::Anthropic => "anthropic",
+            ProviderKind::OpenaiCompatible => "openai-compatible",
+            ProviderKind::Replay => "replay",
+        },
     }
+}
+
+fn apply_overrides(config: &mut EngagementConfig, overrides: EngageOverrides) {
     if let Some(tools) = overrides.tools {
         config.tools.enabled = tools
             .split(',')
@@ -196,19 +230,131 @@ fn apply_overrides(config: &mut EngagementConfig, overrides: EngageOverrides) {
     }
 }
 
+/// Adapts the verification engine to the core loop's verifier seam.
+struct EngineVerifier {
+    engine: Arc<VerificationEngine>,
+}
+
+#[async_trait]
+impl CandidateVerifier for EngineVerifier {
+    async fn verify(&self, hypothesis: &Hypothesis) -> Result<Option<VerifiedProof>, HarnessError> {
+        let location = if hypothesis.location == hypothesis.target {
+            format!(
+                "{}{}",
+                hypothesis.target.trim_end_matches('/'),
+                hypothesis.route
+            )
+        } else {
+            hypothesis.location.clone()
+        };
+        let mut template = RequestTemplate::from_location(&location)
+            .map_err(|err| HarnessError::Config(format!("candidate request: {err}")))?;
+        template.method = hypothesis.method.clone();
+
+        let candidate = Candidate {
+            target: hypothesis.target.clone(),
+            location,
+            class: hypothesis.class,
+            technique: hypothesis.technique.clone(),
+            request: Some(template),
+        };
+
+        match self.engine.verify(&candidate).await {
+            Ok(Some(Verdict::Confirmed(proof))) => Ok(Some(VerifiedProof {
+                confirmed: true,
+                kind: Some(proof.kind.as_str().to_string()),
+                evidence: proof.evidence,
+                steps: proof.reproducible_steps,
+                curl: proof.curl,
+            })),
+            Ok(Some(Verdict::Discarded { reason })) => Ok(Some(VerifiedProof {
+                confirmed: false,
+                kind: None,
+                evidence: reason,
+                steps: vec!["Independent replay produced no proof artifact".to_string()],
+                curl: None,
+            })),
+            Ok(None) => Ok(None),
+            Err(err) => Err(HarnessError::Config(format!("verification failed: {err}"))),
+        }
+    }
+}
+
+/// Build the verification engine (code verifier first, then web verifiers).
+fn build_engine(config: &EngagementConfig, sandbox: Sandbox) -> VerificationEngine {
+    let sandbox = sandbox.with_hardening(config.verify.sandbox.clone());
+    let auth = AuthContext::from_config(&config.verify.auth);
+    let engine = match &config.verify.code_image {
+        Some(image) => {
+            let root = config
+                .verify
+                .code_root
+                .clone()
+                .unwrap_or_else(|| ".".to_string());
+            VerificationEngine::new(
+                sandbox,
+                Box::new(CodeVulnVerifier::new(image.clone(), root)),
+            )
+            .with_verifier(Box::new(IdorVerifier::new()))
+        }
+        None => VerificationEngine::new(sandbox, Box::new(IdorVerifier::new())),
+    };
+    engine
+        .with_verifier(Box::new(CallbackVerifier::new()))
+        .with_verifier(Box::new(AuthBypassVerifier::new()))
+        .with_verifier(Box::new(CodeExecVerifier::new()))
+        .with_auth(auth)
+}
+
 pub(crate) async fn run_engagement(
     config: &EngagementConfig,
     planner: &dyn Planner,
 ) -> Result<(EngagementSummary, i64), HarnessError> {
-    let registry = build_registry(&config.tools.enabled)?;
+    let registry = build_registry(config)?;
     let ledger = Ledger::open(&config.ledger.path).await?;
-    let orchestrator = Orchestrator::new(registry, ledger, "agent-1")
+    ingest_config(config, &ledger).await?;
+
+    let sandbox = Sandbox::connect(
+        &config.verify.image,
+        config.verify.port,
+        Duration::from_secs(config.verify.startup_timeout_secs),
+    )
+    .await;
+    let verifier = match sandbox {
+        Ok(sandbox) => Some(Arc::new(EngineVerifier {
+            engine: Arc::new(build_engine(config, sandbox)),
+        }) as Arc<dyn CandidateVerifier>),
+        Err(err) => {
+            tracing::warn!(%err, "verification sandbox unavailable; candidates stay pending");
+            None
+        }
+    };
+
+    let mut orchestrator = Orchestrator::new(registry, ledger, "agent-1")
         .with_max_concurrency(config.agents.max_concurrency)
         .with_task_timeout(Duration::from_secs(config.agents.task_timeout_secs))
+        .with_max_iterations(config.agents.max_iterations)
+        .with_rate_limit(config.agents.requests_per_second)
+        .with_skills(skills_for(config))
+        .with_discovery_tools(
+            config
+                .tools
+                .enabled
+                .iter()
+                .filter(|name| matches!(name.as_str(), "http" | "burp"))
+                .cloned()
+                .collect(),
+        )
         .with_budget(Budget {
             max_tokens: config.budget.max_tokens,
             max_tool_invocations: config.budget.max_tool_invocations,
         });
+    if let Some(lease) = config.agents.token_lease {
+        orchestrator = orchestrator.with_token_lease(lease);
+    }
+    if let Some(verifier) = verifier {
+        orchestrator = orchestrator.with_verifier(verifier);
+    }
 
     let scope = Scope::new(config.scope.targets.clone());
     let summary = orchestrator
@@ -216,6 +362,50 @@ pub(crate) async fn run_engagement(
         .await?;
     let entries = orchestrator.ledger().len().await?;
     Ok((summary, entries))
+}
+
+fn skills_for(config: &EngagementConfig) -> SkillSet {
+    match &config.skills.dir {
+        Some(dir) => SkillSet::load(dir, config.skills.notes.as_deref()),
+        None => {
+            let mut skills = SkillSet::load_default();
+            if let Some(notes) = &config.skills.notes {
+                if let Ok(text) = std::fs::read_to_string(notes) {
+                    skills.notes = Some(text);
+                }
+            }
+            skills
+        }
+    }
+}
+
+async fn ingest_config(config: &EngagementConfig, ledger: &Ledger) -> Result<(), HarnessError> {
+    let mut files: Vec<PathBuf> = Vec::new();
+    files.extend(config.ingest.openapi.iter().cloned());
+    files.extend(config.ingest.har.iter().cloned());
+    files.extend(config.ingest.burp_xml.iter().cloned());
+    for file in files {
+        for endpoint in import::import_file(&file)
+            .map_err(|err| HarnessError::Config(format!("ingest {err}")))?
+        {
+            let target = endpoint
+                .target
+                .clone()
+                .or_else(|| config.scope.targets.first().cloned())
+                .unwrap_or_default();
+            ledger
+                .record_endpoint(&Endpoint {
+                    target,
+                    method: endpoint.method,
+                    route: endpoint.route,
+                    parameter: endpoint.parameter,
+                    technology: None,
+                    source: endpoint.source,
+                })
+                .await?;
+        }
+    }
+    Ok(())
 }
 
 /// Independently replay every FoundCandidate row. A row only becomes confirmed
@@ -238,11 +428,6 @@ impl VerifyStats {
         println!("skipped:    {}", self.skipped);
         println!("errors:     {}", self.errors);
     }
-}
-
-pub(crate) async fn run_verification(config_path: &Path) -> Result<VerifyStats, HarnessError> {
-    let config = EngagementConfig::load(config_path)?;
-    verify_config(&config).await
 }
 
 pub(crate) async fn verify_config(config: &EngagementConfig) -> Result<VerifyStats, HarnessError> {
@@ -269,35 +454,7 @@ pub(crate) async fn verify_config(config: &EngagementConfig) -> Result<VerifySta
     )
     .await
     .map_err(|err| HarnessError::Config(format!("verification sandbox unavailable: {err}")))?;
-    // The code-vuln verifier goes first: its candidates carry a semgrep rule id
-    // and must not be claimed by another class verifier.
-    let engine = match &config.verify.code_image {
-        Some(image) => {
-            let root = config
-                .verify
-                .code_root
-                .clone()
-                .unwrap_or_else(|| ".".to_string());
-            VerificationEngine::new(
-                sandbox,
-                Box::new(CodeVulnVerifier::new(image.clone(), root)),
-            )
-            .with_verifier(Box::new(IdorVerifier::new()))
-        }
-        None => VerificationEngine::new(sandbox, Box::new(IdorVerifier::new())),
-    };
-    let mut engine = engine
-        .with_verifier(Box::new(CallbackVerifier::new()))
-        .with_verifier(Box::new(AuthBypassVerifier::new()));
-    if let Some(image) = &config.verify.crash_image {
-        let binary = config
-            .verify
-            .crash_binary
-            .clone()
-            .unwrap_or_else(|| "/sample".to_string());
-        engine = engine.with_verifier(Box::new(CrashVerifier::new(image.clone(), binary)));
-    }
-    let engine = engine.with_verifier(Box::new(CodeExecVerifier::new()));
+    let engine = build_engine(config, sandbox);
 
     for entry in candidates {
         let candidate = Candidate {
@@ -305,20 +462,23 @@ pub(crate) async fn verify_config(config: &EngagementConfig) -> Result<VerifySta
             location: entry.endpoint_or_target.clone(),
             class: entry.hypothesis,
             technique: entry.technique.clone(),
+            request: None,
         };
 
         match engine.verify(&candidate).await {
             Ok(Some(Verdict::Confirmed(artifact))) => {
                 // Proof first: a confirmed row must never exist without one.
-                ledger
-                    .record_proof(&ProofRecord::new(
-                        entry.id,
-                        AttemptResult::Confirmed,
-                        Some(artifact.kind.as_str().to_string()),
-                        artifact.evidence.clone(),
-                        artifact.reproducible_steps.clone(),
-                    ))
-                    .await?;
+                let mut proof = ProofRecord::new(
+                    entry.id,
+                    AttemptResult::Confirmed,
+                    Some(artifact.kind.as_str().to_string()),
+                    artifact.evidence.clone(),
+                    artifact.reproducible_steps.clone(),
+                );
+                if let Some(curl) = artifact.curl.clone() {
+                    proof = proof.with_curl(curl);
+                }
+                ledger.record_proof(&proof).await?;
                 ledger
                     .set_result(entry.id, AttemptResult::Confirmed)
                     .await?;
@@ -355,6 +515,46 @@ pub(crate) async fn verify_config(config: &EngagementConfig) -> Result<VerifySta
         }
     }
     Ok(stats)
+}
+
+/// Queue SARIF results for code verification. The location carries the rule id
+/// so the code verifier can find its reproduction recipe.
+async fn seed_sarif(config: &EngagementConfig, path: &Path) -> Result<(), HarnessError> {
+    let raw = std::fs::read_to_string(path)
+        .map_err(|err| HarnessError::Config(format!("cannot read {}: {err}", path.display())))?;
+    let document: serde_json::Value = serde_json::from_str(&raw)
+        .map_err(|err| HarnessError::Config(format!("invalid SARIF {}: {err}", path.display())))?;
+    let findings = import::parse_sarif(&document);
+    if findings.is_empty() {
+        println!("SARIF: no results in {}", path.display());
+        return Ok(());
+    }
+
+    let ledger = Ledger::open(&config.ledger.path).await?;
+    let mut queued = 0usize;
+    for finding in findings {
+        let location = format!(
+            "{}:{}#semgrep:{}",
+            finding.file, finding.line, finding.rule_id
+        );
+        if ledger.already_tried(&location, finding.vuln_class).await? {
+            continue;
+        }
+        ledger
+            .record(&LedgerEntry::new(
+                location.clone(),
+                finding.vuln_class,
+                format!("sarif: {}", finding.message),
+                "sarif",
+                AttemptResult::FoundCandidate,
+                0,
+            ))
+            .await?;
+        queued += 1;
+        println!("queued [{}] {location}", finding.vuln_class);
+    }
+    println!("\nSARIF findings queued: {queued}");
+    Ok(())
 }
 
 /// Static source scan. Each semgrep hit becomes its own ledger row, because
@@ -435,6 +635,47 @@ async fn code_scan(
     Ok(())
 }
 
+async fn ingest(config_path: &Path, files: &[PathBuf]) -> Result<(), HarnessError> {
+    let config = EngagementConfig::load(config_path)?;
+    let ledger = Ledger::open(&config.ledger.path).await?;
+    let mut total = 0usize;
+    for file in files {
+        let endpoints = import::import_file(file)
+            .map_err(|err| HarnessError::Config(format!("ingest {err}")))?;
+        for endpoint in endpoints {
+            let target = endpoint
+                .target
+                .clone()
+                .or_else(|| config.scope.targets.first().cloned())
+                .unwrap_or_default();
+            ledger
+                .record_endpoint(&Endpoint {
+                    target,
+                    method: endpoint.method.clone(),
+                    route: endpoint.route.clone(),
+                    parameter: endpoint.parameter.clone(),
+                    technology: None,
+                    source: endpoint.source.clone(),
+                })
+                .await?;
+            total += 1;
+            println!(
+                "{} {} {}{} (from {})",
+                endpoint.method,
+                endpoint.route,
+                endpoint.target.unwrap_or_default(),
+                endpoint
+                    .parameter
+                    .map(|parameter| format!(" ?{parameter}="))
+                    .unwrap_or_default(),
+                endpoint.source
+            );
+        }
+    }
+    println!("\nendpoints imported: {total}");
+    Ok(())
+}
+
 /// Second pass over confirmed rows: propose steps that were not reachable
 /// before, link them with a shared `chain_id`, and queue them for replay. Each
 /// step still has to survive its own verifier when `verify` runs.
@@ -449,7 +690,12 @@ async fn chain_pass(config_path: &Path) -> Result<(), HarnessError> {
 
     let reasoner: Box<dyn ChainReasoner> = match config.planner.backend {
         PlannerKind::Llm => {
-            let api_key = config::llm_api_key()?;
+            let env_var = config
+                .planner
+                .api_key_env
+                .clone()
+                .unwrap_or_else(|| config::LLM_KEY_ENV.to_string());
+            let api_key = config::llm_api_key_from(&env_var)?;
             let model = config
                 .planner
                 .model
@@ -476,8 +722,6 @@ async fn chain_pass(config_path: &Path) -> Result<(), HarnessError> {
             continue;
         }
 
-        // A step joins its parent's chain, or starts one when the parent was a
-        // standalone finding.
         let chain_id = step
             .depends_on
             .iter()
@@ -528,12 +772,28 @@ async fn serve(config_path: &Path, bind: &str) -> Result<(), HarnessError> {
         .map_err(|err| HarnessError::Config(format!("dashboard failed: {err}")))
 }
 
-async fn write_report(config_path: &Path, out: Option<&Path>) -> Result<(), HarnessError> {
+async fn write_report(
+    config_path: &Path,
+    out: Option<&Path>,
+    format: &str,
+) -> Result<(), HarnessError> {
     let config = EngagementConfig::load(config_path)?;
     let ledger = Ledger::open(&config.ledger.path).await?;
     let entries = ledger.entries().await?;
     let proofs = ledger.proofs().await?;
-    let markdown = report::render(&config, &entries, &proofs, None);
+
+    let rendered = match format.to_ascii_lowercase().as_str() {
+        "markdown" | "md" => report::render(&config, &entries, &proofs, None),
+        "json" => report::render_json(&config, &entries, &proofs)
+            .map_err(|err| HarnessError::Config(format!("json report: {err}")))?,
+        "sarif" => report::render_sarif(&config, &entries, &proofs)
+            .map_err(|err| HarnessError::Config(format!("sarif report: {err}")))?,
+        other => {
+            return Err(HarnessError::Config(format!(
+                "unknown report format '{other}' (markdown, json, sarif)"
+            )))
+        }
+    };
 
     match out {
         Some(path) => {
@@ -542,19 +802,19 @@ async fn write_report(config_path: &Path, out: Option<&Path>) -> Result<(), Harn
                     std::fs::create_dir_all(parent)?;
                 }
             }
-            std::fs::write(path, markdown)?;
+            std::fs::write(path, rendered)?;
             println!("report: {}", path.display());
         }
-        None => print!("{markdown}"),
+        None => print!("{rendered}"),
     }
     Ok(())
 }
 
 /// Only adapters that exist today are registered; anything else fails loudly
 /// rather than silently running with fewer tools than configured.
-fn build_registry(enabled: &[String]) -> Result<ToolRegistry, HarnessError> {
+fn build_registry(config: &EngagementConfig) -> Result<ToolRegistry, HarnessError> {
     let mut registry = ToolRegistry::new();
-    for name in enabled {
+    for name in &config.tools.enabled {
         match name.as_str() {
             "mock" => registry.register(Arc::new(MockTool::passive("mock").with_finding(
                 Finding::new(
@@ -568,70 +828,103 @@ fn build_registry(enabled: &[String]) -> Result<ToolRegistry, HarnessError> {
             "nuclei" => registry.register(Arc::new(NucleiTool::new())),
             // Passive proxy-history pull from a loopback reburp bridge.
             "burp" => registry.register(Arc::new(BurpTool::new())),
-            // Static binary analysis: reads the sample, never executes it.
-            "radare2" => registry.register(Arc::new(Radare2Tool::new())),
             // Static source analysis: `--config auto`, passive, path targets.
             "semgrep" => registry.register(Arc::new(SemgrepTool::new())),
+            // Native multi-session HTTP: no Burp required.
+            "http" => {
+                let mut tool = HttpTool::new();
+                for role in &config.verify.auth.roles {
+                    tool = tool.with_session(harness_adapters_web::Session {
+                        name: role.name.clone(),
+                        headers: role.headers.clone().into_iter().collect(),
+                    });
+                }
+                registry.register(Arc::new(tool));
+            }
             other => {
+                if let Some(server) = config
+                    .mcp
+                    .servers
+                    .iter()
+                    .find(|server| server.name == other)
+                {
+                    let mut mcp = McpServer::new(server.name.clone(), server.command.clone())
+                        .with_args(server.args.clone());
+                    if let Some(tool) = &server.tool {
+                        mcp = mcp.with_tool(tool.clone());
+                    }
+                    registry.register(Arc::new(McpTool::new(mcp)));
+                    continue;
+                }
                 return Err(HarnessError::Config(format!(
-                    "tool adapter '{other}' is not implemented yet (ffuf, sqlmap, nmap and ghidra are not wired up)"
-                )))
+                    "tool adapter '{other}' is not registered (available: mock, nuclei, burp, semgrep, http, and any mcp.servers[].name)"
+                )));
             }
         }
     }
     Ok(registry)
 }
 
-pub(crate) async fn build_planner_for(
-    config: &EngagementConfig,
-) -> Result<Box<dyn Planner>, HarnessError> {
-    let Some(file) = &config.methodology.file else {
-        return build_planner(config);
-    };
-
-    let store = MethodologyStore::open(&config.methodology.path).await?;
-    let text = std::fs::read_to_string(file).map_err(|err| {
-        HarnessError::Config(format!("cannot read methodology {}: {err}", file.display()))
-    })?;
-    let chunks = store.ingest(&file.to_string_lossy(), &text).await?;
-
-    // Retrieval context is bounded by top_k and a fixed character cap, so a
-    // 5 KB and a 5 MB playbook inject the same size slice.
-    let query = config.scope.targets.join(" ");
-    let context = store
-        .context(&query, config.methodology.top_k, 1200)
-        .await?;
-    println!(
-        "methodology: {chunks} chunks from {} | injected context {} chars (top_k={})",
-        file.display(),
-        context.len(),
-        config.methodology.top_k
-    );
-
-    Ok(Box::new(MethodologyPlanner::new(
-        store,
-        config.planner.max_hypotheses,
-        config.methodology.top_k,
-    )))
-}
-
-fn build_planner(config: &EngagementConfig) -> Result<Box<dyn Planner>, HarnessError> {
-    match config.planner.backend {
-        PlannerKind::Mock => Ok(Box::new(MockPlanner::new(config.planner.max_hypotheses))),
-        PlannerKind::Llm => {
-            // Validate the secret now so a missing key fails loudly, not as an
-            // empty Authorization header later.
-            let api_key = config::llm_api_key()?;
+fn build_provider(config: &EngagementConfig) -> Result<Arc<dyn LlmProvider>, HarnessError> {
+    Ok(match config.planner.provider {
+        ProviderKind::Anthropic => {
+            let env_var = config
+                .planner
+                .api_key_env
+                .clone()
+                .unwrap_or_else(|| config::LLM_KEY_ENV.to_string());
+            let api_key = config::llm_api_key_from(&env_var)?;
             let model = config
                 .planner
                 .model
                 .clone()
                 .unwrap_or_else(|| DEFAULT_CLAUDE_MODEL.to_string());
-            Ok(Box::new(ClaudePlanner::new(
-                api_key,
-                model,
-                config.planner.max_hypotheses,
-            )))
+            Arc::new(AnthropicProvider::new(api_key, model))
         }
+        ProviderKind::OpenaiCompatible => {
+            let base_url = config.planner.base_url.clone().ok_or_else(|| {
+                HarnessError::Config(
+                    "planner.base_url is required for provider = \"openai_compatible\"".to_string(),
+                )
+            })?;
+            let api_key = config
+                .planner
+                .api_key_env
+                .as_deref()
+                .filter(|name| !name.trim().is_empty())
+                .and_then(|name| std::env::var(name).ok())
+                .filter(|value| !value.trim().is_empty());
+            let model = config
+                .planner
+                .model
+                .clone()
+                .unwrap_or_else(|| DEFAULT_OPENAI_MODEL.to_string());
+            Arc::new(OpenAiCompatibleProvider::new(base_url, model, api_key))
+        }
+        ProviderKind::Replay => {
+            let path = config.planner.replay_file.clone().ok_or_else(|| {
+                HarnessError::Config(
+                    "planner.replay_file is required for provider = \"replay\"".to_string(),
+                )
+            })?;
+            Arc::new(ReplayProvider::from_file(path)?)
+        }
+    })
+}
+
+pub(crate) fn build_planner(config: &EngagementConfig) -> Result<Box<dyn Planner>, HarnessError> {
+    match config.planner.backend {
+        PlannerKind::Mock => Ok(Box::new(MockPlanner::new(config.planner.max_hypotheses))),
+        PlannerKind::Llm => Ok(Box::new(LlmPlanner::new(
+            build_provider(config)?,
+            config.planner.max_hypotheses,
+        ))),
     }
+}
+
+/// Kept async for the benchmark runner's call shape.
+pub(crate) async fn build_planner_for(
+    config: &EngagementConfig,
+) -> Result<Box<dyn Planner>, HarnessError> {
+    build_planner(config)
 }

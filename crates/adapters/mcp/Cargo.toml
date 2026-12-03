@@ -1,10 +1,10 @@
 [package]
-name = "harness-adapters-radare2"
+name = "harness-adapters-mcp"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "radare2 static-analysis adapter (imports, strings, functions)"
+description = "Model Context Protocol client adapter for external security tool servers"
 
 [dependencies]
 async-trait.workspace = true

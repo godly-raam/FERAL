@@ -28,14 +28,28 @@ async fn runs_the_binary_and_parses_its_jsonl() {
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("chmod");
 
     let tool = NucleiTool::new().with_binary(&script);
-    let output = tool
-        .invoke(ToolTask::new(
-            "http://127.0.0.1:3000",
-            VulnClass::Recon,
-            "stub scan",
-        ))
-        .await
-        .expect("invoke");
+    // ETXTBSY is a transient Linux race when a freshly written script is
+    // exec'd from a multi-threaded test process; retry instead of flaking.
+    let mut attempt = 0;
+    let output = loop {
+        match tool
+            .invoke(ToolTask::new(
+                "http://127.0.0.1:3000",
+                VulnClass::Recon,
+                "stub scan",
+            ))
+            .await
+        {
+            Ok(output) => break output,
+            Err(ToolError::Unavailable(reason))
+                if reason.contains("Text file busy") && attempt < 5 =>
+            {
+                attempt += 1;
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            Err(err) => panic!("invoke: {err}"),
+        }
+    };
 
     assert_eq!(output.findings.len(), 1);
     assert_eq!(output.findings[0].vuln_class, VulnClass::InfoDisclosure);
