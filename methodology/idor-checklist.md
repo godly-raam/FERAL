@@ -1,7 +1,15 @@
-# Web access-control and session checklist
+---
+name: access-control-and-session
+vuln_classes: idor, auth_bypass
+triggers: basket, order, invoice, account, admin, profile
+tech: express, node, django, rails, spring
+---
 
-Sample methodology for local lab engagements. Ingested, chunked and embedded
-locally; only the top-k retrieved chunks reach the planner.
+# Web access-control and session playbook
+
+Loaded only when recon or code analysis produced one of the classes or triggers
+above. Keep playbooks short: the matched body is injected into the planner
+prompt, so every line costs tokens.
 
 ## Object identifiers (IDOR)
 
