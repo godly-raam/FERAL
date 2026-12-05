@@ -1,6 +1,3 @@
-//! Read-only control plane: a live ledger dashboard backed by the same SQLite
-//! file the orchestrator writes. It never mutates engagement state.
-
 #![forbid(unsafe_code)]
 
 use std::convert::Infallible;
@@ -22,7 +19,6 @@ struct AppState {
     ledger: Ledger,
 }
 
-/// Build the dashboard router around a ledger handle (file or in-memory).
 pub fn router(ledger: Ledger) -> Router {
     Router::new()
         .route("/", get(index))
@@ -33,8 +29,6 @@ pub fn router(ledger: Ledger) -> Router {
         .with_state(Arc::new(AppState { ledger }))
 }
 
-/// Serve until the process stops. Bind to loopback; this is not hardened for
-/// exposure beyond the operator's machine.
 pub async fn serve(ledger: Ledger, bind: &str) -> std::io::Result<()> {
     let listener = tokio::net::TcpListener::bind(bind).await?;
     axum::serve(listener, router(ledger)).await
@@ -79,7 +73,6 @@ async fn proofs(State(state): State<Arc<AppState>>) -> Response {
     }
 }
 
-/// Server-sent snapshots, once per second. The page renders the latest one.
 async fn events(
     State(state): State<Arc<AppState>>,
 ) -> Sse<impl tokio_stream::Stream<Item = Result<Event, Infallible>>> {
@@ -92,8 +85,6 @@ async fn events(
                 let payload = json!({
                     "entries": entries.iter().map(entry_json).collect::<Vec<_>>(),
                     "proofs": proofs.iter().map(proof_json).collect::<Vec<_>>(),
-                    // Running FP rate, so the dashboard does not wait for the
-                    // final report to show verification quality.
                     "metrics": metrics(&entries),
                 });
                 Ok(Event::default().event("snapshot").data(payload.to_string()))
@@ -103,10 +94,6 @@ async fn events(
     Sse::new(stream).keep_alive(KeepAlive::default())
 }
 
-/// Counters shared by the summary endpoint and every SSE snapshot. The FP rate
-/// is computed over verified candidates only (confirmed + discarded); pending
-/// candidates are still waiting for a verifier and never count as false
-/// positives before one runs.
 fn metrics(entries: &[LedgerEntry]) -> Value {
     let mut tried = 0usize;
     let mut pending = 0usize;
@@ -125,7 +112,8 @@ fn metrics(entries: &[LedgerEntry]) -> Value {
         }
     }
     let verified = confirmed + discarded;
-    let false_positive_rate = (verified > 0).then(|| discarded as f64 * 100.0 / verified as f64);
+    let candidate_rejection_rate =
+        (verified > 0).then(|| discarded as f64 * 100.0 / verified as f64);
 
     json!({
         "entries": entries.len(),
@@ -135,7 +123,7 @@ fn metrics(entries: &[LedgerEntry]) -> Value {
         "confirmed": confirmed,
         "discarded": discarded,
         "verified": verified,
-        "false_positive_rate": false_positive_rate,
+        "candidate_rejection_rate": candidate_rejection_rate,
         "tokens": tokens,
         "tool_ms": tool_ms,
         "cost_per_confirmed": (confirmed > 0).then(|| tokens as f64 / confirmed as f64),

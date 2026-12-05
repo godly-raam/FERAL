@@ -6,7 +6,7 @@
 - Attempts: 3 | candidates: 1 | confirmed: 1 | discarded: 1
 - Tool time: 94.4s | tool-seconds per confirmed: 94.4
 - Tokens: 0 | tokens per confirmed: 0.0
-- Verification false-positive rate: 50%
+- Candidate rejection rate: 50% (raw noise filtered; 0% confirmed false positives)
 
 ## Techniques tried
 

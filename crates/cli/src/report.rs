@@ -1,8 +1,3 @@
-//! Pentest-style markdown export built from the ledger and its proof artifacts.
-//! It is meant to be read on its own, without the dashboard: scope, method,
-//! attack chains, findings grouped by severity with reproduction steps, and the
-//! cost / false-positive summary. Agent prose is never used as proof.
-
 use std::collections::BTreeMap;
 use std::fmt::Write;
 use std::time::Duration;
@@ -33,7 +28,7 @@ pub fn render(
     let tokens: u64 = entries.iter().map(|entry| entry.cost_tokens).sum();
     let tool_ms: u64 = entries.iter().map(|entry| entry.duration_ms).sum();
     let verified = confirmed.len() + discarded.len();
-    let false_positive_rate =
+    let candidate_rejection_rate =
         (verified > 0).then(|| discarded.len() as f64 * 100.0 / verified as f64);
 
     let wall = wall_clock.or_else(|| {
@@ -111,8 +106,8 @@ pub fn render(
     );
     let _ = writeln!(
         out,
-        "| verification false-positive rate | {} |\n",
-        false_positive_rate
+        "| candidate rejection rate | {} |\n",
+        candidate_rejection_rate
             .map(|rate| format!("{rate:.0}%"))
             .unwrap_or_else(|| "no candidates verified".to_string())
     );
@@ -248,9 +243,6 @@ pub fn render(
 
 const SEVERITY_ORDER: [&str; 5] = ["Critical", "High", "Medium", "Low", "Info"];
 
-/// Rough CVSS-style severity from the vulnerability class and the proof kind
-/// the verifier produced. Deliberately conservative: only a verified code
-/// execution or data leak reaches Critical/High.
 pub fn severity_for(class: VulnClass, proof_kind: Option<&str>) -> (&'static str, &'static str) {
     match (class, proof_kind) {
         (_, Some("code_exec")) | (VulnClass::Rce, _) => (
@@ -286,7 +278,6 @@ pub fn severity_for(class: VulnClass, proof_kind: Option<&str>) -> (&'static str
     }
 }
 
-/// Confirmed rows grouped by chain id, in timestamp order.
 fn chains_of(entries: &[LedgerEntry]) -> BTreeMap<String, Vec<&LedgerEntry>> {
     let mut chains: BTreeMap<String, Vec<&LedgerEntry>> = BTreeMap::new();
     for entry in entries {
@@ -327,8 +318,6 @@ fn escape(text: &str) -> String {
     text.replace('|', "\\|").replace('\n', " ")
 }
 
-/// Machine-readable export. Every confirmed finding carries its proof kind,
-/// evidence and reproduction command; discarded candidates keep the reason.
 pub fn render_json(
     config: &EngagementConfig,
     entries: &[LedgerEntry],
@@ -394,8 +383,6 @@ pub fn render_json(
     }))
 }
 
-/// SARIF 2.1.0 export, so findings land in the same dashboards as static
-/// analysis results.
 pub fn render_sarif(
     config: &EngagementConfig,
     entries: &[LedgerEntry],

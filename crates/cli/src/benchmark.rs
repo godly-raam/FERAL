@@ -1,7 +1,3 @@
-//! Lab benchmark runner: one declarative YAML file describes the scope, tools,
-//! budget and the known lab cases to replay, so results are comparable across
-//! runs.
-
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::time::Instant;
@@ -44,11 +40,8 @@ pub struct BenchmarkSpec {
     pub tools: Vec<String>,
     #[serde(default)]
     pub skills_dir: Option<PathBuf>,
-    /// Known lab cases: a path like `/rest/basket/7`, a full URL, or an object
-    /// with an explicit `vuln_class`.
     #[serde(default)]
     pub candidates: Vec<BenchmarkCandidate>,
-    /// Named roles for authenticated replay, exactly as in an engagement.
     #[serde(default)]
     pub auth: AuthConfig,
     #[serde(default)]
@@ -193,7 +186,6 @@ pub async fn run(spec_path: &Path, out: Option<&Path>) -> Result<(), HarnessErro
     })?;
     let config = spec.to_config()?;
 
-    // Benchmarks measure a fresh run; a stale ledger would change every number.
     if config.ledger.path.exists() {
         std::fs::remove_file(&config.ledger.path)?;
     }

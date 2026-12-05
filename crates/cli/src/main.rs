@@ -637,7 +637,6 @@ pub(crate) async fn verify_config(config: &EngagementConfig) -> Result<VerifySta
 
         match engine.verify(&candidate).await {
             Ok(Some(Verdict::Confirmed(artifact))) => {
-                // Proof first: a confirmed row must never exist without one.
                 let mut proof = ProofRecord::new(
                     entry.id,
                     AttemptResult::Confirmed,
@@ -994,13 +993,9 @@ fn build_registry(config: &EngagementConfig) -> Result<ToolRegistry, HarnessErro
                     0.2,
                 ),
             ))),
-            // Live CLI scan; active mode keeps it on lab targets (scope guard).
             "nuclei" => registry.register(Arc::new(NucleiTool::new())),
-            // Passive proxy-history pull from a loopback reburp bridge.
             "burp" => registry.register(Arc::new(BurpTool::new())),
-            // Static source analysis: `--config auto`, passive, path targets.
             "semgrep" => registry.register(Arc::new(SemgrepTool::new())),
-            // Native multi-session HTTP: no Burp required.
             "http" => {
                 let rate = config
                     .scope
