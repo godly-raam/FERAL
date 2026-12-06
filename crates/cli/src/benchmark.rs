@@ -196,7 +196,7 @@ pub async fn run(spec_path: &Path, out: Option<&Path>) -> Result<(), HarnessErro
     }
 
     let started = Instant::now();
-    let planner = crate::build_planner_for(&config).await?;
+    let planner = crate::build_planner(&config)?;
     let (summary, _) = crate::run_engagement(&config, planner.as_ref()).await?;
     summary.report(&config.name, summary.attempted as i64);
 

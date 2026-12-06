@@ -7,14 +7,14 @@ capture after it is a replay of the same confirmed case against the lab image.
 
 - Image: `bkimminich/juice-shop:v17.1.1`
 - Planner: mock (deterministic) | adapters: nuclei | max concurrency: 1
-- Generated: 2026-12-05T21:26:36Z
+- Generated: 2026-12-05T22:18:13Z
 - Result: 3 candidates, 2 confirmed, 1 discarded (33% candidate rejection rate; 0% confirmed false positives)
 
 ## Full report
 
 # Security assessment — juice-shop-local
 
-- Generated: 2026-12-05T21:26:36.835278784+00:00
+- Generated: 2026-12-05T22:18:13.249473545+00:00
 - Scope: http://127.0.0.1:3000
 - Planner: mock (deterministic) | adapters: nuclei | max concurrency: 1
 - Skills: ~/.feral/skills + ./.feral/skills (progressive)
@@ -49,7 +49,7 @@ capture after it is a replay of the same confirmed case against the lab image.
 - Reproduce with:
 
 ```bash
-curl -i -sS -X GET 'http://127.0.0.1:32773/api/Users'
+curl -i -sS -X GET 'http://127.0.0.1:32792/api/Users' -H 'Authorization: $AUTHORIZATION'
 ```
 
 - Reproduce:
@@ -57,7 +57,7 @@ curl -i -sS -X GET 'http://127.0.0.1:32773/api/Users'
   1. Authenticate user_a via the configured login flow
   1. GET /api/Users with no session -> HTTP 401
   1. GET /api/Users with user_a -> HTTP 200 exposing user_b ($.data[21].email, $.data[21].id, $.data[6].id)
-  1. Replay: curl -i -sS -X GET 'http://127.0.0.1:32773/api/Users'
+  1. Replay: curl -i -sS -X GET 'http://127.0.0.1:32792/api/Users' -H 'Authorization: $AUTHORIZATION'
   1. Candidate technique from the ledger: benchmark seed: known lab case /api/Users
 
 #### idor — `http://127.0.0.1:3000/rest/basket/7`
@@ -69,7 +69,7 @@ curl -i -sS -X GET 'http://127.0.0.1:32773/api/Users'
 - Reproduce with:
 
 ```bash
-curl -i -sS -X GET 'http://127.0.0.1:32772/rest/basket/7'
+curl -i -sS -X GET 'http://127.0.0.1:32791/rest/basket/7' -H 'Authorization: $AUTHORIZATION'
 ```
 
 - Reproduce:
@@ -79,7 +79,7 @@ curl -i -sS -X GET 'http://127.0.0.1:32772/rest/basket/7'
   1. GET /rest/basket/7 with user_b (owner control) -> HTTP 200
   1. GET /rest/basket/6 with user_a (own-object control) -> HTTP 200
   1. Missing-object control /rest/basket/100007 -> HTTP 200
-  1. Replay: curl -i -sS -X GET 'http://127.0.0.1:32772/rest/basket/7'
+  1. Replay: curl -i -sS -X GET 'http://127.0.0.1:32791/rest/basket/7' -H 'Authorization: $AUTHORIZATION'
   1. Candidate technique from the ledger: benchmark seed: known lab case /rest/basket/7
 
 ## Discarded candidates

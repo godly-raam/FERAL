@@ -377,6 +377,9 @@ pub fn render_json(
             "attempts": entries.len(),
             "confirmed": confirmed.len(),
             "discarded": discarded.len(),
+            "candidate_rejection_rate": (confirmed.len() + discarded.len() > 0).then(|| {
+                discarded.len() as f64 * 100.0 / (confirmed.len() + discarded.len()) as f64
+            }),
         },
         "findings": findings,
         "discarded_candidates": discarded_rows,
@@ -479,6 +482,78 @@ mod tests {
         assert_eq!(severity_for(VulnClass::Idor, None).0, "High");
         assert_eq!(severity_for(VulnClass::Recon, None).0, "Info");
         assert_eq!(severity_for(VulnClass::Xss, None).0, "Medium");
+    }
+
+    fn config() -> EngagementConfig {
+        EngagementConfig {
+            name: "test-engagement".to_string(),
+            scope: harness_core::config::ScopeConfig {
+                targets: vec!["http://127.0.0.1:3000".to_string()],
+                ..Default::default()
+            },
+            planner: harness_core::config::PlannerConfig::default(),
+            agents: harness_core::config::AgentsConfig::default(),
+            tools: harness_core::config::ToolsConfig {
+                enabled: vec!["mock".to_string()],
+                discovery_role: None,
+            },
+            budget: harness_core::config::BudgetConfig::default(),
+            skills: harness_core::config::SkillsConfig::default(),
+            verify: harness_core::config::VerifyConfig::default(),
+            ingest: harness_core::config::IngestConfig::default(),
+            mcp: harness_core::config::McpConfig::default(),
+            ledger: harness_core::config::LedgerConfig {
+                path: "ledger.db".into(),
+            },
+        }
+    }
+
+    fn entry(result: AttemptResult, class: VulnClass) -> LedgerEntry {
+        LedgerEntry::new(
+            "http://127.0.0.1:3000/api/Users/7",
+            class,
+            "verified technique",
+            "agent-1",
+            result,
+            0,
+        )
+    }
+
+    #[test]
+    fn json_report_exposes_summary_and_candidate_rejection_rate() {
+        let entries = vec![
+            entry(AttemptResult::Confirmed, VulnClass::Idor),
+            entry(AttemptResult::Discarded, VulnClass::Idor),
+        ];
+        let rendered = render_json(&config(), &entries, &[]).expect("json");
+        let document: serde_json::Value = serde_json::from_str(&rendered).expect("parse");
+        assert_eq!(document["tool"], "feral");
+        assert_eq!(document["engagement"], "test-engagement");
+        assert_eq!(document["summary"]["attempts"], 2);
+        assert_eq!(document["summary"]["confirmed"], 1);
+        assert_eq!(document["summary"]["discarded"], 1);
+        assert_eq!(document["summary"]["candidate_rejection_rate"], 50.0);
+        assert_eq!(document["findings"][0]["vuln_class"], "idor");
+        assert!(document["findings"][0]["severity"].is_string());
+    }
+
+    #[test]
+    fn sarif_report_wraps_confirmed_findings_in_a_single_run() {
+        let entries = vec![
+            entry(AttemptResult::Confirmed, VulnClass::Idor),
+            entry(AttemptResult::Discarded, VulnClass::Idor),
+        ];
+        let rendered = render_sarif(&config(), &entries, &[]).expect("sarif");
+        let document: serde_json::Value = serde_json::from_str(&rendered).expect("parse");
+        assert_eq!(document["version"], "2.1.0");
+        assert_eq!(document["runs"].as_array().map(Vec::len), Some(1));
+        assert_eq!(
+            document["runs"][0]["results"].as_array().map(Vec::len),
+            Some(1)
+        );
+        assert_eq!(document["runs"][0]["results"][0]["ruleId"], "feral/idor");
+        assert_eq!(document["runs"][0]["results"][0]["level"], "error");
+        assert_eq!(document["runs"][0]["tool"]["driver"]["name"], "feral");
     }
 
     #[test]

@@ -15,12 +15,14 @@ use harness_adapters_mock::MockTool;
 use harness_adapters_nuclei::NucleiTool;
 use harness_adapters_semgrep::SemgrepTool;
 use harness_adapters_web::{import, HttpTool};
-use harness_core::chain::{ChainReasoner, ClaudeChainReasoner, RuleChainReasoner};
+use harness_core::chain::{ChainReasoner, LlmChainReasoner, RuleChainReasoner};
 use harness_core::config::{self, EngagementConfig, PlannerKind, ProviderKind};
-use harness_core::ledger::{AttemptResult, Endpoint, Ledger, LedgerEntry, ProofRecord};
+use harness_core::ledger::{
+    AttemptResult, Endpoint, HypothesisRecord, Ledger, LedgerEntry, ProofRecord, VerdictRecord,
+};
 use harness_core::orchestrator::{
-    Budget, CandidateVerifier, EngagementSummary, Hypothesis, MockPlanner, Orchestrator, Planner,
-    ToolRegistry, VerifiedProof,
+    route_template, Budget, CandidateVerifier, EngagementSummary, Hypothesis, MockPlanner,
+    Orchestrator, Planner, ToolRegistry, VerifiedProof,
 };
 use harness_core::planner::{
     AnthropicProvider, LlmPlanner, LlmProvider, OpenAiCompatibleProvider, ReplayProvider,
@@ -600,9 +602,24 @@ impl VerifyStats {
     }
 }
 
+fn matching_hypothesis_key(hypotheses: &[HypothesisRecord], entry: &LedgerEntry) -> Option<String> {
+    let template = RequestTemplate::from_location(&entry.endpoint_or_target).ok()?;
+    let route = route_template(&template.path);
+    hypotheses
+        .iter()
+        .find(|hypothesis| {
+            hypothesis.vuln_class == entry.hypothesis
+                && hypothesis.method == template.method
+                && hypothesis.route == route
+                && entry.endpoint_or_target.contains(&hypothesis.target)
+        })
+        .map(|hypothesis| hypothesis.dedupe_key.clone())
+}
+
 pub(crate) async fn verify_config(config: &EngagementConfig) -> Result<VerifyStats, HarnessError> {
     let ledger = Ledger::open(&config.ledger.path).await?;
 
+    let hypotheses = Arc::new(ledger.hypotheses().await?);
     let candidates = ledger.candidates().await?;
     let total = candidates.len();
     let mut stats = VerifyStats {
@@ -624,62 +641,133 @@ pub(crate) async fn verify_config(config: &EngagementConfig) -> Result<VerifySta
     )
     .await
     .map_err(|err| HarnessError::Config(format!("verification sandbox unavailable: {err}")))?;
-    let engine = build_engine(config, sandbox)?;
+    let engine = Arc::new(build_engine(config, sandbox)?);
+    let ledger = Arc::new(ledger);
+    let permits = Arc::new(tokio::sync::Semaphore::new(
+        config.agents.max_concurrency.max(1),
+    ));
 
+    enum Outcome {
+        Confirmed(String, String),
+        Discarded(String, String),
+        Skipped(String, VulnClass),
+        Error(String, String),
+    }
+
+    let mut tasks = tokio::task::JoinSet::new();
     for entry in candidates {
-        let candidate = Candidate {
-            target: entry.endpoint_or_target.clone(),
-            location: entry.endpoint_or_target.clone(),
-            class: entry.hypothesis,
-            technique: entry.technique.clone(),
-            request: None,
-        };
-
-        match engine.verify(&candidate).await {
-            Ok(Some(Verdict::Confirmed(artifact))) => {
-                let mut proof = ProofRecord::new(
-                    entry.id,
-                    AttemptResult::Confirmed,
-                    Some(artifact.kind.as_str().to_string()),
-                    artifact.evidence.clone(),
-                    artifact.reproducible_steps.clone(),
-                );
-                if let Some(curl) = artifact.curl.clone() {
-                    proof = proof.with_curl(curl);
+        let engine = Arc::clone(&engine);
+        let ledger = Arc::clone(&ledger);
+        let permits = Arc::clone(&permits);
+        let hypotheses = Arc::clone(&hypotheses);
+        tasks.spawn(async move {
+            let Ok(_permit) = permits.acquire_owned().await else {
+                return Outcome::Error(entry.endpoint_or_target.clone(), "cancelled".to_string());
+            };
+            let dedupe_key = matching_hypothesis_key(&hypotheses, &entry);
+            let location = entry.endpoint_or_target.clone();
+            let candidate = Candidate {
+                target: entry.endpoint_or_target.clone(),
+                location: location.clone(),
+                class: entry.hypothesis,
+                technique: entry.technique.clone(),
+                request: None,
+            };
+            match engine.verify(&candidate).await {
+                Ok(Some(Verdict::Confirmed(artifact))) => {
+                    let mut proof = ProofRecord::new(
+                        entry.id,
+                        AttemptResult::Confirmed,
+                        Some(artifact.kind.as_str().to_string()),
+                        artifact.evidence.clone(),
+                        artifact.reproducible_steps.clone(),
+                    );
+                    if let Some(curl) = artifact.curl.clone() {
+                        proof = proof.with_curl(curl);
+                    }
+                    if let Err(err) = ledger.record_proof(&proof).await {
+                        return Outcome::Error(location, err.to_string());
+                    }
+                    if let Err(err) = ledger.set_result(entry.id, AttemptResult::Confirmed).await {
+                        return Outcome::Error(location, err.to_string());
+                    }
+                    if let Some(key) = &dedupe_key {
+                        let verdict = VerdictRecord {
+                            dedupe_key: key.clone(),
+                            ledger_id: Some(entry.id),
+                            outcome: AttemptResult::Confirmed.as_str().to_string(),
+                            kind: Some(artifact.kind.as_str().to_string()),
+                            evidence: artifact.evidence.clone(),
+                        };
+                        if let Err(err) = ledger.record_verdict(&verdict).await {
+                            return Outcome::Error(location, err.to_string());
+                        }
+                        if let Err(err) = ledger.set_hypothesis_status(key, "confirmed").await {
+                            return Outcome::Error(location, err.to_string());
+                        }
+                    }
+                    Outcome::Confirmed(location, artifact.evidence)
                 }
-                ledger.record_proof(&proof).await?;
-                ledger
-                    .set_result(entry.id, AttemptResult::Confirmed)
-                    .await?;
-                stats.confirmed += 1;
-                println!("confirmed: {} -- {}", candidate.location, artifact.evidence);
-            }
-            Ok(Some(Verdict::Discarded { reason })) => {
-                ledger
-                    .record_proof(&ProofRecord::new(
+                Ok(Some(Verdict::Discarded { reason })) => {
+                    let proof = ProofRecord::new(
                         entry.id,
                         AttemptResult::Discarded,
                         None,
                         reason.clone(),
                         vec!["Independent replay produced no proof artifact".to_string()],
-                    ))
-                    .await?;
-                ledger
-                    .set_result(entry.id, AttemptResult::Discarded)
-                    .await?;
-                stats.discarded += 1;
-                println!("discarded: {} -- {reason}", candidate.location);
+                    );
+                    if let Err(err) = ledger.record_proof(&proof).await {
+                        return Outcome::Error(location, err.to_string());
+                    }
+                    if let Err(err) = ledger.set_result(entry.id, AttemptResult::Discarded).await {
+                        return Outcome::Error(location, err.to_string());
+                    }
+                    if let Some(key) = &dedupe_key {
+                        let verdict = VerdictRecord {
+                            dedupe_key: key.clone(),
+                            ledger_id: Some(entry.id),
+                            outcome: AttemptResult::Discarded.as_str().to_string(),
+                            kind: None,
+                            evidence: reason.clone(),
+                        };
+                        if let Err(err) = ledger.record_verdict(&verdict).await {
+                            return Outcome::Error(location, err.to_string());
+                        }
+                        if let Err(err) = ledger.set_hypothesis_status(key, "discarded").await {
+                            return Outcome::Error(location, err.to_string());
+                        }
+                    }
+                    Outcome::Discarded(location, reason)
+                }
+                Ok(None) => Outcome::Skipped(location, entry.hypothesis),
+                Err(err) => Outcome::Error(location, err.to_string()),
             }
-            Ok(None) => {
+        });
+    }
+
+    while let Some(joined) = tasks.join_next().await {
+        match joined {
+            Ok(Outcome::Confirmed(location, evidence)) => {
+                stats.confirmed += 1;
+                println!("confirmed: {location} -- {evidence}");
+            }
+            Ok(Outcome::Discarded(location, reason)) => {
+                stats.discarded += 1;
+                println!("discarded: {location} -- {reason}");
+            }
+            Ok(Outcome::Skipped(location, class)) => {
                 stats.skipped += 1;
                 eprintln!(
-                    "skipped {}: no verifier or reproduction recipe for class {}",
-                    candidate.location, candidate.class
+                    "skipped {location}: no verifier or reproduction recipe for class {class}"
                 );
+            }
+            Ok(Outcome::Error(location, err)) => {
+                stats.errors += 1;
+                eprintln!("error verifying {location}: {err}");
             }
             Err(err) => {
                 stats.errors += 1;
-                eprintln!("error verifying {}: {err}", candidate.location);
+                eprintln!("error verifying candidate: {err}");
             }
         }
     }
@@ -858,20 +946,7 @@ async fn chain_pass(config_path: &Path) -> Result<(), HarnessError> {
     }
 
     let reasoner: Box<dyn ChainReasoner> = match config.planner.backend {
-        PlannerKind::Llm => {
-            let env_var = config
-                .planner
-                .api_key_env
-                .clone()
-                .unwrap_or_else(|| config::LLM_KEY_ENV.to_string());
-            let api_key = config::llm_api_key_from(&env_var)?;
-            let model = config
-                .planner
-                .model
-                .clone()
-                .unwrap_or_else(|| DEFAULT_CLAUDE_MODEL.to_string());
-            Box::new(ClaudeChainReasoner::new(api_key, model))
-        }
+        PlannerKind::Llm => Box::new(LlmChainReasoner::new(build_provider(&config)?)),
         PlannerKind::Mock => Box::new(RuleChainReasoner),
     };
 
@@ -1096,11 +1171,4 @@ pub(crate) fn build_planner(config: &EngagementConfig) -> Result<Box<dyn Planner
             config.planner.max_hypotheses,
         ))),
     }
-}
-
-/// Kept async for the benchmark runner's call shape.
-pub(crate) async fn build_planner_for(
-    config: &EngagementConfig,
-) -> Result<Box<dyn Planner>, HarnessError> {
-    build_planner(config)
 }

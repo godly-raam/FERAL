@@ -102,6 +102,13 @@ curl -i -sS -H "Authorization: Bearer $TOKEN" \
 # Drop the header and the same request is refused with 401.
 ```
 
+The harness-emitted reproduction carries the attacking role's live header on the
+attacked object, masked to an environment variable:
+
+```bash
+curl -i -sS -X GET 'http://127.0.0.1:3000/rest/basket/7' -H 'Authorization: $AUTHORIZATION'
+```
+
 Full report and the raw differential capture:
 [`benchmarks/reports/juice-shop-demo.md`](benchmarks/reports/juice-shop-demo.md).
 
