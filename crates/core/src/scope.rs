@@ -1,6 +1,3 @@
-//! Scope guard: enforces the hard rule that intrusive tool modes only ever run
-//! against localhost/Docker/lab targets, never against public hosts.
-
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
@@ -12,11 +9,8 @@ use crate::tool::{ToolError, ToolMode};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TargetOrigin {
-    /// 127.0.0.0/8, ::1, localhost.
     Loopback,
-    /// RFC1918 ranges, link-local, and bare Docker service names.
     Lab,
-    /// Anything routable on the internet.
     Public,
 }
 
@@ -26,12 +20,6 @@ pub struct TargetAddress {
     pub origin: TargetOrigin,
 }
 
-/// Engagement scope: the targets the planner may decompose.
-///
-/// Targets may be exact URLs, bare hosts, `*.example.com` wildcards or CIDR
-/// blocks. `exclude` always wins, which is how a bug-bounty programme's
-/// out-of-scope hosts (`billing.example.com`) and destructive routes
-/// (`*/logout`) are kept untouched.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Scope {
     pub targets: Vec<String>,
@@ -58,7 +46,6 @@ impl Scope {
         self
     }
 
-    /// Wildcard patterns (`*.example.com`) that need an expansion pass.
     pub fn wildcards(&self) -> Vec<String> {
         self.targets
             .iter()
@@ -67,8 +54,6 @@ impl Scope {
             .collect()
     }
 
-    /// Concrete targets only: wildcard patterns are expanded by discovery
-    /// before they reach the planner.
     pub fn concrete_targets(&self) -> Vec<String> {
         self.targets
             .iter()
@@ -77,7 +62,6 @@ impl Scope {
             .collect()
     }
 
-    /// A URL/host is in scope when any target matches and no exclusion does.
     pub fn allows(&self, target: &str) -> bool {
         if self.exclude.iter().any(|rule| matches(rule, target)) {
             return false;
@@ -86,8 +70,6 @@ impl Scope {
     }
 }
 
-/// Glob-style match used for both `targets` and `exclude`.
-///
 pub fn matches(pattern: &str, target: &str) -> bool {
     let pattern = pattern.trim();
     if pattern.is_empty() {
@@ -120,17 +102,37 @@ pub fn matches(pattern: &str, target: &str) -> bool {
                 || path.is_empty() && suffix.is_empty());
     }
 
-    // Exact URL or path.
     if pattern.starts_with('/') {
         let target_path = format!("/{}", path.trim_start_matches('/'));
         return target_path == pattern
             || target_path.starts_with(&format!("{}/", pattern.trim_end_matches('/')));
     }
     if pattern.starts_with("http://") || pattern.starts_with("https://") {
-        return target.starts_with(pattern.trim_end_matches('/'));
+        let Ok(pattern_url) = Url::parse(pattern) else {
+            return false;
+        };
+        let Ok(target_url) = Url::parse(target.trim()) else {
+            return false;
+        };
+        if pattern_url.scheme() != target_url.scheme() {
+            return false;
+        }
+        let pattern_host = pattern_url.host_str().map(str::to_ascii_lowercase);
+        let target_host = target_url.host_str().map(str::to_ascii_lowercase);
+        if pattern_host.is_none() || pattern_host != target_host {
+            return false;
+        }
+        if pattern_url.port_or_known_default() != target_url.port_or_known_default() {
+            return false;
+        }
+        let pattern_path = pattern_url.path();
+        let target_path = target_url.path();
+        return target_path.starts_with(pattern_path)
+            && (target_path == pattern_path
+                || pattern_path.ends_with('/')
+                || target_path.as_bytes().get(pattern_path.len()) == Some(&b'/'));
     }
 
-    // Exact host, with or without an explicit port.
     let pattern_lower = pattern.to_ascii_lowercase();
     let pattern_host = pattern_lower.split('/').next().unwrap_or(&pattern_lower);
     match &host {
@@ -202,7 +204,6 @@ fn cidr_contains(network: IpAddr, prefix: u8, ip: IpAddr) -> bool {
     }
 }
 
-/// Parse a target (with or without a scheme) and classify where it lives.
 pub fn inspect(target: &str) -> Result<TargetAddress, ToolError> {
     let trimmed = target.trim();
     if trimmed.is_empty() {
@@ -221,8 +222,6 @@ pub fn inspect(target: &str) -> Result<TargetAddress, ToolError> {
     })
 }
 
-/// Accept `host:port/path` and `scheme://host` shapes. A bare `host:port` parses
-/// as a URL with scheme "host", so only http(s) URLs with a host are trusted.
 fn parse_http_url(target: &str) -> Result<Url, ToolError> {
     let mut last_error = None;
     for candidate in [target.to_string(), format!("http://{target}")] {
@@ -265,8 +264,6 @@ fn classify(host: &str) -> TargetOrigin {
         };
     }
 
-    // A dotless hostname is a container/service name (docker compose), which can
-    // only resolve inside the local network.
     if host.contains('.') {
         TargetOrigin::Public
     } else {
@@ -274,14 +271,8 @@ fn classify(host: &str) -> TargetOrigin {
     }
 }
 
-/// Methods that change or remove server state. The harness never replays them
-/// unless an operator explicitly opts in; a planner cannot talk its way past
-/// this, because it is checked in Rust before any adapter is invoked.
 pub const DESTRUCTIVE_METHODS: [&str; 2] = ["DELETE", "PURGE"];
 
-/// Deterministic request policy. Scope allowlists come from the engagement,
-/// destructive methods are blocked here, and the rate limiter caps how fast a
-/// lab target is hit. Nothing about this is delegated to a model.
 #[derive(Debug, Clone)]
 pub struct Policy {
     pub allowed_targets: Vec<String>,
@@ -310,8 +301,6 @@ impl Policy {
         self
     }
 
-    /// A target is only touched when it is one the operator configured, and
-    /// never when an exclusion matches it.
     pub fn allows_target(&self, target: &str) -> bool {
         !self.exclude.iter().any(|rule| matches(rule, target))
             && self
@@ -334,7 +323,6 @@ impl Policy {
     }
 }
 
-/// Default policy: destructive methods blocked.
 pub fn guard_method(method: &str) -> Result<(), ToolError> {
     let policy = Policy {
         allowed_targets: Vec::new(),
@@ -345,8 +333,6 @@ pub fn guard_method(method: &str) -> Result<(), ToolError> {
     policy.check_method(method)
 }
 
-/// Spacing between outbound requests to one target. `acquire` never allows two
-/// callers inside the same interval.
 #[derive(Debug)]
 pub struct RateLimiter {
     interval: Option<Duration>,
@@ -384,7 +370,6 @@ impl RateLimiter {
     }
 }
 
-/// Refuse intrusive modes against public targets. Returns the inspected address.
 pub fn guard(target: &str, mode: ToolMode) -> Result<TargetAddress, ToolError> {
     let address = inspect(target)?;
     if mode.is_intrusive() && address.origin == TargetOrigin::Public {
@@ -397,9 +382,7 @@ pub fn guard(target: &str, mode: ToolMode) -> Result<TargetAddress, ToolError> {
     Ok(address)
 }
 
-/// Scope-aware variant: a public host is allowed only when the engagement
-/// explicitly names it (exact host, wildcard or CIDR) and no exclusion matches.
-pub fn guard_in(target: &str, mode: ToolMode, scope: &Scope) -> Result<TargetAddress, ToolError> {
+pub fn guard_in(target: &str, scope: &Scope) -> Result<TargetAddress, ToolError> {
     let address = inspect(target)?;
     if address.origin == TargetOrigin::Public && !scope.allows(target) {
         return Err(ToolError::OutOfScope(format!(
@@ -407,18 +390,9 @@ pub fn guard_in(target: &str, mode: ToolMode, scope: &Scope) -> Result<TargetAdd
             address.host
         )));
     }
-    if mode.is_intrusive() && address.origin == TargetOrigin::Public && !scope.allows(target) {
-        return Err(ToolError::OutOfScope(format!(
-            "{} is out of scope for {} tools",
-            address.host,
-            mode.as_str()
-        )));
-    }
     Ok(address)
 }
 
-/// Per-host pacing: each host gets its own interval limiter, so a wide wildcard
-/// scope cannot concentrate requests on one host.
 #[derive(Debug)]
 pub struct HostRateLimiter {
     per_second: Option<f64>,
@@ -450,7 +424,6 @@ impl HostRateLimiter {
     }
 }
 
-/// Host component of a URL, bare host or path target.
 pub fn host_of(target: &str) -> String {
     let (host, _) = split_target(target);
     host.unwrap_or_else(|| "local".to_string())
@@ -502,6 +475,24 @@ mod tests {
     }
 
     #[test]
+    fn url_prefixes_match_scheme_host_port_and_path_boundary() {
+        let scope = Scope::new(vec!["https://example.com".to_string()]);
+        assert!(scope.allows("https://example.com/login"));
+        assert!(scope.allows("https://EXAMPLE.com:443/login"));
+        assert!(!scope.allows("https://example.com.attacker.com/login"));
+        assert!(!scope.allows("https://example.com@attacker.com"));
+        assert!(!scope.allows("http://example.com/login"));
+
+        let scoped = Scope::new(vec!["http://127.0.0.1:300".to_string()]);
+        assert!(scoped.allows("http://127.0.0.1:300/api"));
+        assert!(!scoped.allows("http://127.0.0.1:3000/api"));
+
+        let path_scoped = Scope::new(vec!["https://example.com/api".to_string()]);
+        assert!(path_scoped.allows("https://example.com/api/users"));
+        assert!(!path_scoped.allows("https://example.com/apix"));
+    }
+
+    #[test]
     fn wildcard_targets_match_subdomains_without_suffix_spoofing() {
         let scope = Scope::new(vec!["*.example.com".to_string()]);
         assert!(scope.allows("https://api.example.com/users"));
@@ -547,14 +538,13 @@ mod tests {
     #[test]
     fn scope_aware_guard_only_permits_named_public_hosts() {
         let scope = Scope::new(vec!["*.example.com".to_string()]);
-        assert!(guard_in("https://api.example.com", ToolMode::Active, &scope).is_ok());
-        assert!(guard_in("https://unlisted.test", ToolMode::Active, &scope).is_err());
-        assert!(guard_in("http://127.0.0.1:3000", ToolMode::Active, &scope).is_ok());
+        assert!(guard_in("https://api.example.com", &scope).is_ok());
+        assert!(guard_in("https://unlisted.test", &scope).is_err());
+        assert!(guard_in("http://127.0.0.1:3000", &scope).is_ok());
     }
 
     #[tokio::test]
     async fn per_host_rate_limit_paces_each_host_independently() {
-        // 50 req/s => a 20 ms interval per host.
         let limiter = HostRateLimiter::new(Some(50.0));
         let started = std::time::Instant::now();
         limiter.acquire("https://api.example.com/a").await;
@@ -565,7 +555,6 @@ mod tests {
             "second request to the same host must wait, took {first_host:?}"
         );
 
-        // A different host has its own bucket and is not slowed down by it.
         let other_start = std::time::Instant::now();
         limiter.acquire("https://staging.example.com/a").await;
         assert!(

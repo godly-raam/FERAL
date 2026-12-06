@@ -1,10 +1,3 @@
-//! Closed-loop supervision: discover, persist a compact attack surface, plan
-//! against it, execute adapters concurrently, and dispatch every candidate to
-//! an independent verifier before it can be called confirmed.
-//!
-//! All tool interaction goes through the registry, so no adapter name is
-//! hardcoded here.
-
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -24,7 +17,6 @@ use crate::scope::{self, Scope};
 use crate::skills::SkillSet;
 use crate::tool::{SecurityTool, ToolCapabilities, ToolMode, ToolTask, VulnClass};
 
-/// A bounded, ranked unit of work produced by the planner.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Hypothesis {
     pub target: String,
@@ -32,15 +24,10 @@ pub struct Hypothesis {
     pub technique: String,
     pub priority: f32,
     pub rationale: String,
-    /// HTTP method the verifier replays (`GET`, `POST`, `PUT`, `PATCH`, `DELETE`).
     pub method: String,
-    /// Normalized route template, for example `/rest/basket/{id}`.
     pub route: String,
-    /// Parameter under test, when the hypothesis targets one.
     pub parameter: Option<String>,
-    /// Named actor role the request runs as.
     pub actor: String,
-    /// Concrete finding location (URL or path) when a tool reported one.
     pub location: String,
 }
 
@@ -86,8 +73,6 @@ impl Hypothesis {
         self
     }
 
-    /// The deduplication identity: method, route template, parameter, class and
-    /// actor. Two parameters on the same route are different work.
     pub fn dedupe_key(&self) -> String {
         format!(
             "{} {} {} {} {} {}",
@@ -101,8 +86,6 @@ impl Hypothesis {
     }
 }
 
-/// Normalize a URL or path into a route template: drop scheme/host/query and
-/// replace identifier-shaped segments with `{id}`.
 pub fn route_template(location: &str) -> String {
     let path = if let Ok(url) = url::Url::parse(location) {
         url.path().to_string()
@@ -140,8 +123,6 @@ pub fn route_template(location: &str) -> String {
 pub trait Planner: Send + Sync {
     async fn decompose(&self, scope: &Scope) -> Result<Vec<Hypothesis>, HarnessError>;
 
-    /// Iterative planning against the compact attack surface and the matched
-    /// skills. Deterministic planners can keep the default.
     async fn plan(
         &self,
         scope: &Scope,
@@ -151,14 +132,11 @@ pub trait Planner: Send + Sync {
         self.decompose(scope).await
     }
 
-    /// Tokens this planner has spent so far.
     fn tokens_used(&self) -> u64 {
         0
     }
 }
 
-/// Deterministic no-op planner: one baseline recon hypothesis per target,
-/// truncated to `limit`. Proves the loop without touching an LLM.
 pub struct MockPlanner {
     limit: usize,
 }
@@ -192,8 +170,6 @@ impl Planner for MockPlanner {
     }
 }
 
-/// An independent replay verdict handed back to the supervisor by the
-/// verification engine.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedProof {
     pub confirmed: bool,
@@ -203,15 +179,11 @@ pub struct VerifiedProof {
     pub curl: Option<String>,
 }
 
-/// The verification seam. `crates/core` must not depend on `crates/verify`, so
-/// the CLI adapts the real verification engine to this trait.
 #[async_trait]
 pub trait CandidateVerifier: Send + Sync {
-    /// `Ok(None)` means the candidate could not be judged and stays pending.
     async fn verify(&self, hypothesis: &Hypothesis) -> Result<Option<VerifiedProof>, HarnessError>;
 }
 
-/// Name + capability indexed adapter set. Selection is capability-driven.
 pub struct ToolRegistry {
     tools: Vec<Arc<dyn SecurityTool>>,
 }
@@ -239,7 +211,6 @@ impl ToolRegistry {
         self.get(name).map(|tool| tool.capabilities())
     }
 
-    /// Pick the least intrusive enabled adapter that covers `class`.
     pub fn select(
         &self,
         class: VulnClass,
@@ -260,7 +231,6 @@ impl ToolRegistry {
     }
 }
 
-/// Per-engagement caps, checked before each step. `None` means unlimited.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct Budget {
@@ -280,12 +250,6 @@ impl Budget {
     }
 }
 
-/// Atomic token lease bookkeeping.
-///
-/// A task reserves a fixed lease before dispatch and settles to its actual
-/// spend when it finishes. Reservations make concurrent dispatch
-/// deterministic: a task that cannot reserve stays queued instead of
-/// overshooting the cap by an unknown amount.
 struct TokenLedger {
     limit: Option<u64>,
     lease: u64,
@@ -309,7 +273,8 @@ impl TokenLedger {
         };
         loop {
             let reserved = self.reserved.load(Ordering::SeqCst);
-            if reserved + self.lease > limit {
+            let spent = self.spent.load(Ordering::Acquire);
+            if spent.saturating_add(reserved).saturating_add(self.lease) > limit {
                 return false;
             }
             if self
@@ -336,7 +301,6 @@ impl TokenLedger {
         self.spent.fetch_add(actual, Ordering::SeqCst);
     }
 
-    /// Refund a lease for a task that never reached an adapter.
     fn refund(&self) {
         if self.limit.is_some() {
             self.reserved.fetch_sub(self.lease, Ordering::SeqCst);
@@ -357,9 +321,7 @@ pub struct EngagementSummary {
     pub discarded: usize,
     pub skipped_duplicates: usize,
     pub errors: usize,
-    /// Number of closed-loop iterations that produced work.
     pub iterations: usize,
-    /// True when a cap stopped the run early; the summary is partial.
     pub budget_halted: bool,
 }
 
@@ -381,22 +343,19 @@ impl EngagementSummary {
     }
 }
 
-/// Result of one spawned agent task.
 enum TaskOutcome {
     Attempted {
-        candidate: bool,
-        confirmed: bool,
-        discarded: bool,
+        pending: usize,
+        confirmed: usize,
+        discarded: usize,
         cost_tokens: u64,
     },
-    /// `invoked` is false when the step never reached the adapter (no adapter,
-    /// out-of-scope target); its reserved tool invocation is refunded.
-    Error { invoked: bool },
+    Error {
+        invoked: bool,
+    },
 }
 
-/// Default number of agents that may run tool invocations at the same time.
 pub const DEFAULT_MAX_CONCURRENCY: usize = 8;
-/// Default bound on closed-loop iterations per engagement.
 pub const DEFAULT_MAX_ITERATIONS: usize = 8;
 
 pub struct Orchestrator {
@@ -442,13 +401,11 @@ impl Orchestrator {
         self
     }
 
-    /// Bound on tool invocations in flight. Values below 1 are clamped to 1.
     pub fn with_max_concurrency(mut self, max_concurrency: usize) -> Self {
         self.max_concurrency = max_concurrency.max(1);
         self
     }
 
-    /// Tokens reserved per in-flight task before dispatch.
     pub fn with_token_lease(mut self, lease: u64) -> Self {
         self.token_lease = Some(lease.max(1));
         self
@@ -459,13 +416,11 @@ impl Orchestrator {
         self
     }
 
-    /// Wire independent verification directly into the loop.
     pub fn with_verifier(mut self, verifier: Arc<dyn CandidateVerifier>) -> Self {
         self.verifier = Some(verifier);
         self
     }
 
-    /// Outbound request pacing, enforced before every adapter invocation.
     pub fn with_rate_limit(mut self, per_second: Option<f64>) -> Self {
         self.requests_per_second = per_second;
         self
@@ -476,8 +431,6 @@ impl Orchestrator {
         self
     }
 
-    /// Adapters that run in the discovery phase. Their findings become
-    /// `endpoints` rows, not attempts.
     pub fn with_discovery_tools(mut self, tools: Vec<String>) -> Self {
         self.discovery_tools = tools;
         self
@@ -491,9 +444,6 @@ impl Orchestrator {
         &self.registry
     }
 
-    /// Closed loop: discover, plan, claim, execute, verify. Stops when an
-    /// iteration produces no new work, the budget blocks dispatch, or the
-    /// iteration bound is reached.
     pub async fn run(
         &self,
         planner: &dyn Planner,
@@ -506,18 +456,14 @@ impl Orchestrator {
             (limit / self.max_concurrency as u64).max(1)
         });
         let tokens = TokenLedger::new(self.budget.max_tokens, lease);
-        // Planner tokens are already spent; charge them before dispatch.
-        if planner.tokens_used() > 0 {
-            tokens
-                .spent
-                .fetch_add(planner.tokens_used(), Ordering::SeqCst);
+        let mut planner_seen = planner.tokens_used();
+        if planner_seen > 0 {
+            tokens.spent.fetch_add(planner_seen, Ordering::SeqCst);
         }
         let mut invocations: u64 = 0;
         let mut claimed: HashSet<String> = HashSet::new();
         let mut skipped: HashSet<String> = HashSet::new();
 
-        // Wildcard scopes are expanded once: live hosts join the planning
-        // targets, the `*.example.com` patterns themselves never do.
         let mut plan_scope = scope.clone();
         for iteration in 0..self.max_iterations {
             if iteration == 0 {
@@ -532,6 +478,12 @@ impl Orchestrator {
 
             let surface = self.ledger.attack_surface().await?;
             let hypotheses = planner.plan(&plan_scope, &surface, &self.skills).await?;
+            let planner_total = planner.tokens_used();
+            let planner_delta = planner_total.saturating_sub(planner_seen);
+            if planner_delta > 0 {
+                tokens.spent.fetch_add(planner_delta, Ordering::SeqCst);
+                planner_seen = planner_total;
+            }
             summary.hypotheses = summary.hypotheses.max(hypotheses.len());
             summary.iterations = iteration + 1;
 
@@ -541,8 +493,6 @@ impl Orchestrator {
                 let known =
                     !claimed.insert(key.clone()) || self.ledger.hypothesis_seen(&key).await?;
                 if known {
-                    // Dedup is counted against the first plan of the run; later
-                    // iterations intentionally re-see handled hypotheses.
                     if iteration == 0 && skipped.insert(key.clone()) {
                         summary.skipped_duplicates += 1;
                     }
@@ -588,7 +538,6 @@ impl Orchestrator {
         Ok(summary)
     }
 
-    /// Run configured discovery adapters and persist compact endpoint rows.
     async fn discover(&self, scope: &Scope, summary: &mut EngagementSummary) {
         for name in &self.discovery_tools {
             let Some(tool) = self.registry.get(name) else {
@@ -596,10 +545,9 @@ impl Orchestrator {
             };
             for target in &scope.targets {
                 if target.contains('*') {
-                    // Expanded by `discover_wildcards`; a pattern is not a URL.
                     continue;
                 }
-                if let Err(err) = scope::guard_in(target, tool.capabilities().mode, scope) {
+                if let Err(err) = scope::guard_in(target, scope) {
                     tracing::warn!(target = %target, tool = %name, %err, "discovery refused");
                     summary.errors += 1;
                     continue;
@@ -649,10 +597,6 @@ impl Orchestrator {
         }
     }
 
-    /// Expand `*.example.com` scopes: ask configured recon adapters first, then
-    /// fall back to native HTTP(S) probing of the apex and any host those
-    /// adapters reported. Every live base URL, its status code and its tech
-    /// fingerprint is persisted, so the planner sees real hosts.
     async fn discover_wildcards(
         &self,
         scope: &Scope,
@@ -730,7 +674,7 @@ impl Orchestrator {
                 if !scope.allows(&base) {
                     continue;
                 }
-                if let Err(err) = scope::guard_in(&base, ToolMode::Passive, scope) {
+                if let Err(err) = scope::guard_in(&base, scope) {
                     tracing::warn!(%base, %err, "wildcard candidate rejected");
                     continue;
                 }
@@ -761,8 +705,6 @@ impl Orchestrator {
         live
     }
 
-    /// Execute the queue concurrently, bounded by `max_concurrency` and by the
-    /// token lease. Returns how many tasks actually ran.
     async fn dispatch(
         &self,
         queue: Vec<Hypothesis>,
@@ -806,8 +748,6 @@ impl Orchestrator {
                     scope: plan_scope.clone(),
                 };
 
-                // Claim the dedupe key before dispatch, so a concurrent run
-                // cannot start the same tuple.
                 let record = HypothesisRecord {
                     id: uuid::Uuid::new_v4(),
                     dedupe_key: hypothesis.dedupe_key(),
@@ -836,24 +776,16 @@ impl Orchestrator {
             };
             match joined {
                 Ok(TaskOutcome::Attempted {
-                    candidate,
+                    pending,
                     confirmed,
                     discarded,
                     cost_tokens,
                 }) => {
                     summary.attempted += 1;
                     tokens.settle(cost_tokens);
-                    if candidate {
-                        summary.candidates += 1;
-                    }
-                    if confirmed {
-                        summary.confirmed += 1;
-                        summary.candidates += 1;
-                    }
-                    if discarded {
-                        summary.discarded += 1;
-                        summary.candidates += 1;
-                    }
+                    summary.confirmed += confirmed;
+                    summary.discarded += discarded;
+                    summary.candidates += pending + confirmed + discarded;
                 }
                 Ok(TaskOutcome::Error { invoked }) => {
                     summary.errors += 1;
@@ -870,34 +802,26 @@ impl Orchestrator {
             }
         }
 
-        // Work left in the queue after the loop means a cap stopped dispatch.
         let blocked = queue.peek().is_some();
         Ok((ran, blocked))
     }
 }
 
-/// `https://host[:port]/x` -> `https://host[:port]`; bare host is kept as a host.
 fn base_url_of(location: &str) -> Option<String> {
     let trimmed = location.trim();
     if trimmed.is_empty() {
         return None;
     }
-    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-        let url = url_like(trimmed)?;
-        return Some(url);
+    if let Ok(url) = url::Url::parse(trimmed) {
+        let host = url.host_str()?;
+        let port = url
+            .port()
+            .map(|port| format!(":{port}"))
+            .unwrap_or_default();
+        return Some(format!("{}://{host}{port}", url.scheme()));
     }
     let host = trimmed.split(['/', '?']).next()?;
     (!host.is_empty()).then(|| host.to_string())
-}
-
-fn url_like(location: &str) -> Option<String> {
-    let after_scheme = location.split_once("://")?;
-    let rest = after_scheme.1;
-    let host = rest.split(['/', '?', '#']).next()?;
-    if host.is_empty() {
-        return None;
-    }
-    Some(format!("{}://{host}", after_scheme.0))
 }
 
 fn technology_of(response: &reqwest::Response) -> String {
@@ -925,7 +849,6 @@ fn parameter_of(location: &str) -> Option<String> {
     (!key.is_empty()).then(|| key.to_string())
 }
 
-/// Everything one task needs from its supervisor, cloned once per dispatch.
 struct RunEnv {
     task_timeout: Duration,
     enabled: Vec<String>,
@@ -934,7 +857,6 @@ struct RunEnv {
     scope: Scope,
 }
 
-/// One agent's work: pick an adapter, enforce policy, invoke, record, verify.
 async fn run_hypothesis(
     registry: Arc<ToolRegistry>,
     ledger: Ledger,
@@ -945,19 +867,24 @@ async fn run_hypothesis(
     let tool = match registry.select(hypothesis.class, &env.enabled) {
         Ok(tool) => tool,
         Err(err) => {
+            let _ = ledger
+                .set_hypothesis_status(&hypothesis.dedupe_key(), "error")
+                .await;
             tracing::warn!(target = %hypothesis.target, %err, "no adapter for hypothesis");
             return TaskOutcome::Error { invoked: false };
         }
     };
 
-    let mode = tool.capabilities().mode;
-    if let Err(err) = scope::guard_in(&hypothesis.target, mode, &env.scope) {
+    if let Err(err) = scope::guard_in(&hypothesis.target, &env.scope) {
         tracing::warn!(
             target = %hypothesis.target,
             tool = %tool.name(),
             %err,
             "refusing to run: out of lab scope"
         );
+        let _ = ledger
+            .set_hypothesis_status(&hypothesis.dedupe_key(), "error")
+            .await;
         return TaskOutcome::Error { invoked: false };
     }
     if let Err(err) = scope::guard_method(&hypothesis.method) {
@@ -967,6 +894,9 @@ async fn run_hypothesis(
             %err,
             "refusing to run: destructive method blocked"
         );
+        let _ = ledger
+            .set_hypothesis_status(&hypothesis.dedupe_key(), "error")
+            .await;
         return TaskOutcome::Error { invoked: false };
     }
 
@@ -997,119 +927,154 @@ async fn run_hypothesis(
     match tokio::time::timeout(env.task_timeout, tool.invoke(task)).await {
         Ok(Ok(output)) => {
             let duration_ms = started.elapsed().as_millis() as u64;
-            let mut result = if output.looks_positive() {
+            let positive = output.looks_positive();
+            let base_result = if positive {
                 AttemptResult::FoundCandidate
             } else {
                 AttemptResult::Tried
             };
-            let mut verify_target = hypothesis.clone();
-            if let Some(finding) = output.findings.first() {
-                verify_target.location = if finding.location.starts_with('/') {
-                    format!(
-                        "{}{}",
-                        hypothesis.target.trim_end_matches('/'),
-                        finding.location
-                    )
-                } else {
-                    finding.location.clone()
-                };
+            let cost_tokens = output.cost_tokens;
+            let finding_count = output.findings.len();
+            let findings = output.findings;
+            let mut targets: Vec<Option<String>> = findings
+                .iter()
+                .map(|finding| Some(finding.location.clone()))
+                .collect();
+            if targets.is_empty() {
+                targets.push(None);
             }
-            let entry = LedgerEntry::new(
-                if result == AttemptResult::FoundCandidate {
-                    verify_target.location.clone()
-                } else {
-                    location
-                },
-                hypothesis.class,
-                hypothesis.technique.clone(),
-                agent_id,
-                result,
-                output.cost_tokens,
-            )
-            .with_duration(duration_ms);
-            if let Err(err) = ledger.record(&entry).await {
-                tracing::warn!(%err, "failed to record ledger entry");
-                return TaskOutcome::Error { invoked: true };
-            }
+            let mut pending = 0usize;
+            let mut confirmed = 0usize;
+            let mut discarded = 0usize;
 
-            let mut confirmed = false;
-            let mut discarded = false;
-            if result == AttemptResult::FoundCandidate {
-                if let Some(verifier) = &env.verifier {
-                    match verifier.verify(&verify_target).await {
-                        Ok(Some(proof)) => {
-                            let outcome = if proof.confirmed {
-                                AttemptResult::Confirmed
-                            } else {
-                                AttemptResult::Discarded
-                            };
-                            let mut record = ProofRecord::new(
-                                entry.id,
-                                outcome,
-                                proof.kind.clone(),
-                                proof.evidence.clone(),
-                                proof.steps.clone(),
-                            );
-                            if let Some(curl) = proof.curl.clone() {
-                                record = record.with_curl(curl);
-                            }
-                            if let Err(err) = ledger.record_proof(&record).await {
-                                tracing::warn!(%err, "failed to record proof artifact");
-                            } else if let Err(err) = ledger.set_result(entry.id, outcome).await {
-                                tracing::warn!(%err, "failed to set verified result");
-                            } else {
-                                result = outcome;
-                                confirmed = proof.confirmed;
-                                discarded = !proof.confirmed;
-                                let _ = ledger
-                                    .set_hypothesis_status(
-                                        &hypothesis.dedupe_key(),
-                                        outcome.as_str(),
-                                    )
-                                    .await;
-                                let _ = ledger
-                                    .record_verdict(&VerdictRecord {
-                                        dedupe_key: hypothesis.dedupe_key(),
-                                        ledger_id: Some(entry.id),
-                                        outcome: outcome.as_str().to_string(),
-                                        kind: proof.kind.clone(),
-                                        evidence: proof.evidence.clone(),
-                                    })
-                                    .await;
-                            }
+            for (index, finding_location) in targets.into_iter().enumerate() {
+                let verify_location = match &finding_location {
+                    Some(finding) if finding.starts_with('/') => {
+                        format!("{}{}", hypothesis.target.trim_end_matches('/'), finding)
+                    }
+                    Some(finding) => finding.clone(),
+                    None => location.clone(),
+                };
+                let mut verify_target = hypothesis.clone();
+                verify_target.location = verify_location.clone();
+                let entry_location = if base_result == AttemptResult::FoundCandidate {
+                    format!("{} {}", hypothesis.method, verify_location)
+                } else {
+                    location.clone()
+                };
+                let entry = LedgerEntry::new(
+                    entry_location,
+                    hypothesis.class,
+                    hypothesis.technique.clone(),
+                    agent_id.clone(),
+                    base_result,
+                    if index == 0 { cost_tokens } else { 0 },
+                )
+                .with_duration(duration_ms);
+                if let Err(err) = ledger.record(&entry).await {
+                    tracing::warn!(%err, "failed to record ledger entry");
+                    return TaskOutcome::Error { invoked: true };
+                }
+                if base_result != AttemptResult::FoundCandidate {
+                    continue;
+                }
+                let Some(verifier) = &env.verifier else {
+                    pending += 1;
+                    continue;
+                };
+                match verifier.verify(&verify_target).await {
+                    Ok(Some(proof)) => {
+                        let outcome = if proof.confirmed {
+                            AttemptResult::Confirmed
+                        } else {
+                            AttemptResult::Discarded
+                        };
+                        let mut record = ProofRecord::new(
+                            entry.id,
+                            outcome,
+                            proof.kind.clone(),
+                            proof.evidence.clone(),
+                            proof.steps.clone(),
+                        );
+                        if let Some(curl) = proof.curl.clone() {
+                            record = record.with_curl(curl);
                         }
-                        Ok(None) => {
-                            tracing::info!(
-                                location = %entry.endpoint_or_target,
-                                "candidate left pending: no verifier or reproduction recipe"
-                            );
-                        }
-                        Err(err) => {
-                            tracing::warn!(location = %entry.endpoint_or_target, %err, "verification failed");
+                        if let Err(err) = ledger.record_proof(&record).await {
+                            tracing::warn!(%err, "failed to record proof artifact");
+                        } else if let Err(err) = ledger.set_result(entry.id, outcome).await {
+                            tracing::warn!(%err, "failed to set verified result");
+                        } else {
+                            if proof.confirmed {
+                                confirmed += 1;
+                            } else {
+                                discarded += 1;
+                            }
+                            let _ = ledger
+                                .set_hypothesis_status(&hypothesis.dedupe_key(), outcome.as_str())
+                                .await;
+                            let _ = ledger
+                                .record_verdict(&VerdictRecord {
+                                    dedupe_key: hypothesis.dedupe_key(),
+                                    ledger_id: Some(entry.id),
+                                    outcome: outcome.as_str().to_string(),
+                                    kind: proof.kind.clone(),
+                                    evidence: proof.evidence.clone(),
+                                })
+                                .await;
                         }
                     }
+                    Ok(None) => {
+                        pending += 1;
+                        tracing::info!(
+                            location = %entry.endpoint_or_target,
+                            "candidate left pending: no verifier or reproduction recipe"
+                        );
+                    }
+                    Err(err) => {
+                        tracing::warn!(location = %entry.endpoint_or_target, %err, "verification failed");
+                    }
                 }
-                if result == AttemptResult::FoundCandidate {
-                    tracing::info!(
-                        tool = %tool.name(),
-                        findings = output.findings.len(),
-                        "candidate queued for verification"
-                    );
-                }
+            }
+
+            let status = if confirmed > 0 {
+                "confirmed"
+            } else if discarded > 0 {
+                "discarded"
+            } else if positive {
+                "found_candidate"
+            } else {
+                "tried"
+            };
+            let _ = ledger
+                .set_hypothesis_status(&hypothesis.dedupe_key(), status)
+                .await;
+
+            if positive {
+                tracing::info!(
+                    tool = %tool.name(),
+                    findings = finding_count,
+                    "candidate queued for verification"
+                );
             }
 
             TaskOutcome::Attempted {
-                candidate: result == AttemptResult::FoundCandidate,
+                pending,
                 confirmed,
                 discarded,
-                cost_tokens: output.cost_tokens,
+                cost_tokens,
             }
         }
         Ok(Err(err)) => {
+            let _ = ledger
+                .set_hypothesis_status(&hypothesis.dedupe_key(), "error")
+                .await;
             tracing::warn!(tool = %tool.name(), %err, "tool invocation failed");
             TaskOutcome::Error { invoked: true }
         }
         Err(_elapsed) => {
+            let _ = ledger
+                .set_hypothesis_status(&hypothesis.dedupe_key(), "error")
+                .await;
             tracing::warn!(
                 tool = %tool.name(),
                 timeout_secs = env.task_timeout.as_secs(),
@@ -1120,15 +1085,21 @@ async fn run_hypothesis(
     }
 }
 
-/// Compile-time reminder that the trait stays object-safe: agents hold `dyn SecurityTool`.
-#[allow(dead_code)]
 fn assert_object_safe(tool: &dyn SecurityTool) -> ToolMode {
     tool.capabilities().mode
 }
 
+const _: fn(&dyn SecurityTool) -> ToolMode = assert_object_safe;
+
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use async_trait::async_trait;
+
     use super::*;
+    use crate::ledger::Ledger;
+    use crate::tool::{Finding, SecurityTool, ToolCapabilities, ToolOutput, ToolTask};
 
     #[test]
     fn route_templates_normalize_identifiers() {
@@ -1153,5 +1124,121 @@ mod tests {
                 .with_request("GET", "/orders/1", Some("id".to_string()), "user_a");
         assert_ne!(base.dedupe_key(), with_parameter.dedupe_key());
         assert!(with_parameter.dedupe_key().contains("/orders/{id}"));
+    }
+
+    struct SplitTool;
+
+    #[async_trait]
+    impl SecurityTool for SplitTool {
+        fn name(&self) -> &str {
+            "split"
+        }
+
+        fn capabilities(&self) -> ToolCapabilities {
+            ToolCapabilities {
+                categories: vec![VulnClass::Recon],
+                mode: ToolMode::Passive,
+            }
+        }
+
+        async fn invoke(&self, task: ToolTask) -> Result<ToolOutput, crate::tool::ToolError> {
+            Ok(ToolOutput::new(
+                "split",
+                task.target,
+                vec![
+                    Finding::new(VulnClass::Recon, "/one", "first", 0.5),
+                    Finding::new(VulnClass::Recon, "/two", "second", 0.5),
+                    Finding::new(VulnClass::Recon, "/three", "third", 0.5),
+                ],
+            ))
+        }
+    }
+
+    struct SplitVerifier;
+
+    #[async_trait]
+    impl CandidateVerifier for SplitVerifier {
+        async fn verify(
+            &self,
+            hypothesis: &Hypothesis,
+        ) -> Result<Option<VerifiedProof>, HarnessError> {
+            if hypothesis.location.ends_with("/one") {
+                Ok(Some(VerifiedProof {
+                    confirmed: true,
+                    kind: Some("test".to_string()),
+                    evidence: "one confirmed".to_string(),
+                    steps: Vec::new(),
+                    curl: None,
+                }))
+            } else if hypothesis.location.ends_with("/two") {
+                Ok(Some(VerifiedProof {
+                    confirmed: false,
+                    kind: None,
+                    evidence: "two discarded".to_string(),
+                    steps: Vec::new(),
+                    curl: None,
+                }))
+            } else {
+                Ok(None)
+            }
+        }
+    }
+
+    fn split_orchestrator(ledger: Ledger) -> Orchestrator {
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(SplitTool));
+        Orchestrator::new(registry, ledger, "agent-1").with_verifier(Arc::new(SplitVerifier))
+    }
+
+    fn scope() -> Scope {
+        Scope::new(vec!["http://127.0.0.1:3000".to_string()])
+    }
+
+    #[tokio::test]
+    async fn multi_finding_hypothesis_tallies_each_verdict() {
+        let ledger = Ledger::in_memory().await.expect("ledger");
+        let orchestrator = split_orchestrator(ledger);
+
+        let summary = orchestrator
+            .run(&MockPlanner::new(1), &scope(), &["split".to_string()])
+            .await
+            .expect("run");
+
+        assert_eq!(summary.hypotheses, 1);
+        assert_eq!(summary.attempted, 1);
+        assert_eq!(summary.confirmed, 1);
+        assert_eq!(summary.discarded, 1);
+        assert_eq!(summary.candidates, 3);
+    }
+
+    struct BlockedPlanner;
+
+    #[async_trait]
+    impl Planner for BlockedPlanner {
+        async fn decompose(&self, _scope: &Scope) -> Result<Vec<Hypothesis>, HarnessError> {
+            Ok(vec![Hypothesis::new(
+                "https://out-of-scope.test",
+                VulnClass::Recon,
+                "blocked probe",
+                0.5,
+                "",
+            )])
+        }
+    }
+
+    #[tokio::test]
+    async fn scope_blocked_hypotheses_are_marked_error() {
+        let ledger = Ledger::in_memory().await.expect("ledger");
+        let orchestrator = split_orchestrator(ledger.clone());
+
+        let summary = orchestrator
+            .run(&BlockedPlanner, &scope(), &["split".to_string()])
+            .await
+            .expect("run");
+
+        assert_eq!(summary.errors, 1);
+        let hypotheses = ledger.hypotheses().await.expect("hypotheses");
+        assert_eq!(hypotheses.len(), 1);
+        assert_eq!(hypotheses[0].status, "error");
     }
 }

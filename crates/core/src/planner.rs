@@ -1,17 +1,3 @@
-//! LLM planning behind a provider abstraction.
-//!
-//! A provider answers one tool-call-shaped request and returns the structured
-//! arguments of that call. Prose never reaches the orchestrator.
-//!
-//! - [`AnthropicProvider`] talks to the Messages API (configurable model id).
-//! - [`OpenAiCompatibleProvider`] talks to any `/chat/completions` endpoint:
-//!   OpenAI, OpenRouter, or a local Ollama/vLLM server for offline runs.
-//! - [`ReplayProvider`] replays recorded tool-call cassettes, so tests and CI
-//!   are deterministic and need no API key.
-//!
-//! Scope, rate limits and destructive-method policy are enforced in
-//! [`crate::scope`], never by asking the model nicely.
-
 use std::path::Path;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -27,11 +13,8 @@ use crate::scope::Scope;
 use crate::skills::SkillSet;
 use crate::tool::VulnClass;
 
-/// Default Claude model. Override per engagement with `planner.model`.
 pub const DEFAULT_CLAUDE_MODEL: &str = "claude-sonnet-4-6";
-/// Messages API version pinned in the request header.
 pub const ANTHROPIC_VERSION: &str = "2026-10-21";
-/// Default OpenAI-compatible model id.
 pub const DEFAULT_OPENAI_MODEL: &str = "gpt-4o-mini";
 
 const TOOL_NAME: &str = "submit_hypotheses";
@@ -41,8 +24,6 @@ const MAX_TOKENS: u32 = 2048;
 const MAX_SURFACE_CHARS: usize = 3000;
 const MAX_SKILL_CHARS: usize = 2500;
 
-/// One tool-shaped request. The schema is provided by the planner, so provider
-/// implementations never know what the harness is asking about.
 #[derive(Debug, Clone)]
 pub struct LlmRequest {
     pub system: String,
@@ -55,9 +36,7 @@ pub struct LlmRequest {
 
 #[derive(Debug, Clone, Default)]
 pub struct LlmCompletion {
-    /// Structured arguments of the single tool call, when the model made one.
     pub tool_input: Option<Value>,
-    /// Free text, kept for diagnostics only. Never used as a plan.
     pub text: Option<String>,
     pub tokens: u64,
 }
@@ -72,10 +51,6 @@ pub trait LlmProvider: Send + Sync {
         0
     }
 }
-
-// ---------------------------------------------------------------------------
-// Anthropic
-// ---------------------------------------------------------------------------
 
 pub struct AnthropicProvider {
     client: reqwest::Client,
@@ -96,7 +71,6 @@ impl AnthropicProvider {
         }
     }
 
-    /// Point the provider at a different origin (a local stub in tests).
     pub fn with_base_url(mut self, base_url: impl Into<String>) -> Self {
         self.base_url = base_url.into();
         self
@@ -128,8 +102,6 @@ impl LlmProvider for AnthropicProvider {
                 "description": request.tool_description,
                 "input_schema": request.tool_schema,
             }],
-            // Forced tool choice is rejected alongside extended thinking, so ask
-            // for one call and validate that it happened instead.
             "tool_choice": { "type": "auto", "disable_parallel_tool_use": true }
         });
         let url = format!("{}/v1/messages", self.base_url.trim_end_matches('/'));
@@ -216,10 +188,6 @@ impl LlmProvider for AnthropicProvider {
     }
 }
 
-// ---------------------------------------------------------------------------
-// OpenAI-compatible (OpenAI, OpenRouter, Ollama, vLLM)
-// ---------------------------------------------------------------------------
-
 pub struct OpenAiCompatibleProvider {
     client: reqwest::Client,
     base_url: String,
@@ -229,8 +197,6 @@ pub struct OpenAiCompatibleProvider {
 }
 
 impl OpenAiCompatibleProvider {
-    /// `base_url` is the API root, for example `http://127.0.0.1:11434/v1` for
-    /// Ollama or `https://openrouter.ai/api/v1`.
     pub fn new(
         base_url: impl Into<String>,
         model: impl Into<String>,
@@ -354,13 +320,6 @@ impl LlmProvider for OpenAiCompatibleProvider {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Replay (offline cassette)
-// ---------------------------------------------------------------------------
-
-/// Replays recorded tool calls in order. A cassette is a JSON object
-/// `{ "responses": [ { "tool_input": {...} }, ... ] }`; once every response is
-/// consumed the provider fails loudly instead of inventing a plan.
 pub struct ReplayProvider {
     responses: Vec<LlmCompletion>,
     next: AtomicUsize,
@@ -450,10 +409,6 @@ impl LlmProvider for ReplayProvider {
         Ok(completion)
     }
 }
-
-// ---------------------------------------------------------------------------
-// Planner
-// ---------------------------------------------------------------------------
 
 fn system_prompt(max_hypotheses: usize, skills: &str) -> String {
     let mut prompt = format!(
@@ -634,8 +589,6 @@ fn parse_hypotheses(input: &Value, max_hypotheses: usize) -> Result<Vec<Hypothes
     Ok(hypotheses)
 }
 
-/// Drop anything the planner invented outside the operator's scope. Never
-/// silently run a target that was not configured.
 fn retain_in_scope(hypotheses: Vec<Hypothesis>, scope: &Scope) -> Vec<Hypothesis> {
     hypotheses
         .into_iter()
@@ -655,7 +608,6 @@ fn retain_in_scope(hypotheses: Vec<Hypothesis>, scope: &Scope) -> Vec<Hypothesis
         .collect()
 }
 
-/// Planner backed by any [`LlmProvider`].
 pub struct LlmPlanner {
     provider: std::sync::Arc<dyn LlmProvider>,
     max_hypotheses: usize,
@@ -723,9 +675,6 @@ impl Planner for LlmPlanner {
         self.provider.tokens_used()
     }
 }
-
-/// Backwards-compatible constructor used by older call sites.
-pub type ClaudePlanner = LlmPlanner;
 
 #[cfg(test)]
 mod tests {

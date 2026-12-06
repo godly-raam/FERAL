@@ -1,0 +1,8 @@
+{
+  "version": 1,
+  "rule": "comment lines per .rs file (// SAFETY: excluded); may only decrease",
+  "generated_by": "scripts/comment-ratchet.sh --update",
+  "files": {
+    "crates/cli/src/main.rs": 38
+  }
+}

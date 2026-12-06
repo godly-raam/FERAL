@@ -2,7 +2,6 @@ use thiserror::Error;
 
 use crate::tool::VulnClass;
 
-/// Top-level error for configuration, ledger and orchestration failures.
 #[derive(Debug, Error)]
 pub enum HarnessError {
     #[error("config error: {0}")]

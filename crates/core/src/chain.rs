@@ -1,12 +1,3 @@
-//! Second-pass chain reasoning: after individual candidates are confirmed,
-//! combine them into a multi-step attack path.
-//!
-//! A chain is a graph of independently verified steps, never a narrative: every
-//! proposed step is written back as a `found_candidate` row with the same
-//! `chain_id` and must survive its own verifier before the chain is reported.
-//! The deterministic rule reasoner works without an API key; the Claude
-//! reasoner is used when the engagement is configured for the LLM planner.
-
 use std::str::FromStr;
 
 use async_trait::async_trait;
@@ -15,24 +6,20 @@ use uuid::Uuid;
 
 use crate::error::HarnessError;
 use crate::ledger::LedgerEntry;
+use crate::planner::{LlmProvider, LlmRequest};
 use crate::tool::VulnClass;
 
 const TOOL_NAME: &str = "submit_chain_steps";
-const DEFAULT_BASE_URL: &str = "https://api.anthropic.com";
-const ANTHROPIC_VERSION: &str = "2026-10-21";
-const REQUEST_TIMEOUT_SECS: u64 = 120;
+const TOOL_DESCRIPTION: &str = "Submit the next chain steps. Call exactly once.";
 const MAX_TOKENS: u32 = 1024;
 
-/// One proposed next step in a chain, plus the confirmed rows it builds on.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChainStep {
     pub target: String,
     pub class: VulnClass,
-    /// Absolute URL or path the verifier should replay.
     pub location: String,
     pub technique: String,
     pub rationale: String,
-    /// Confirmed ledger rows this step depends on.
     pub depends_on: Vec<Uuid>,
 }
 
@@ -41,8 +28,6 @@ pub trait ChainReasoner: Send + Sync {
     async fn propose(&self, confirmed: &[LedgerEntry]) -> Result<Vec<ChainStep>, HarnessError>;
 }
 
-/// Deterministic reasoner: class-to-class escalations that are always worth
-/// replaying once the first step is verified. No model, no key, reproducible.
 #[derive(Debug, Default)]
 pub struct RuleChainReasoner;
 
@@ -52,8 +37,6 @@ impl ChainReasoner for RuleChainReasoner {
         let mut steps = Vec::new();
         for parent in confirmed {
             match parent.hypothesis {
-                // A privileged listing exposes object identifiers; the next
-                // question is whether those objects are readable across accounts.
                 VulnClass::AuthBypass => {
                     let collection = parent
                         .endpoint_or_target
@@ -79,8 +62,6 @@ impl ChainReasoner for RuleChainReasoner {
                         });
                     }
                 }
-                // A verified server-side fetch means the target can reach hosts
-                // the operator cannot; the next step is what answers there.
                 VulnClass::Ssrf => steps.push(ChainStep {
                     target: parent.endpoint_or_target.clone(),
                     class: VulnClass::InfoDisclosure,
@@ -99,7 +80,16 @@ impl ChainReasoner for RuleChainReasoner {
     }
 }
 
-fn build_request(model: &str, confirmed: &[LedgerEntry]) -> Value {
+fn system_prompt() -> String {
+    "You are the chaining stage of an authorized lab security harness. \
+    Each listed finding was already confirmed by an independent verifier. Propose next steps that \
+    were NOT reachable before those confirmations, and that combine them into an attack path. \
+    Use only the listed targets and locations; never invent hosts. Never propose destructive actions. \
+    Call submit_chain_steps exactly once."
+        .to_string()
+}
+
+fn user_prompt(confirmed: &[LedgerEntry]) -> String {
     let mut listing = String::new();
     for (index, entry) in confirmed.iter().enumerate() {
         listing.push_str(&format!(
@@ -110,71 +100,38 @@ fn build_request(model: &str, confirmed: &[LedgerEntry]) -> Value {
             entry.technique
         ));
     }
-
-    json!({
-        "model": model,
-        "max_tokens": MAX_TOKENS,
-        "system": "You are the chaining stage of an authorized lab security harness. \
-    Each listed finding was already confirmed by an independent verifier. Propose next steps that \
-    were NOT reachable before those confirmations, and that combine them into an attack path. \
-    Use only the listed targets and locations; never invent hosts. Never propose destructive actions. \
-    Call submit_chain_steps exactly once.",
-        "messages": [{ "role": "user", "content": format!("Confirmed findings:\n{listing}\nPropose at most 3 next steps.") }],
-        "tools": [{
-            "name": TOOL_NAME,
-            "description": "Submit the next chain steps. Call exactly once.",
-            "input_schema": {
-                "type": "object",
-                "properties": {
-                    "steps": {
-                        "type": "array",
-                        "maxItems": 3,
-                        "items": {
-                            "type": "object",
-                            "properties": {
-                                "target": { "type": "string" },
-                                "vuln_class": {
-                                    "type": "string",
-                                    "enum": VulnClass::ALL.iter().map(|class| class.as_str()).collect::<Vec<_>>()
-                                },
-                                "location": { "type": "string", "description": "URL or path to replay" },
-                                "technique": { "type": "string" },
-                                "rationale": { "type": "string" },
-                                "depends_on": {
-                                    "type": "array",
-                                    "items": { "type": "integer", "minimum": 0 }
-                                }
-                            },
-                            "required": ["target", "vuln_class", "location", "technique", "rationale", "depends_on"]
-                        }
-                    }
-                },
-                "required": ["steps"]
-            }
-        }],
-        "tool_choice": { "type": "auto", "disable_parallel_tool_use": true }
-    })
+    format!("Confirmed findings:\n{listing}\nPropose at most 3 next steps.")
 }
 
-fn extract_tool_input(response: &Value) -> Result<Value, HarnessError> {
-    let blocks = response
-        .get("content")
-        .and_then(Value::as_array)
-        .ok_or_else(|| HarnessError::Planner("chain response has no content blocks".to_string()))?;
-
-    for block in blocks {
-        if block.get("type").and_then(Value::as_str) == Some("tool_use")
-            && block.get("name").and_then(Value::as_str) == Some(TOOL_NAME)
-        {
-            return block
-                .get("input")
-                .cloned()
-                .ok_or_else(|| HarnessError::Planner("chain tool_use has no input".to_string()));
-        }
-    }
-    Err(HarnessError::Planner(format!(
-        "model did not call {TOOL_NAME}"
-    )))
+fn tool_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "steps": {
+                "type": "array",
+                "maxItems": 3,
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "target": { "type": "string" },
+                        "vuln_class": {
+                            "type": "string",
+                            "enum": VulnClass::ALL.iter().map(|class| class.as_str()).collect::<Vec<_>>()
+                        },
+                        "location": { "type": "string", "description": "URL or path to replay" },
+                        "technique": { "type": "string" },
+                        "rationale": { "type": "string" },
+                        "depends_on": {
+                            "type": "array",
+                            "items": { "type": "integer", "minimum": 0 }
+                        }
+                    },
+                    "required": ["target", "vuln_class", "location", "technique", "rationale", "depends_on"]
+                }
+            }
+        },
+        "required": ["steps"]
+    })
 }
 
 fn parse_steps(input: &Value, confirmed: &[LedgerEntry]) -> Result<Vec<ChainStep>, HarnessError> {
@@ -236,70 +193,39 @@ fn parse_steps(input: &Value, confirmed: &[LedgerEntry]) -> Result<Vec<ChainStep
     Ok(steps)
 }
 
-/// Claude-backed chain reasoning, used when the engagement planner is the LLM.
-pub struct ClaudeChainReasoner {
-    client: reqwest::Client,
-    api_key: String,
-    model: String,
-    base_url: String,
+pub struct LlmChainReasoner {
+    provider: std::sync::Arc<dyn LlmProvider>,
 }
 
-impl ClaudeChainReasoner {
-    pub fn new(api_key: impl Into<String>, model: impl Into<String>) -> Self {
-        Self {
-            client: reqwest::Client::new(),
-            api_key: api_key.into(),
-            model: model.into(),
-            base_url: DEFAULT_BASE_URL.to_string(),
-        }
-    }
-
-    pub fn with_base_url(mut self, base_url: impl Into<String>) -> Self {
-        self.base_url = base_url.into();
-        self
-    }
-
-    pub async fn request(&self, confirmed: &[LedgerEntry]) -> Result<Vec<ChainStep>, HarnessError> {
-        let body = build_request(&self.model, confirmed);
-        let url = format!("{}/v1/messages", self.base_url.trim_end_matches('/'));
-        let response = self
-            .client
-            .post(url)
-            .timeout(std::time::Duration::from_secs(REQUEST_TIMEOUT_SECS))
-            .header("x-api-key", &self.api_key)
-            .header("anthropic-version", ANTHROPIC_VERSION)
-            .header("content-type", "application/json")
-            .json(&body)
-            .send()
-            .await
-            .map_err(|err| HarnessError::Llm(format!("chain transport error: {err}")))?;
-
-        let status = response.status();
-        if !status.is_success() {
-            let raw = response.text().await.unwrap_or_default();
-            return Err(HarnessError::Llm(format!(
-                "HTTP {} from chain request: {}",
-                status.as_u16(),
-                raw.chars().take(300).collect::<String>()
-            )));
-        }
-        let payload: Value = response
-            .json()
-            .await
-            .map_err(|err| HarnessError::Llm(format!("invalid chain JSON: {err}")))?;
-        parse_steps(&extract_tool_input(&payload)?, confirmed)
+impl LlmChainReasoner {
+    pub fn new(provider: std::sync::Arc<dyn LlmProvider>) -> Self {
+        Self { provider }
     }
 }
 
 #[async_trait]
-impl ChainReasoner for ClaudeChainReasoner {
+impl ChainReasoner for LlmChainReasoner {
     async fn propose(&self, confirmed: &[LedgerEntry]) -> Result<Vec<ChainStep>, HarnessError> {
-        self.request(confirmed).await
+        let request = LlmRequest {
+            system: system_prompt(),
+            user: user_prompt(confirmed),
+            tool_name: TOOL_NAME.to_string(),
+            tool_description: TOOL_DESCRIPTION.to_string(),
+            tool_schema: tool_schema(),
+            max_tokens: MAX_TOKENS,
+        };
+        let completion = self.provider.complete(request).await?;
+        let input = completion.tool_input.ok_or_else(|| {
+            HarnessError::Planner(format!("{} did not call {TOOL_NAME}", self.provider.name()))
+        })?;
+        parse_steps(&input, confirmed)
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
     use crate::ledger::AttemptResult;
 
@@ -359,9 +285,59 @@ mod tests {
         assert_eq!(steps[0].depends_on, vec![parent.id]);
     }
 
-    #[test]
-    fn missing_tool_call_is_an_error() {
-        let payload = json!({ "content": [{ "type": "text", "text": "no" }] });
-        assert!(extract_tool_input(&payload).is_err());
+    struct StubProvider {
+        completion: crate::planner::LlmCompletion,
+        seen: std::sync::Mutex<Option<LlmRequest>>,
+    }
+
+    #[async_trait]
+    impl LlmProvider for StubProvider {
+        fn name(&self) -> &str {
+            "stub"
+        }
+
+        async fn complete(
+            &self,
+            request: LlmRequest,
+        ) -> Result<crate::planner::LlmCompletion, HarnessError> {
+            *self.seen.lock().unwrap() = Some(request);
+            Ok(self.completion.clone())
+        }
+    }
+
+    #[tokio::test]
+    async fn llm_chain_reasoner_requests_the_tool_and_parses_the_steps() {
+        let parent = confirmed(VulnClass::Idor, "http://127.0.0.1:3000/rest/basket/7");
+        let provider = Arc::new(StubProvider {
+            completion: crate::planner::LlmCompletion {
+                tool_input: Some(json!({
+                    "steps": [{
+                        "target": "http://127.0.0.1:3000",
+                        "vuln_class": "auth_bypass",
+                        "location": "/api/Users",
+                        "technique": "replay the leaked token",
+                        "rationale": "the basket response leaked an admin identifier",
+                        "depends_on": [0]
+                    }]
+                })),
+                text: None,
+                tokens: 7,
+            },
+            seen: std::sync::Mutex::new(None),
+        });
+
+        let steps = LlmChainReasoner::new(provider.clone())
+            .propose(std::slice::from_ref(&parent))
+            .await
+            .expect("propose");
+        assert_eq!(steps.len(), 1);
+        assert_eq!(steps[0].class, VulnClass::AuthBypass);
+        assert_eq!(steps[0].depends_on, vec![parent.id]);
+
+        let seen = provider.seen.lock().unwrap().clone().expect("request");
+        assert_eq!(seen.tool_name, TOOL_NAME);
+        assert_eq!(seen.tool_description, TOOL_DESCRIPTION);
+        assert!(seen.user.contains("Confirmed findings:"));
+        assert!(seen.system.contains("chaining stage"));
     }
 }

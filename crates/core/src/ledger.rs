@@ -1,12 +1,3 @@
-//! Append-only, queryable engagement ledger backed by SQLite.
-//!
-//! The ledger is the source of truth: agents dedup by reading it, and a crashed
-//! engagement can be resumed by replaying it.
-//!
-//! Attempt rows are append-only. The one permitted mutation is a verifier
-//! verdict: a `found_candidate` row may move to `confirmed` or `discarded`,
-//! and the verdict must have a matching proof row (written first).
-
 use std::path::Path;
 use std::str::FromStr;
 
@@ -44,8 +35,6 @@ const SCHEMA: &[&str] = &[
         ts         TEXT NOT NULL
     )",
     "CREATE INDEX IF NOT EXISTS idx_proofs_ledger ON proofs (ledger_id)",
-    // Structured attack surface. Sub-agents write compact rows here; the
-    // supervisor planner only ever reads this state, never raw HTTP bodies.
     "CREATE TABLE IF NOT EXISTS endpoints (
         id          INTEGER PRIMARY KEY AUTOINCREMENT,
         target      TEXT NOT NULL,
@@ -137,10 +126,7 @@ pub struct LedgerEntry {
     pub agent_id: String,
     pub result: AttemptResult,
     pub cost_tokens: u64,
-    /// Wall-clock time the adapter invocation took; 0 for seeded rows.
     pub duration_ms: u64,
-    /// Links this row to the other verified steps of one attack path. A chain
-    /// is a sequence of independently verified rows, never a single narrative.
     pub chain_id: Option<String>,
     pub timestamp: DateTime<Utc>,
 }
@@ -179,8 +165,6 @@ impl LedgerEntry {
     }
 }
 
-/// Machine-checkable evidence for one verdict. `outcome` is `confirmed` or
-/// `discarded`; discarded rows keep the verifier's reason in `evidence`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ProofRecord {
     pub id: Uuid,
@@ -189,7 +173,6 @@ pub struct ProofRecord {
     pub kind: Option<String>,
     pub evidence: String,
     pub steps: Vec<String>,
-    /// Copy-pasteable, self-contained reproduction command (redacted).
     pub curl: Option<String>,
     pub timestamp: DateTime<Utc>,
 }
@@ -220,15 +203,12 @@ impl ProofRecord {
     }
 }
 
-/// Cheap to clone: every clone shares the same connection pool, so concurrent
-/// agents all write to one append-only ledger.
 #[derive(Clone)]
 pub struct Ledger {
     pool: SqlitePool,
 }
 
 impl Ledger {
-    /// Open (creating if needed) a file-backed ledger and migrate the schema.
     pub async fn open(path: impl AsRef<Path>) -> Result<Self, HarnessError> {
         let path = path.as_ref();
         if let Some(parent) = path.parent() {
@@ -250,7 +230,6 @@ impl Ledger {
         Ok(ledger)
     }
 
-    /// In-memory ledger for tests and dry runs.
     pub async fn in_memory() -> Result<Self, HarnessError> {
         let options = SqliteConnectOptions::new().in_memory(true);
         let pool = SqlitePoolOptions::new()
@@ -267,7 +246,6 @@ impl Ledger {
         for statement in SCHEMA {
             sqlx::query(statement).execute(&self.pool).await?;
         }
-        // Older ledgers predate duration tracking; add the column in place.
         let has_duration: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM pragma_table_info('ledger') WHERE name = 'duration_ms'",
         )
@@ -278,8 +256,6 @@ impl Ledger {
                 .execute(&self.pool)
                 .await?;
         }
-        // Chained findings arrived with multi-step reasoning; older ledgers get
-        // the linking column in place.
         let has_chain: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM pragma_table_info('ledger') WHERE name = 'chain_id'",
         )
@@ -290,7 +266,6 @@ impl Ledger {
                 .execute(&self.pool)
                 .await?;
         }
-        // Reproductions gained a ready-to-paste curl command.
         let has_curl: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM pragma_table_info('proofs') WHERE name = 'curl'",
         )
@@ -304,7 +279,6 @@ impl Ledger {
         Ok(())
     }
 
-    /// Cheap dedup check, served by the `(target, vuln_class)` index.
     pub async fn already_tried(
         &self,
         target: &str,
@@ -348,7 +322,6 @@ impl Ledger {
         rows.iter().map(map_entry).collect()
     }
 
-    /// Rows waiting for independent verification.
     pub async fn candidates(&self) -> Result<Vec<LedgerEntry>, HarnessError> {
         let rows = sqlx::query(
             "SELECT id, target, vuln_class, technique, agent_id, result, cost_tokens, duration_ms, chain_id, ts
@@ -360,10 +333,6 @@ impl Ledger {
         rows.iter().map(map_entry).collect()
     }
 
-    /// Verifier verdicts only: `confirmed` or `discarded`. Attempt rows are
-    /// never rewritten any other way.
-    /// Link an already-recorded row to an attack chain. Only the chain metadata
-    /// changes; the row's attempt data and verdict stay append-only.
     pub async fn set_chain(&self, id: Uuid, chain_id: &str) -> Result<(), HarnessError> {
         let affected = sqlx::query("UPDATE ledger SET chain_id = ? WHERE id = ?")
             .bind(chain_id)
@@ -379,7 +348,6 @@ impl Ledger {
         Ok(())
     }
 
-    /// Rows a chain reasoning pass may build on: verdicts, not claims.
     pub async fn confirmed(&self) -> Result<Vec<LedgerEntry>, HarnessError> {
         let rows = sqlx::query(
             "SELECT id, target, vuln_class, technique, agent_id, result, cost_tokens, duration_ms, chain_id, ts
@@ -484,7 +452,6 @@ impl Ledger {
         Ok(self.len().await? == 0)
     }
 
-    /// Idempotent surface write: the same endpoint discovered twice is one row.
     pub async fn record_endpoint(&self, endpoint: &Endpoint) -> Result<(), HarnessError> {
         sqlx::query(
             "INSERT OR IGNORE INTO endpoints (target, method, route, parameter, technology, source, ts)
@@ -524,7 +491,6 @@ impl Ledger {
             .collect()
     }
 
-    /// Idempotent per (target, role): a later login replaces the identifiers.
     pub async fn record_identity(&self, identity: &IdentityRecord) -> Result<(), HarnessError> {
         let identifiers = serde_json::to_string(&identity.identifiers)
             .map_err(|err| HarnessError::CorruptRow(format!("identifiers: {err}")))?;
@@ -559,8 +525,6 @@ impl Ledger {
             .collect()
     }
 
-    /// Record a claimed hypothesis. Returns false when the dedupe key already
-    /// exists, so concurrent agents cannot claim the same work twice.
     pub async fn record_hypothesis(
         &self,
         hypothesis: &HypothesisRecord,
@@ -684,7 +648,6 @@ impl Ledger {
             .collect()
     }
 
-    /// The whole compact state graph the supervisor iterates over.
     pub async fn attack_surface(&self) -> Result<AttackSurface, HarnessError> {
         Ok(AttackSurface {
             endpoints: self.endpoints().await?,
@@ -695,8 +658,6 @@ impl Ledger {
     }
 }
 
-/// One discovered request surface entry. Route templates keep placeholders
-/// (`/orders/{id}`) so two concrete ids dedupe to the same hypothesis.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Endpoint {
     pub target: String,
@@ -707,9 +668,6 @@ pub struct Endpoint {
     pub source: String,
 }
 
-/// Named actor observed during recon/login, with its non-secret identifiers
-/// (account ids, masked emails). Values are used for attribution, never for
-/// authentication: credentials stay in the verifier's process memory.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IdentityRecord {
     pub target: String,
@@ -717,8 +675,6 @@ pub struct IdentityRecord {
     pub identifiers: Vec<String>,
 }
 
-/// A planner hypothesis, stored in the structured state the supervisor reads
-/// back on the next iteration. No response bodies are stored here.
 #[derive(Debug, Clone, PartialEq)]
 pub struct HypothesisRecord {
     pub id: Uuid,
@@ -734,8 +690,6 @@ pub struct HypothesisRecord {
     pub status: String,
 }
 
-/// A verifier verdict attached to a hypothesis. `evidence` is the redacted
-/// proof summary already recorded next to the ledger row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerdictRecord {
     pub dedupe_key: String,
@@ -745,8 +699,6 @@ pub struct VerdictRecord {
     pub evidence: String,
 }
 
-/// Compact, high-signal engagement state. The supervisor planner sees this,
-/// not raw scanner output, so its context stays bounded for long engagements.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct AttackSurface {
     pub endpoints: Vec<Endpoint>,
@@ -760,8 +712,6 @@ impl AttackSurface {
         self.endpoints.is_empty() && self.hypotheses.is_empty() && self.verdicts.is_empty()
     }
 
-    /// Signals for progressive skill loading: technologies and classes seen so
-    /// far plus discovered routes.
     pub fn signals(&self) -> Signals {
         let mut signals = Signals::default();
         for endpoint in &self.endpoints {
@@ -776,7 +726,6 @@ impl AttackSurface {
         signals
     }
 
-    /// Bounded textual state for the planner prompt, at most `max_chars`.
     pub fn compact_state(&self, max_chars: usize) -> String {
         let mut out = String::new();
         out.push_str("endpoints:\n");

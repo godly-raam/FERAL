@@ -6,7 +6,6 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-/// Vulnerability classes the planner reasons about and adapters claim to cover.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum VulnClass {
@@ -78,7 +77,6 @@ impl FromStr for VulnClass {
     }
 }
 
-/// How invasive a tool is. Intrusive modes are only allowed against lab targets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ToolMode {
@@ -96,12 +94,10 @@ impl ToolMode {
         }
     }
 
-    /// Anything that sends attack traffic or payloads, as opposed to observation.
     pub fn is_intrusive(self) -> bool {
         !matches!(self, ToolMode::Passive)
     }
 
-    /// Lower is safer; used to prefer the least invasive adapter for a class.
     pub fn intrusiveness(self) -> u8 {
         match self {
             ToolMode::Passive => 0,
@@ -129,7 +125,6 @@ impl ToolCapabilities {
     }
 }
 
-/// One concrete unit of work handed to an adapter.
 #[derive(Debug, Clone)]
 pub struct ToolTask {
     pub target: String,
@@ -153,8 +148,6 @@ impl ToolTask {
     }
 }
 
-/// A single candidate produced by a tool. Never treated as confirmed: only the
-/// verification sandbox (Day 4) may promote it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Finding {
     pub vuln_class: VulnClass,
@@ -179,14 +172,11 @@ impl Finding {
     }
 }
 
-/// Parsed, structured adapter output. Raw tool text never reaches an LLM.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ToolOutput {
     pub tool: String,
     pub target: String,
     pub findings: Vec<Finding>,
-    /// Tokens the adapter (or the LLM that drove it) spent on this attempt.
-    /// Budget accounting reads this; tools that do not call a model report 0.
     pub cost_tokens: u64,
 }
 
@@ -205,7 +195,6 @@ impl ToolOutput {
         self
     }
 
-    /// A candidate for the verification queue, not a confirmed finding.
     pub fn looks_positive(&self) -> bool {
         !self.findings.is_empty()
     }
@@ -229,7 +218,6 @@ pub enum ToolError {
     Parse(String),
 }
 
-/// The single adapter boundary. Every scanner/plugin implements exactly this.
 #[async_trait]
 pub trait SecurityTool: Send + Sync {
     fn name(&self) -> &str;
@@ -237,8 +225,4 @@ pub trait SecurityTool: Send + Sync {
     fn capabilities(&self) -> ToolCapabilities;
 
     async fn invoke(&self, task: ToolTask) -> Result<ToolOutput, ToolError>;
-
-    fn supports_streaming(&self) -> bool {
-        false
-    }
 }

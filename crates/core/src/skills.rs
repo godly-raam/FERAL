@@ -1,39 +1,8 @@
-//! Progressive skill and note loading.
-//!
-//! Method playbooks live as plain Markdown files with optional YAML
-//! frontmatter. There are no embeddings and no vector store: a skill is only
-//! injected into a planner prompt when recon or code analysis has produced a
-//! matching technology or vulnerability-class signal. The rest of the library
-//! stays off the prompt.
-//!
-//! Layout:
-//!
-//! ```text
-//! ~/.feral/skills/*.md      user-wide playbooks
-//! .feral/skills/*.md        engagement-local playbooks
-//! .feral/notes.md           free-form engagement notes (always bounded)
-//! ```
-//!
-//! A skill file looks like:
-//!
-//! ```markdown
-//! ---
-//! name: idor-object-ids
-//! vuln_classes: idor, auth_bypass
-//! triggers: basket, invoice, order
-//! tech: express, node
-//! ---
-//! ## Object identifiers
-//! - Swap sequential ids ...
-//! ```
-
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 use crate::tool::VulnClass;
 
-/// Signals gathered by recon or static analysis. Skills match these, not raw
-/// response bodies or scanner logs.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Signals {
     pub technologies: Vec<String>,
@@ -78,9 +47,6 @@ pub struct Skill {
 }
 
 impl Skill {
-    /// Parse one Markdown skill. Frontmatter is a flat `key: value` map; a
-    /// missing or malformed block is not fatal, it just yields an untargeted
-    /// skill that only loads when no signals filter it out.
     pub fn parse(source: impl Into<PathBuf>, markdown: &str) -> Self {
         let source = source.into();
         let fields = split_frontmatter(markdown);
@@ -134,7 +100,6 @@ impl Skill {
         }
     }
 
-    /// A skill with no targeting metadata is always considered relevant.
     fn is_targeted(&self) -> bool {
         !self.vuln_classes.is_empty() || !self.triggers.is_empty() || !self.technologies.is_empty()
     }
@@ -164,7 +129,6 @@ impl Skill {
     }
 }
 
-/// The loaded playbooks and engagement notes for one engagement.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SkillSet {
     pub skills: Vec<Skill>,
@@ -172,8 +136,6 @@ pub struct SkillSet {
 }
 
 impl SkillSet {
-    /// Load `~/.feral/skills/*.md`, `./.feral/skills/*.md` and
-    /// `./.feral/notes.md`. Missing directories are normal, not errors.
     pub fn load_default() -> Self {
         let mut set = Self::default();
         if let Ok(home) = std::env::var("HOME") {
@@ -223,7 +185,6 @@ impl SkillSet {
         self.skills.push(skill);
     }
 
-    /// Only the skills whose frontmatter matches the observed signals.
     pub fn matching(&self, signals: &Signals) -> Vec<&Skill> {
         self.skills
             .iter()
@@ -231,8 +192,6 @@ impl SkillSet {
             .collect()
     }
 
-    /// Bounded prompt slice: matched playbooks first, then a capped notes
-    /// excerpt. Never more than `max_chars` characters in total.
     pub fn prompt_context(&self, signals: &Signals, max_chars: usize) -> String {
         let mut context = String::new();
         for skill in self.matching(signals) {
@@ -260,20 +219,6 @@ impl SkillSet {
         }
         context
     }
-
-    /// Signals a skill set could target, used to seed the planner when recon
-    /// has not produced anything yet.
-    pub fn advertised_classes(&self) -> Vec<VulnClass> {
-        let mut classes = Vec::new();
-        for skill in &self.skills {
-            for class in &skill.vuln_classes {
-                if !classes.contains(class) {
-                    classes.push(*class);
-                }
-            }
-        }
-        classes
-    }
 }
 
 fn split_frontmatter(markdown: &str) -> Vec<(String, String)> {
@@ -297,7 +242,6 @@ fn split_frontmatter(markdown: &str) -> Vec<(String, String)> {
         .collect()
 }
 
-/// Body without the frontmatter block.
 fn strip_frontmatter(markdown: &str) -> &str {
     let trimmed = markdown.trim_start_matches('\u{feff}').trim_start();
     let Some(rest) = trimmed.strip_prefix("---") else {

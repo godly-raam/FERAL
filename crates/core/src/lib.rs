@@ -1,9 +1,3 @@
-//! Core types for the AI security harness: the tool trait, the structured
-//! ledger, the planner/orchestrator loop and engagement configuration.
-//!
-//! The orchestrator never contains tool-specific logic: it only talks to
-//! [`tool::SecurityTool`] implementations through the [`orchestrator::ToolRegistry`].
-
 #![forbid(unsafe_code)]
 
 pub mod chain;

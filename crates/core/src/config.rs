@@ -1,6 +1,3 @@
-//! Per-engagement configuration loaded from TOML, plus secret loading that
-//! fails loudly instead of defaulting to an empty value.
-
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -10,8 +7,6 @@ use serde_json::Value;
 use crate::error::HarnessError;
 use crate::scope;
 
-/// Default environment variable holding the LLM API key. Never read from
-/// config files.
 pub const LLM_KEY_ENV: &str = "HARNESS_LLM_API_KEY";
 
 #[derive(Debug, Clone, Deserialize)]
@@ -40,11 +35,7 @@ pub struct EngagementConfig {
 #[serde(deny_unknown_fields, default)]
 pub struct ScopeConfig {
     pub targets: Vec<String>,
-    /// Patterns that are never touched, even when a target matches. Exclusions
-    /// always win (`billing.example.com`, `*/logout`).
     pub exclude: Vec<String>,
-    /// Per-host request cap for discovery and replay. Unset keeps the safe
-    /// default (5 req/s).
     pub max_requests_per_sec: Option<u32>,
 }
 
@@ -55,16 +46,12 @@ pub enum PlannerKind {
     Llm,
 }
 
-/// How the planner talks to a model.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum ProviderKind {
-    /// Anthropic Messages API.
     #[default]
     Anthropic,
-    /// Any `/chat/completions` endpoint: OpenAI, OpenRouter, Ollama, vLLM.
     OpenaiCompatible,
-    /// Recorded tool-call cassettes; no network, no key.
     Replay,
 }
 
@@ -73,16 +60,10 @@ pub enum ProviderKind {
 pub struct PlannerConfig {
     pub backend: PlannerKind,
     pub max_hypotheses: usize,
-    /// Model id, e.g. `claude-sonnet-4-6` or `llama3.1`.
     pub model: Option<String>,
     pub provider: ProviderKind,
-    /// API root for `openai_compatible` (for example
-    /// `http://127.0.0.1:11434/v1`). Ignored by the Anthropic provider.
     pub base_url: Option<String>,
-    /// Environment variable holding the API key. Empty means "no key", which
-    /// is legal for local Ollama/vLLM and required for replay.
     pub api_key_env: Option<String>,
-    /// Recorded cassette for the replay provider.
     pub replay_file: Option<PathBuf>,
 }
 
@@ -104,15 +85,9 @@ impl Default for PlannerConfig {
 #[serde(deny_unknown_fields, default)]
 pub struct AgentsConfig {
     pub max_concurrency: usize,
-    /// Wall-clock budget for one tool invocation. Real scans need more than the
-    /// 120 s default; the orchestrator cancels the task when it is exceeded.
     pub task_timeout_secs: u64,
-    /// Tokens reserved per in-flight task before dispatch. Unset derives it
-    /// from `budget.max_tokens / max_concurrency`.
     pub token_lease: Option<u64>,
-    /// Closed-loop iterations per engagement.
     pub max_iterations: usize,
-    /// Outbound request rate per second against each target.
     pub requests_per_second: Option<f64>,
 }
 
@@ -138,12 +113,8 @@ pub struct BudgetConfig {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct SkillsConfig {
-    /// Directory of `*.md` playbooks. Defaults to `~/.feral/skills` plus
-    /// `./.feral/skills`.
     pub dir: Option<PathBuf>,
-    /// Engagement notes appended (bounded) to matched skill context.
     pub notes: Option<PathBuf>,
-    /// Hard character cap for injected skill context.
     pub max_chars: usize,
 }
 
@@ -160,23 +131,13 @@ impl Default for SkillsConfig {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct VerifyConfig {
-    /// Container image replayed for each candidate. Keep it lab-controlled.
     pub image: String,
-    /// Container port the target listens on.
     pub port: u16,
     pub startup_timeout_secs: u64,
-    /// Runtime image for code-vulnerability reproductions (for example
-    /// `python:3.12-slim`). When set, the semgrep/code-vuln verifier is
-    /// registered for findings that carry a semgrep rule id.
     pub code_image: Option<String>,
-    /// Host directory holding the analysed source tree. Reproductions run on a
-    /// copy of it; defaults to the working directory.
     pub code_root: Option<String>,
-    /// Named roles used for authenticated replay.
     pub auth: AuthConfig,
-    /// Container hardening for ephemeral verification targets.
     pub sandbox: SandboxConfig,
-    /// Out-of-band callback infrastructure for blind findings.
     pub oast: OastConfig,
 }
 
@@ -195,15 +156,11 @@ impl Default for VerifyConfig {
     }
 }
 
-/// Where out-of-band interactions are observed.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct OastConfig {
-    /// `loopback` (local listener, the default) or `interactsh`.
     pub provider: String,
-    /// Base URL of the interactsh server, e.g. `https://oast.example.net`.
     pub server_url: Option<String>,
-    /// Optional registration token / correlation secret.
     pub token: Option<String>,
 }
 
@@ -223,8 +180,6 @@ impl OastConfig {
     }
 }
 
-/// `anon` is always implicit and needs no configuration. Every other role is
-/// either a static header set or a replayable login flow.
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(deny_unknown_fields, default)]
 pub struct AuthConfig {
@@ -235,40 +190,22 @@ pub struct AuthConfig {
 #[serde(deny_unknown_fields, default)]
 pub struct RoleConfig {
     pub name: String,
-    /// Extra headers sent with every request as this role (for example a
-    /// pre-issued bearer token or cookie).
     pub headers: BTreeMap<String, String>,
-    /// Template for a throwaway account email; `{nonce}` is replaced per run.
     pub email_template: Option<String>,
-    /// Password used for account creation and login.
     pub password: Option<String>,
-    /// Ordered login steps. Later steps see values captured by earlier ones.
     pub login: Vec<LoginStepConfig>,
-    /// Values extracted from login responses, addressable as `{name}` in
-    /// templates and used as identity canaries for attribution.
     pub capture: Vec<CaptureConfig>,
-    /// Fresh-token lifecycle for state-changing replays.
     pub csrf: Option<CsrfConfig>,
-    /// A response body matching this regex is treated as an expired session,
-    /// in addition to HTTP 401.
     pub expired_regex: Option<String>,
-    /// Playwright `storageState` JSON captured from a logged-in browser.
     pub playwright_state: Option<PathBuf>,
-    /// Netscape `cookies.txt` (browser extension or `curl -c`).
     pub cookies_file: Option<PathBuf>,
-    /// Raw request headers copied from DevTools or Burp Repeater.
     pub headers_file: Option<PathBuf>,
-    /// `localStorage` key holding the bearer token. Defaults to the common
-    /// names `token`, `access_token`, `id_token`, `jwt`.
     pub token_key: Option<String>,
 }
 
-/// Fetch a fresh anti-CSRF token with the role's session before every
-/// state-changing replay, then inject it where the application expects it.
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(deny_unknown_fields, default)]
 pub struct CsrfConfig {
-    /// Page or API endpoint that serves the token (for example `/account`).
     pub fetch_path: Option<String>,
     pub extract: CsrfExtractConfig,
     pub inject: CsrfInjectConfig,
@@ -277,20 +214,15 @@ pub struct CsrfConfig {
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(deny_unknown_fields, default)]
 pub struct CsrfExtractConfig {
-    /// JSON pointer into the fetch response, e.g. `/csrfToken`.
     pub json_pointer: Option<String>,
-    /// Response header carrying the token, e.g. `X-CSRF-Token`.
     pub header: Option<String>,
-    /// Regex with one capture group over the raw body.
     pub regex: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(deny_unknown_fields, default)]
 pub struct CsrfInjectConfig {
-    /// Header to set on the replayed request.
     pub header: Option<String>,
-    /// JSON (or form-encoded) field to set on the replayed request.
     pub field: Option<String>,
 }
 
@@ -301,7 +233,6 @@ pub struct LoginStepConfig {
     pub path: String,
     pub headers: BTreeMap<String, String>,
     pub body: Option<Value>,
-    /// JSON pointer into the response to capture as `capture_name`.
     pub capture_name: Option<String>,
     pub capture_pointer: Option<String>,
 }
@@ -310,25 +241,19 @@ pub struct LoginStepConfig {
 #[serde(deny_unknown_fields, default)]
 pub struct CaptureConfig {
     pub name: String,
-    /// JSON pointer into the last login response.
     pub pointer: String,
-    /// Response header to capture instead of a JSON pointer.
     pub header: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct SandboxConfig {
-    /// Mount the container root filesystem read-only where the target supports
-    /// it. Off by default because many app images write at startup.
     pub readonly_rootfs: bool,
     pub memory_mb: u64,
     pub pids_limit: i64,
     pub cap_drop_all: bool,
     pub no_new_privileges: bool,
-    /// Network mode. Empty keeps Docker's default bridge.
     pub network: Option<String>,
-    /// Size of the writable `/tmp` tmpfs in MiB when the root is read-only.
     pub tmpfs_mb: u64,
 }
 
@@ -346,7 +271,6 @@ impl Default for SandboxConfig {
     }
 }
 
-/// Native ingestion inputs, equivalent to the CLI flags.
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(deny_unknown_fields, default)]
 pub struct IngestConfig {
@@ -356,8 +280,6 @@ pub struct IngestConfig {
     pub sarif: Vec<PathBuf>,
 }
 
-/// External MCP servers. Each one becomes an adapter named `name` that can be
-/// listed in `tools.enabled`; no Rust change is needed to add a tool.
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(deny_unknown_fields, default)]
 pub struct McpConfig {
@@ -370,7 +292,6 @@ pub struct McpServerConfig {
     pub name: String,
     pub command: String,
     pub args: Vec<String>,
-    /// Remote tool to call; empty means the first advertised tool.
     pub tool: Option<String>,
 }
 
@@ -378,9 +299,6 @@ pub struct McpServerConfig {
 #[serde(deny_unknown_fields)]
 pub struct ToolsConfig {
     pub enabled: Vec<String>,
-    /// Role used for discovery crawling. When set, the web adapter replays its
-    /// requests through the role's live session (401 refresh, CSRF) rather
-    /// than stale static headers.
     #[serde(default)]
     pub discovery_role: Option<String>,
 }
@@ -625,7 +543,6 @@ impl EngagementConfig {
     }
 }
 
-/// Read an API key from the environment, failing loudly when absent.
 pub fn llm_api_key() -> Result<String, HarnessError> {
     llm_api_key_from(LLM_KEY_ENV)
 }
