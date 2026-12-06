@@ -1,13 +1,16 @@
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::str::FromStr;
 
 use chrono::{DateTime, Utc};
+use serde::Serialize;
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions, SqliteRow};
 use sqlx::{Row, SqlitePool};
 use thiserror::Error;
 use uuid::Uuid;
 
 use crate::error::HarnessError;
+use crate::orchestrator::route_template;
 use crate::skills::Signals;
 use crate::tool::{UnknownVulnClass, VulnClass};
 
@@ -559,6 +562,119 @@ impl Ledger {
             .collect())
     }
 
+    pub async fn endpoint_coverage(&self) -> Result<CoverageSummary, HarnessError> {
+        let endpoints = self.endpoints().await?;
+        let hypotheses = self.hypotheses().await?;
+        let entries = self.entries().await?;
+        let mut groups: BTreeMap<(String, String, String), CoverageAccum> = BTreeMap::new();
+
+        for endpoint in &endpoints {
+            groups
+                .entry((
+                    coverage_origin(&endpoint.target),
+                    endpoint.method.clone(),
+                    route_template(&endpoint.route),
+                ))
+                .or_default();
+        }
+
+        for hypothesis in &hypotheses {
+            let accum = groups
+                .entry((
+                    coverage_origin(&hypothesis.target),
+                    hypothesis.method.clone(),
+                    route_template(&hypothesis.route),
+                ))
+                .or_default();
+            accum.hypotheses_total += 1;
+            accum
+                .classes
+                .insert(hypothesis.vuln_class.as_str().to_string());
+            match hypothesis.status.as_str() {
+                "confirmed" => {
+                    accum.hypotheses_completed += 1;
+                    accum.hypothesis_confirmed += 1;
+                }
+                "discarded" => accum.hypotheses_completed += 1,
+                _ => accum.has_pending = true,
+            }
+        }
+
+        for entry in &entries {
+            let (method, location) = split_ledger_location(&entry.endpoint_or_target);
+            let accum = groups
+                .entry((
+                    coverage_origin(&location),
+                    method,
+                    route_template(&location),
+                ))
+                .or_default();
+            accum.entries_seen += 1;
+            accum.classes.insert(entry.hypothesis.as_str().to_string());
+            match entry.result {
+                AttemptResult::Confirmed => {
+                    accum.probes_completed += 1;
+                    accum.entry_confirmed += 1;
+                }
+                AttemptResult::Discarded | AttemptResult::Tried => accum.probes_completed += 1,
+                AttemptResult::FoundCandidate => accum.has_pending = true,
+            }
+        }
+
+        let mut rows = Vec::with_capacity(groups.len());
+        for ((target, method, route), accum) in groups {
+            let hypotheses_total = accum.hypotheses_total
+                + if accum.hypotheses_total == 0 {
+                    accum.entries_seen
+                } else {
+                    0
+                };
+            let confirmed_count = accum.entry_confirmed.max(accum.hypothesis_confirmed);
+            let probes_completed = accum.probes_completed;
+            let status = if confirmed_count > 0 {
+                "confirmed"
+            } else if probes_completed == 0 {
+                "discovered"
+            } else if accum.has_pending
+                || probes_completed < hypotheses_total
+                || accum.hypotheses_completed < accum.hypotheses_total
+            {
+                "partial"
+            } else {
+                "tested"
+            };
+            rows.push(EndpointCoverageRow {
+                target,
+                method,
+                route,
+                status: status.to_string(),
+                classes_tested: accum.classes.into_iter().collect(),
+                hypotheses_total,
+                probes_completed,
+                confirmed_count,
+            });
+        }
+
+        let discovered_endpoints = rows.len();
+        let tested_endpoints = rows.iter().filter(|row| row.probes_completed > 0).count();
+        let confirmed_endpoints = rows.iter().filter(|row| row.status == "confirmed").count();
+        let untested_endpoints = discovered_endpoints.saturating_sub(tested_endpoints);
+        let coverage_pct = if discovered_endpoints == 0 {
+            0.0
+        } else {
+            tested_endpoints as f64 * 100.0 / discovered_endpoints as f64
+        };
+
+        Ok(CoverageSummary {
+            discovered_endpoints,
+            tested_endpoints,
+            confirmed_endpoints,
+            untested_endpoints,
+            coverage_pct,
+            endpoints: rows,
+        })
+    }
+
     pub async fn len(&self) -> Result<i64, HarnessError> {
         let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM ledger")
             .fetch_one(&self.pool)
@@ -892,6 +1008,40 @@ pub struct ConfirmedProof {
     pub finding: LedgerEntry,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct EndpointCoverageRow {
+    pub target: String,
+    pub method: String,
+    pub route: String,
+    pub status: String,
+    pub classes_tested: Vec<String>,
+    pub hypotheses_total: usize,
+    pub probes_completed: usize,
+    pub confirmed_count: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct CoverageSummary {
+    pub discovered_endpoints: usize,
+    pub tested_endpoints: usize,
+    pub confirmed_endpoints: usize,
+    pub untested_endpoints: usize,
+    pub coverage_pct: f64,
+    pub endpoints: Vec<EndpointCoverageRow>,
+}
+
+#[derive(Debug, Default)]
+struct CoverageAccum {
+    hypotheses_total: usize,
+    hypotheses_completed: usize,
+    hypothesis_confirmed: usize,
+    entries_seen: usize,
+    probes_completed: usize,
+    entry_confirmed: usize,
+    has_pending: bool,
+    classes: BTreeSet<String>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct AttackSurface {
     pub endpoints: Vec<Endpoint>,
@@ -975,6 +1125,32 @@ impl AttackSurface {
     }
 }
 
+fn coverage_origin(location: &str) -> String {
+    match location.split_once("://") {
+        Some((scheme, rest)) => {
+            let authority = rest.split('/').next().unwrap_or(rest);
+            format!("{scheme}://{authority}")
+        }
+        None => String::new(),
+    }
+}
+
+fn split_ledger_location(location: &str) -> (String, String) {
+    let trimmed = location.trim();
+    if let Some((head, tail)) = trimmed.split_once(char::is_whitespace) {
+        let upper = head.to_ascii_uppercase();
+        if matches!(
+            upper.as_str(),
+            "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD" | "OPTIONS"
+        ) {
+            let tail = tail.trim();
+            let location = tail.split(" {").next().unwrap_or(tail).trim();
+            return (upper, location.to_string());
+        }
+    }
+    ("GET".to_string(), trimmed.to_string())
+}
+
 fn map_retest(row: &SqliteRow) -> Result<RetestRecord, HarnessError> {
     let retest_id: String = row.try_get("retest_id")?;
     let proof_id: String = row.try_get("proof_id")?;
@@ -1026,4 +1202,125 @@ fn map_entry(row: &SqliteRow) -> Result<LedgerEntry, HarnessError> {
             .map_err(|err| HarnessError::CorruptRow(format!("ts '{ts}': {err}")))?
             .with_timezone(&Utc),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hypothesis(route: &str, status: &str, key: &str) -> HypothesisRecord {
+        HypothesisRecord {
+            id: Uuid::new_v4(),
+            dedupe_key: key.to_string(),
+            target: "http://127.0.0.1:3000".to_string(),
+            method: "GET".to_string(),
+            route: route.to_string(),
+            parameter: None,
+            vuln_class: VulnClass::Idor,
+            actor_role: "user_a".to_string(),
+            technique: "swap ids".to_string(),
+            priority: 0.5,
+            status: status.to_string(),
+        }
+    }
+
+    #[tokio::test]
+    async fn empty_ledger_reports_zero_coverage() {
+        let ledger = Ledger::in_memory().await.expect("ledger");
+        let summary = ledger.endpoint_coverage().await.expect("coverage");
+        assert_eq!(summary.discovered_endpoints, 0);
+        assert_eq!(summary.tested_endpoints, 0);
+        assert_eq!(summary.confirmed_endpoints, 0);
+        assert_eq!(summary.untested_endpoints, 0);
+        assert_eq!(summary.coverage_pct, 0.0);
+        assert!(summary.endpoints.is_empty());
+    }
+
+    #[tokio::test]
+    async fn classifies_confirmed_tested_partial_and_discovered_endpoints() {
+        let ledger = Ledger::in_memory().await.expect("ledger");
+        let confirmed = LedgerEntry::new(
+            "http://127.0.0.1:3000/rest/basket/7",
+            VulnClass::Idor,
+            "cross-account basket",
+            "agent-1",
+            AttemptResult::Confirmed,
+            10,
+        );
+        ledger.record(&confirmed).await.expect("confirmed");
+        let tested = LedgerEntry::new(
+            "http://127.0.0.1:3000/api/Products/1",
+            VulnClass::Idor,
+            "public catalog",
+            "agent-1",
+            AttemptResult::Discarded,
+            0,
+        );
+        ledger.record(&tested).await.expect("tested");
+        let partial = LedgerEntry::new(
+            "GET http://127.0.0.1:3000/api/Orders/1",
+            VulnClass::AuthBypass,
+            "order read",
+            "agent-1",
+            AttemptResult::Discarded,
+            0,
+        );
+        ledger.record(&partial).await.expect("partial");
+        ledger
+            .record_hypothesis(&hypothesis("/api/Orders/1", "claimed", "k1"))
+            .await
+            .expect("hypothesis");
+        ledger
+            .record_endpoint(&Endpoint {
+                target: "http://127.0.0.1:3000".to_string(),
+                method: "GET".to_string(),
+                route: "/health".to_string(),
+                parameter: None,
+                technology: None,
+                source: "ingest".to_string(),
+            })
+            .await
+            .expect("endpoint");
+
+        let summary = ledger.endpoint_coverage().await.expect("coverage");
+        assert_eq!(summary.discovered_endpoints, 4);
+        assert_eq!(summary.tested_endpoints, 3);
+        assert_eq!(summary.confirmed_endpoints, 1);
+        assert_eq!(summary.untested_endpoints, 1);
+        assert!((summary.coverage_pct - 75.0).abs() < f64::EPSILON);
+
+        let status = |route: &str| {
+            summary
+                .endpoints
+                .iter()
+                .find(|row| row.route == route)
+                .map(|row| row.status.clone())
+        };
+        assert_eq!(status("/rest/basket/{id}").as_deref(), Some("confirmed"));
+        assert_eq!(status("/api/Products/{id}").as_deref(), Some("tested"));
+        assert_eq!(status("/api/Orders/{id}").as_deref(), Some("partial"));
+        assert_eq!(status("/health").as_deref(), Some("discovered"));
+
+        let basket = summary
+            .endpoints
+            .iter()
+            .find(|row| row.route == "/rest/basket/{id}")
+            .expect("basket row");
+        assert_eq!(basket.method, "GET");
+        assert_eq!(basket.target, "http://127.0.0.1:3000");
+        assert_eq!(basket.confirmed_count, 1);
+        assert_eq!(basket.probes_completed, 1);
+        assert_eq!(basket.hypotheses_total, 1);
+        assert_eq!(basket.classes_tested, vec!["idor".to_string()]);
+
+        let orders = summary
+            .endpoints
+            .iter()
+            .find(|row| row.route == "/api/Orders/{id}")
+            .expect("orders row");
+        assert_eq!(
+            orders.classes_tested,
+            vec!["auth_bypass".to_string(), "idor".to_string()]
+        );
+    }
 }

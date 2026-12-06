@@ -1,4 +1,4 @@
-use harness_core::ledger::{AttemptResult, Ledger, LedgerEntry, ProofRecord};
+use harness_core::ledger::{AttemptResult, Endpoint, Ledger, LedgerEntry, ProofRecord};
 use harness_core::tool::VulnClass;
 
 #[tokio::test]
@@ -74,6 +74,108 @@ async fn serves_the_dashboard_and_summary() {
         .expect("html");
     assert!(page.contains("EventSource"));
     assert!(page.contains("/api/ledger"));
+    assert!(page.contains("Endpoint coverage"));
+    assert!(page.contains("/rest/basket/{id}"));
+    assert!(page.contains("badge confirmed"));
+
+    assert_eq!(summary["coverage"]["discovered_endpoints"], 2);
+    assert_eq!(summary["coverage"]["tested_endpoints"], 2);
+    assert_eq!(summary["coverage"]["confirmed_endpoints"], 1);
+    assert_eq!(summary["coverage"]["untested_endpoints"], 0);
+    assert_eq!(summary["coverage"]["coverage_pct"], 100.0);
+
+    let coverage: serde_json::Value = reqwest::get(format!("{base}/api/coverage"))
+        .await
+        .expect("coverage")
+        .json()
+        .await
+        .expect("json");
+    assert_eq!(coverage["discovered_endpoints"], 2);
+    assert_eq!(coverage["endpoints"][0]["route"], "/api/Products/{id}");
+    assert_eq!(coverage["endpoints"][0]["status"], "tested");
+    assert_eq!(coverage["endpoints"][1]["route"], "/rest/basket/{id}");
+    assert_eq!(coverage["endpoints"][1]["status"], "confirmed");
+    assert_eq!(coverage["endpoints"][1]["confirmed_count"], 1);
+
+    server.abort();
+}
+
+async fn serve(ledger: Ledger) -> (String, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let address = listener.local_addr().expect("addr");
+    let app = harness_api::router(ledger);
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.expect("serve");
+    });
+    (format!("http://{address}"), server)
+}
+
+#[tokio::test]
+async fn empty_ledger_renders_zero_coverage_without_panicking() {
+    let ledger = Ledger::in_memory().await.expect("ledger");
+    let (base, server) = serve(ledger).await;
+
+    let coverage: serde_json::Value = reqwest::get(format!("{base}/api/coverage"))
+        .await
+        .expect("coverage")
+        .json()
+        .await
+        .expect("json");
+    assert_eq!(coverage["discovered_endpoints"], 0);
+    assert_eq!(coverage["tested_endpoints"], 0);
+    assert_eq!(coverage["confirmed_endpoints"], 0);
+    assert_eq!(coverage["untested_endpoints"], 0);
+    assert_eq!(coverage["coverage_pct"], 0.0);
+    assert_eq!(coverage["endpoints"], serde_json::json!([]));
+
+    let summary: serde_json::Value = reqwest::get(format!("{base}/api/summary"))
+        .await
+        .expect("summary")
+        .json()
+        .await
+        .expect("json");
+    assert_eq!(summary["coverage"]["discovered_endpoints"], 0);
+
+    let page = reqwest::get(format!("{base}/"))
+        .await
+        .expect("page")
+        .text()
+        .await
+        .expect("html");
+    assert!(page.contains("no endpoints in the ledger yet"));
+    assert!(!page.contains("{{COVERAGE_CARDS}}"));
+    assert!(!page.contains("{{COVERAGE_ROWS}}"));
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn escapes_routes_rendered_into_the_coverage_table() {
+    let ledger = Ledger::in_memory().await.expect("ledger");
+    ledger
+        .record_endpoint(&Endpoint {
+            target: "http://127.0.0.1:3000".to_string(),
+            method: "GET".to_string(),
+            route: "/items/<script>alert(1)</script>".to_string(),
+            parameter: None,
+            technology: None,
+            source: "ingest".to_string(),
+        })
+        .await
+        .expect("endpoint");
+    let (base, server) = serve(ledger).await;
+
+    let page = reqwest::get(format!("{base}/"))
+        .await
+        .expect("page")
+        .text()
+        .await
+        .expect("html");
+    assert!(page.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+    assert!(!page.contains("<script>alert(1)</script>"));
+    assert!(page.contains("badge discovered"));
 
     server.abort();
 }

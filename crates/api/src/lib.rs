@@ -10,7 +10,7 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
-use harness_core::ledger::{AttemptResult, Ledger, LedgerEntry, ProofRecord};
+use harness_core::ledger::{AttemptResult, CoverageSummary, Ledger, LedgerEntry, ProofRecord};
 use serde_json::{json, Value};
 use tokio_stream::{wrappers::IntervalStream, StreamExt};
 
@@ -23,6 +23,7 @@ pub fn router(ledger: Ledger) -> Router {
     Router::new()
         .route("/", get(index))
         .route("/api/summary", get(summary))
+        .route("/api/coverage", get(coverage))
         .route("/api/ledger", get(entries))
         .route("/api/proofs", get(proofs))
         .route("/events", get(events))
@@ -34,8 +35,15 @@ pub async fn serve(ledger: Ledger, bind: &str) -> std::io::Result<()> {
     axum::serve(listener, router(ledger)).await
 }
 
-async fn index() -> Html<&'static str> {
-    Html(INDEX)
+async fn index(State(state): State<Arc<AppState>>) -> Response {
+    let coverage = match state.ledger.endpoint_coverage().await {
+        Ok(coverage) => coverage,
+        Err(err) => return internal(err.to_string()),
+    };
+    let page = INDEX
+        .replace("{{COVERAGE_CARDS}}", &coverage_cards(&coverage))
+        .replace("{{COVERAGE_ROWS}}", &coverage_rows(&coverage));
+    Html(page).into_response()
 }
 
 async fn summary(State(state): State<Arc<AppState>>) -> Response {
@@ -48,9 +56,22 @@ async fn summary(State(state): State<Arc<AppState>>) -> Response {
         Err(err) => return internal(err.to_string()),
     };
 
+    let coverage = match state.ledger.endpoint_coverage().await {
+        Ok(coverage) => coverage,
+        Err(err) => return internal(err.to_string()),
+    };
+
     let mut payload = metrics(&entries);
     payload["proofs"] = json!(proofs.len());
+    payload["coverage"] = json!(coverage);
     Json(payload).into_response()
+}
+
+async fn coverage(State(state): State<Arc<AppState>>) -> Response {
+    match state.ledger.endpoint_coverage().await {
+        Ok(coverage) => Json(coverage).into_response(),
+        Err(err) => internal(err.to_string()),
+    }
 }
 
 async fn entries(State(state): State<Arc<AppState>>) -> Response {
@@ -159,6 +180,75 @@ fn internal(message: String) -> Response {
     (StatusCode::INTERNAL_SERVER_ERROR, message).into_response()
 }
 
+fn escape(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn coverage_cards(coverage: &CoverageSummary) -> String {
+    let cards = [
+        ("discovered", coverage.discovered_endpoints.to_string()),
+        ("probed", coverage.tested_endpoints.to_string()),
+        ("confirmed", coverage.confirmed_endpoints.to_string()),
+        ("untested", coverage.untested_endpoints.to_string()),
+        ("coverage", format!("{:.0}%", coverage.coverage_pct)),
+    ];
+    cards
+        .iter()
+        .map(|(label, value)| {
+            format!(
+                "<div class=\"card\"><b>{}</b><span>{}</span></div>",
+                escape(value),
+                escape(label)
+            )
+        })
+        .collect()
+}
+
+fn coverage_rows(coverage: &CoverageSummary) -> String {
+    if coverage.endpoints.is_empty() {
+        return "<tr><td colspan=\"6\" class=\"muted\">no endpoints in the ledger yet</td></tr>"
+            .to_string();
+    }
+    coverage
+        .endpoints
+        .iter()
+        .map(|row| {
+            let classes = if row.classes_tested.is_empty() {
+                "-".to_string()
+            } else {
+                row.classes_tested
+                    .iter()
+                    .map(|class| escape(class))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            format!(
+                "<tr><td><code>{}</code></td><td>{}<div class=\"muted\">{}</div></td><td><span class=\"badge {}\">{}</span></td><td>{}</td><td>{} / {}</td><td>{}</td></tr>",
+                escape(&row.method),
+                escape(&row.route),
+                escape(&row.target),
+                escape(&row.status),
+                escape(&row.status),
+                classes,
+                row.probes_completed,
+                row.hypotheses_total,
+                row.confirmed_count
+            )
+        })
+        .collect()
+}
+
 const INDEX: &str = r#"<!doctype html>
 <html lang="en">
 <head>
@@ -179,6 +269,8 @@ const INDEX: &str = r#"<!doctype html>
   th, td { text-align: left; padding: 7px 10px; border-bottom: 1px solid #1f2a35; vertical-align: top; }
   th { color: #8fa8c0; font-weight: 600; font-size: 11px; text-transform: uppercase; letter-spacing: .06em; }
   .confirmed { color: #6ee7a8; } .discarded { color: #f29b9b; } .candidate { color: #f2d479; } .tried { color: #9fb2c6; }
+  .tested { color: #8fc2f2; } .partial { color: #f2d479; } .discovered { color: #9fb2c6; }
+  .badge { display: inline-block; padding: 1px 8px; border-radius: 999px; border: 1px solid currentColor; font-size: 10px; text-transform: uppercase; letter-spacing: .05em; }
   .muted { color: #73879b; }
   .proof { background: #151c24; border: 1px solid #24303d; border-radius: 8px; padding: 10px 12px; margin: 6px 0; }
   code { color: #c7d6e6; }
@@ -188,6 +280,9 @@ const INDEX: &str = r#"<!doctype html>
 <h1>Harness ledger</h1>
 <div class="sub">Live from SQLite. Read-only view; scope stays on the operator's machine.</div>
 <div class="cards" id="cards"></div>
+<h2>Endpoint coverage</h2>
+<div class="cards">{{COVERAGE_CARDS}}</div>
+<table><thead><tr><th>method</th><th>route</th><th>status</th><th>classes tested</th><th>probes</th><th>confirmed</th></tr></thead><tbody>{{COVERAGE_ROWS}}</tbody></table>
 <h2>Ledger</h2>
 <table><thead><tr><th>target</th><th>class</th><th>technique</th><th>result</th><th>tokens</th><th>agent</th></tr></thead><tbody id="ledger"></tbody></table>
 <h2>Proof artifacts</h2><div id="proofs" class="muted">none yet</div>
