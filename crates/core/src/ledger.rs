@@ -78,6 +78,16 @@ const SCHEMA: &[&str] = &[
         ts            TEXT NOT NULL
     )",
     "CREATE INDEX IF NOT EXISTS idx_verdicts_key ON verdicts (dedupe_key)",
+    "CREATE TABLE IF NOT EXISTS retest_records (
+        retest_id    TEXT PRIMARY KEY,
+        proof_id     TEXT NOT NULL,
+        finding_id   TEXT NOT NULL,
+        outcome      TEXT NOT NULL,
+        summary      TEXT NOT NULL,
+        error_detail TEXT,
+        created_at   TEXT NOT NULL
+    )",
+    "CREATE INDEX IF NOT EXISTS idx_retests_proof ON retest_records (proof_id)",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -441,6 +451,114 @@ impl Ledger {
             .collect()
     }
 
+    pub async fn entry(&self, id: Uuid) -> Result<Option<LedgerEntry>, HarnessError> {
+        let row = sqlx::query(
+            "SELECT id, target, vuln_class, technique, agent_id, result, cost_tokens, duration_ms, chain_id, ts
+             FROM ledger WHERE id = ?",
+        )
+        .bind(id.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+        match row {
+            Some(row) => Ok(Some(map_entry(&row)?)),
+            None => Ok(None),
+        }
+    }
+
+    pub async fn proof(&self, id: Uuid) -> Result<Option<ProofRecord>, HarnessError> {
+        Ok(self
+            .proofs()
+            .await?
+            .into_iter()
+            .find(|proof| proof.id == id))
+    }
+
+    pub async fn confirmed_proofs(&self) -> Result<Vec<ConfirmedProof>, HarnessError> {
+        let mut out = Vec::new();
+        for proof in self.proofs().await? {
+            if proof.outcome != AttemptResult::Confirmed {
+                continue;
+            }
+            let Some(finding) = self.entry(proof.ledger_id).await? else {
+                continue;
+            };
+            if finding.result == AttemptResult::Confirmed {
+                out.push(ConfirmedProof { proof, finding });
+            }
+        }
+        Ok(out)
+    }
+
+    pub async fn confirmed_proof(
+        &self,
+        proof_id: Uuid,
+    ) -> Result<Option<ConfirmedProof>, HarnessError> {
+        let Some(proof) = self.proof(proof_id).await? else {
+            return Ok(None);
+        };
+        let Some(finding) = self.entry(proof.ledger_id).await? else {
+            return Ok(None);
+        };
+        if proof.outcome != AttemptResult::Confirmed || finding.result != AttemptResult::Confirmed {
+            return Ok(None);
+        }
+        Ok(Some(ConfirmedProof { proof, finding }))
+    }
+
+    pub async fn proof_for_finding(
+        &self,
+        finding_id: Uuid,
+    ) -> Result<Option<ConfirmedProof>, HarnessError> {
+        let Some(finding) = self.entry(finding_id).await? else {
+            return Ok(None);
+        };
+        for proof in self.proofs().await? {
+            if proof.ledger_id == finding_id && proof.outcome == AttemptResult::Confirmed {
+                return Ok(Some(ConfirmedProof { proof, finding }));
+            }
+        }
+        Ok(None)
+    }
+
+    pub async fn record_retest(&self, record: &RetestRecord) -> Result<(), HarnessError> {
+        sqlx::query(
+            "INSERT INTO retest_records (retest_id, proof_id, finding_id, outcome, summary, error_detail, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(record.retest_id.to_string())
+        .bind(record.proof_id.to_string())
+        .bind(record.finding_id.to_string())
+        .bind(record.outcome.as_str())
+        .bind(&record.summary)
+        .bind(record.error_detail.as_deref())
+        .bind(record.created_at.to_rfc3339())
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn retests(&self) -> Result<Vec<RetestRecord>, HarnessError> {
+        let rows = sqlx::query(
+            "SELECT retest_id, proof_id, finding_id, outcome, summary, error_detail, created_at
+             FROM retest_records ORDER BY created_at ASC, rowid ASC",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(map_retest).collect()
+    }
+
+    pub async fn retests_for_proof(
+        &self,
+        proof_id: Uuid,
+    ) -> Result<Vec<RetestRecord>, HarnessError> {
+        Ok(self
+            .retests()
+            .await?
+            .into_iter()
+            .filter(|record| record.proof_id == proof_id)
+            .collect())
+    }
+
     pub async fn len(&self) -> Result<i64, HarnessError> {
         let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM ledger")
             .fetch_one(&self.pool)
@@ -699,6 +817,81 @@ pub struct VerdictRecord {
     pub evidence: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RetestOutcome {
+    StillVulnerable,
+    Remediated,
+    Error,
+}
+
+impl RetestOutcome {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RetestOutcome::StillVulnerable => "still_vulnerable",
+            RetestOutcome::Remediated => "remediated",
+            RetestOutcome::Error => "error",
+        }
+    }
+}
+
+#[derive(Debug, Error, PartialEq, Eq)]
+#[error("unknown retest outcome: {0}")]
+pub struct UnknownRetestOutcome(pub String);
+
+impl FromStr for RetestOutcome {
+    type Err = UnknownRetestOutcome;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Ok(match value {
+            "still_vulnerable" => RetestOutcome::StillVulnerable,
+            "remediated" => RetestOutcome::Remediated,
+            "error" => RetestOutcome::Error,
+            other => return Err(UnknownRetestOutcome(other.to_string())),
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct RetestRecord {
+    pub retest_id: Uuid,
+    pub proof_id: Uuid,
+    pub finding_id: Uuid,
+    pub outcome: RetestOutcome,
+    pub summary: String,
+    pub error_detail: Option<String>,
+    pub created_at: DateTime<Utc>,
+}
+
+impl RetestRecord {
+    pub fn new(
+        proof_id: Uuid,
+        finding_id: Uuid,
+        outcome: RetestOutcome,
+        summary: impl Into<String>,
+    ) -> Self {
+        Self {
+            retest_id: Uuid::new_v4(),
+            proof_id,
+            finding_id,
+            outcome,
+            summary: summary.into(),
+            error_detail: None,
+            created_at: Utc::now(),
+        }
+    }
+
+    pub fn with_error(mut self, detail: impl Into<String>) -> Self {
+        self.error_detail = Some(detail.into());
+        self
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ConfirmedProof {
+    pub proof: ProofRecord,
+    pub finding: LedgerEntry,
+}
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct AttackSurface {
     pub endpoints: Vec<Endpoint>,
@@ -780,6 +973,34 @@ impl AttackSurface {
         }
         out.chars().take(max_chars).collect()
     }
+}
+
+fn map_retest(row: &SqliteRow) -> Result<RetestRecord, HarnessError> {
+    let retest_id: String = row.try_get("retest_id")?;
+    let proof_id: String = row.try_get("proof_id")?;
+    let finding_id: String = row.try_get("finding_id")?;
+    let outcome: String = row.try_get("outcome")?;
+    let created_at: String = row.try_get("created_at")?;
+
+    Ok(RetestRecord {
+        retest_id: Uuid::parse_str(&retest_id)
+            .map_err(|err| HarnessError::CorruptRow(format!("retest_id '{retest_id}': {err}")))?,
+        proof_id: Uuid::parse_str(&proof_id).map_err(|err| {
+            HarnessError::CorruptRow(format!("retest proof_id '{proof_id}': {err}"))
+        })?,
+        finding_id: Uuid::parse_str(&finding_id).map_err(|err| {
+            HarnessError::CorruptRow(format!("retest finding_id '{finding_id}': {err}"))
+        })?,
+        outcome: RetestOutcome::from_str(&outcome)
+            .map_err(|err: UnknownRetestOutcome| HarnessError::CorruptRow(err.to_string()))?,
+        summary: row.try_get("summary")?,
+        error_detail: row.try_get("error_detail")?,
+        created_at: DateTime::parse_from_rfc3339(&created_at)
+            .map_err(|err| {
+                HarnessError::CorruptRow(format!("retest created_at '{created_at}': {err}"))
+            })?
+            .with_timezone(&Utc),
+    })
 }
 
 fn map_entry(row: &SqliteRow) -> Result<LedgerEntry, HarnessError> {

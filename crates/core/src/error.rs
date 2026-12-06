@@ -27,4 +27,7 @@ pub enum HarnessError {
 
     #[error("llm request failed: {0}")]
     Llm(String),
+
+    #[error("retest gate failed: {0}")]
+    Retest(String),
 }

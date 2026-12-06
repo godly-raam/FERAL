@@ -479,6 +479,12 @@ impl AuthContext {
             );
             resolved.roles.insert(role.name.clone(), role);
         }
+        for (name, role) in &self.roles {
+            resolved
+                .roles
+                .entry(name.clone())
+                .or_insert_with(|| role.clone());
+        }
         resolved.sessions = Arc::new(RwLock::new(sessions));
         Ok(resolved)
     }

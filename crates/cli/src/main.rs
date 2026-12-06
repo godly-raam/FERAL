@@ -1,5 +1,6 @@
 mod benchmark;
 mod report;
+mod retest;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -119,6 +120,19 @@ enum Command {
         #[command(subcommand)]
         command: AuthCommand,
     },
+    Retest {
+        #[arg(long, default_value = "configs/engagement.example.toml")]
+        config: PathBuf,
+        #[arg(long)]
+        state: Option<PathBuf>,
+        #[arg(long)]
+        proof: Option<String>,
+        #[arg(long)]
+        all: bool,
+        #[arg(long)]
+        json: bool,
+        proof_id: Option<String>,
+    },
     /// Run a lab benchmark described by a YAML file, then write its report
     Benchmark {
         #[arg(long = "benchmark")]
@@ -235,6 +249,25 @@ async fn run() -> Result<(), HarnessError> {
                 out.as_deref(),
             ),
         },
+        Command::Retest {
+            config,
+            state,
+            proof,
+            all,
+            json,
+            proof_id,
+        } => {
+            let selected = proof.or(proof_id);
+            let clean =
+                retest::run(&config, state.as_deref(), selected.as_deref(), all, json).await?;
+            if clean {
+                Ok(())
+            } else {
+                Err(HarnessError::Retest(
+                    "one or more proofs still reproduce or errored".to_string(),
+                ))
+            }
+        }
         Command::Benchmark { benchmark, out } => benchmark::run(&benchmark, out.as_deref()).await,
     }
 }
