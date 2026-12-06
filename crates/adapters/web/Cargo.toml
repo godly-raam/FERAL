@@ -9,8 +9,8 @@ description = "Native multi-session HTTP adapter and OpenAPI/HAR/Burp/SARIF inge
 [dependencies]
 async-trait.workspace = true
 base64.workspace = true
+harness-auth = { path = "../../auth" }
 harness-core = { path = "../../core" }
-harness-verify = { path = "../../verify" }
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true

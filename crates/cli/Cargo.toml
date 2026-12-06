@@ -22,6 +22,7 @@ harness-adapters-nuclei = { path = "../adapters/nuclei" }
 harness-adapters-semgrep = { path = "../adapters/semgrep" }
 harness-adapters-web = { path = "../adapters/web" }
 harness-adapters-mcp = { path = "../adapters/mcp" }
+harness-auth = { path = "../auth" }
 harness-core = { path = "../core" }
 harness-verify = { path = "../verify" }
 serde.workspace = true

@@ -64,7 +64,7 @@ impl Candidate {
     pub fn template(&self) -> Result<RequestTemplate, VerifyError> {
         match &self.request {
             Some(template) => Ok(template.clone()),
-            None => RequestTemplate::from_location(&self.location),
+            None => Ok(RequestTemplate::from_location(&self.location)?),
         }
     }
 }

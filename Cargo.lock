@@ -729,8 +729,8 @@ dependencies = [
  "async-trait",
  "axum",
  "base64 0.22.1",
+ "harness-auth",
  "harness-core",
- "harness-verify",
  "reqwest",
  "serde",
  "serde_json",
@@ -752,6 +752,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "harness-auth"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "harness-core",
+ "regex",
+ "reqwest",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "url",
+ "uuid",
+]
+
+[[package]]
 name = "harness-cli"
 version = "0.1.0"
 dependencies = [
@@ -766,6 +781,7 @@ dependencies = [
  "harness-adapters-semgrep",
  "harness-adapters-web",
  "harness-api",
+ "harness-auth",
  "harness-core",
  "harness-verify",
  "serde",
@@ -808,6 +824,7 @@ dependencies = [
  "cfb-mode",
  "futures-util",
  "harness-adapters-semgrep",
+ "harness-auth",
  "harness-core",
  "rand 0.8.8",
  "regex",

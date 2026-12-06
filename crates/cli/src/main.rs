@@ -15,6 +15,7 @@ use harness_adapters_mock::MockTool;
 use harness_adapters_nuclei::NucleiTool;
 use harness_adapters_semgrep::SemgrepTool;
 use harness_adapters_web::{import, HttpTool};
+use harness_auth::{AuthContext, RequestTemplate};
 use harness_core::chain::{ChainReasoner, LlmChainReasoner, RuleChainReasoner};
 use harness_core::config::{self, EngagementConfig, PlannerKind, ProviderKind};
 use harness_core::ledger::{
@@ -33,8 +34,8 @@ use harness_core::skills::SkillSet;
 use harness_core::tool::{Finding, SecurityTool, ToolTask, VulnClass};
 use harness_core::HarnessError;
 use harness_verify::{
-    AuthBypassVerifier, AuthContext, CallbackVerifier, Candidate, CodeExecVerifier,
-    CodeVulnVerifier, IdorVerifier, RequestTemplate, Sandbox, Verdict, VerificationEngine,
+    AuthBypassVerifier, CallbackVerifier, Candidate, CodeExecVerifier, CodeVulnVerifier,
+    IdorVerifier, Sandbox, Verdict, VerificationEngine,
 };
 use tracing_subscriber::EnvFilter;
 
@@ -270,7 +271,7 @@ fn auth_import(
         headers_file: headers.map(Path::to_path_buf),
         ..Default::default()
     };
-    let session = harness_verify::load_role_session(&config)
+    let session = harness_auth::load_role_session(&config)
         .map_err(|err| HarnessError::Config(format!("session import failed: {err}")))?;
     if session.is_empty() {
         return Err(HarnessError::Config(

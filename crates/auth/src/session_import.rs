@@ -4,7 +4,7 @@ use serde_json::Value;
 
 use harness_core::config::RoleConfig;
 
-use crate::error::VerifyError;
+use crate::error::AuthError;
 
 pub const TOKEN_KEYS: [&str; 4] = ["token", "access_token", "id_token", "jwt"];
 
@@ -29,9 +29,9 @@ impl ImportedSession {
     }
 }
 
-fn read_session_file(path: &std::path::Path) -> Result<String, VerifyError> {
+fn read_session_file(path: &std::path::Path) -> Result<String, AuthError> {
     std::fs::read_to_string(path).map_err(|err| {
-        VerifyError::Response(format!(
+        AuthError::Response(format!(
             "cannot read session file {}: {err}",
             path.display()
         ))
@@ -41,9 +41,9 @@ fn read_session_file(path: &std::path::Path) -> Result<String, VerifyError> {
 pub fn parse_playwright_state(
     json: &str,
     token_key: Option<&str>,
-) -> Result<ImportedSession, VerifyError> {
+) -> Result<ImportedSession, AuthError> {
     let document: Value = serde_json::from_str(json).map_err(|err| {
-        VerifyError::Response(format!("playwright storageState is not JSON: {err}"))
+        AuthError::Response(format!("playwright storageState is not JSON: {err}"))
     })?;
     let mut session = ImportedSession::default();
 
@@ -93,14 +93,14 @@ pub fn parse_playwright_state(
     }
 
     if session.is_empty() {
-        return Err(VerifyError::Response(
+        return Err(AuthError::Response(
             "playwright storageState contained no cookies or bearer token".to_string(),
         ));
     }
     Ok(session)
 }
 
-pub fn parse_netscape_cookies(text: &str) -> Result<ImportedSession, VerifyError> {
+pub fn parse_netscape_cookies(text: &str) -> Result<ImportedSession, AuthError> {
     let mut pairs = Vec::new();
     for line in text.lines() {
         let line = line.trim_end_matches('\r');
@@ -122,7 +122,7 @@ pub fn parse_netscape_cookies(text: &str) -> Result<ImportedSession, VerifyError
         }
     }
     if pairs.is_empty() {
-        return Err(VerifyError::Response(
+        return Err(AuthError::Response(
             "cookies.txt contained no cookie rows".to_string(),
         ));
     }
@@ -133,7 +133,7 @@ pub fn parse_netscape_cookies(text: &str) -> Result<ImportedSession, VerifyError
     Ok(session)
 }
 
-pub fn parse_header_block(text: &str) -> Result<ImportedSession, VerifyError> {
+pub fn parse_header_block(text: &str) -> Result<ImportedSession, AuthError> {
     let mut headers = BTreeMap::new();
     for line in text.lines() {
         let line = line.trim_end_matches('\r').trim();
@@ -162,7 +162,7 @@ pub fn parse_header_block(text: &str) -> Result<ImportedSession, VerifyError> {
         headers.insert(name.to_string(), value.to_string());
     }
     if headers.is_empty() {
-        return Err(VerifyError::Response(
+        return Err(AuthError::Response(
             "header block contained no headers".to_string(),
         ));
     }
@@ -172,7 +172,7 @@ pub fn parse_header_block(text: &str) -> Result<ImportedSession, VerifyError> {
     })
 }
 
-pub fn load_role_session(config: &RoleConfig) -> Result<ImportedSession, VerifyError> {
+pub fn load_role_session(config: &RoleConfig) -> Result<ImportedSession, AuthError> {
     let mut session = ImportedSession::default();
     if let Some(path) = &config.playwright_state {
         let text = read_session_file(path)?;

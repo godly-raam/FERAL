@@ -10,7 +10,7 @@ use uuid::Uuid;
 use harness_core::config::{AuthConfig, RoleConfig};
 use harness_core::scope::HostRateLimiter;
 
-use crate::error::VerifyError;
+use crate::error::AuthError;
 use crate::http::{self, Probe};
 pub use crate::session_import::{
     load_role_session, parse_header_block, parse_netscape_cookies, parse_playwright_state,
@@ -39,10 +39,10 @@ impl RequestTemplate {
         }
     }
 
-    pub fn from_location(location: &str) -> Result<Self, VerifyError> {
+    pub fn from_location(location: &str) -> Result<Self, AuthError> {
         let location = location.trim();
         if location.is_empty() {
-            return Err(VerifyError::Response(
+            return Err(AuthError::Response(
                 "candidate location is empty".to_string(),
             ));
         }
@@ -186,13 +186,13 @@ fn sanitize_env(name: &str) -> String {
         .collect()
 }
 
-pub fn path_of(location: &str) -> Result<String, VerifyError> {
+pub fn path_of(location: &str) -> Result<String, AuthError> {
     if location.starts_with('/') {
         return Ok(location.to_string());
     }
 
     let url = url::Url::parse(location).map_err(|err| {
-        VerifyError::Response(format!("candidate location is not a URL or path: {err}"))
+        AuthError::Response(format!("candidate location is not a URL or path: {err}"))
     })?;
     let mut path = url.path().to_string();
     if let Some(query) = url.query() {
@@ -354,7 +354,7 @@ impl Default for AuthContext {
 }
 
 impl AuthContext {
-    pub fn from_config(config: &AuthConfig) -> Result<Self, VerifyError> {
+    pub fn from_config(config: &AuthConfig) -> Result<Self, AuthError> {
         let mut roles = BTreeMap::new();
         let mut sessions = BTreeMap::new();
         let mut regexes = BTreeMap::new();
@@ -456,7 +456,7 @@ impl AuthContext {
         &self,
         client: &reqwest::Client,
         base_url: &str,
-    ) -> Result<Self, VerifyError> {
+    ) -> Result<Self, AuthError> {
         let base = base_url.trim_end_matches('/');
         let mut resolved = Self {
             roles: BTreeMap::new(),
@@ -490,12 +490,12 @@ impl AuthContext {
         template: &RequestTemplate,
         role_name: &str,
         timeout: Duration,
-    ) -> Result<Probe, VerifyError> {
+    ) -> Result<Probe, AuthError> {
         let role = if role_name == ANON {
             Role::anon()
         } else {
             self.live_role(role_name).await.ok_or_else(|| {
-                VerifyError::Response(format!(
+                AuthError::Response(format!(
                     "role '{role_name}' is not configured in verify.auth.roles"
                 ))
             })?
@@ -510,7 +510,7 @@ impl AuthContext {
         template: &RequestTemplate,
         role: &Role,
         timeout: Duration,
-    ) -> Result<Probe, VerifyError> {
+    ) -> Result<Probe, AuthError> {
         let mut session = match self.live_role(&role.name).await {
             Some(live) => live,
             None => role.clone(),
@@ -561,7 +561,7 @@ impl AuthContext {
         base_url: &str,
         template: &RequestTemplate,
         session: &Role,
-    ) -> Result<RequestTemplate, VerifyError> {
+    ) -> Result<RequestTemplate, AuthError> {
         if !template.is_state_changing() {
             return Ok(template.clone());
         }
@@ -581,7 +581,7 @@ impl AuthContext {
         }
         let probe = http::send(client, base_url, &fetch, session, REQUEST_TIMEOUT).await?;
         if !probe.is_success() {
-            return Err(VerifyError::Response(format!(
+            return Err(AuthError::Response(format!(
                 "CSRF token fetch {} returned HTTP {}",
                 fetch.path, probe.status
             )));
@@ -622,7 +622,7 @@ impl AuthContext {
         base_url: &str,
         config: &RoleConfig,
         seen: u64,
-    ) -> Result<(), VerifyError> {
+    ) -> Result<(), AuthError> {
         let mut sessions = self.sessions.write().await;
         if let Some(entry) = sessions.get(&config.name) {
             if entry.generation != seen {
@@ -651,7 +651,7 @@ fn extract_csrf_token(
     probe: &Probe,
     extract: &harness_core::config::CsrfExtractConfig,
     compiled: Option<&Regex>,
-) -> Result<String, VerifyError> {
+) -> Result<String, AuthError> {
     if let Some(pointer) = &extract.json_pointer {
         return probe
             .body
@@ -659,7 +659,7 @@ fn extract_csrf_token(
             .map(scalar)
             .filter(|value| !value.is_empty())
             .ok_or_else(|| {
-                VerifyError::Response(format!(
+                AuthError::Response(format!(
                     "CSRF JSON pointer '{pointer}' is absent from the fetch response"
                 ))
             });
@@ -671,31 +671,31 @@ fn extract_csrf_token(
             .cloned()
             .filter(|value| !value.is_empty())
             .ok_or_else(|| {
-                VerifyError::Response(format!(
+                AuthError::Response(format!(
                     "CSRF header '{header}' is absent from the fetch response"
                 ))
             });
     }
     if let Some(pattern) = &extract.regex {
         let compiled = compiled.ok_or_else(|| {
-            VerifyError::Response(format!("invalid csrf.extract.regex '{pattern}'"))
+            AuthError::Response(format!("invalid csrf.extract.regex '{pattern}'"))
         })?;
         let token = compiled
             .captures(&probe.text)
             .and_then(|captures| captures.get(1).or_else(|| captures.get(0)))
             .map(|matched| matched.as_str().to_string());
         return token.filter(|value| !value.is_empty()).ok_or_else(|| {
-            VerifyError::Response(format!(
+            AuthError::Response(format!(
                 "CSRF regex '{pattern}' did not match the fetch response"
             ))
         });
     }
-    Err(VerifyError::Response(
+    Err(AuthError::Response(
         "csrf.extract needs json_pointer, header or regex".to_string(),
     ))
 }
 
-fn initial_headers(config: &RoleConfig) -> Result<BTreeMap<String, String>, VerifyError> {
+fn initial_headers(config: &RoleConfig) -> Result<BTreeMap<String, String>, AuthError> {
     let mut headers = load_role_session(config)?.headers;
     headers.extend(config.headers.clone());
     Ok(headers)
@@ -706,7 +706,7 @@ async fn login_role(
     base: &str,
     config: &RoleConfig,
     rate: Option<&HostRateLimiter>,
-) -> Result<Role, VerifyError> {
+) -> Result<Role, AuthError> {
     let nonce = Uuid::new_v4().simple().to_string();
     let mut values: BTreeMap<String, String> = BTreeMap::new();
     values.insert("nonce".to_string(), nonce.clone());
@@ -744,7 +744,7 @@ async fn login_role(
             format!("{base}{}", template.path)
         };
         let method = reqwest::Method::from_bytes(template.method.as_bytes()).map_err(|_| {
-            VerifyError::Response(format!("unsupported login method '{}'", template.method))
+            AuthError::Response(format!("unsupported login method '{}'", template.method))
         })?;
         let mut request = client.request(method, &url).timeout(REQUEST_TIMEOUT);
         for (name, value) in &template.headers {
@@ -759,12 +759,12 @@ async fn login_role(
         let response = request
             .send()
             .await
-            .map_err(|err| VerifyError::Response(format!("login request failed: {err}")))?;
+            .map_err(|err| AuthError::Response(format!("login request failed: {err}")))?;
         let status = response.status();
         let headers = response.headers().clone();
         let body: Value = response.json().await.unwrap_or(Value::Null);
         if !status.is_success() || status.is_redirection() {
-            return Err(VerifyError::Response(format!(
+            return Err(AuthError::Response(format!(
                 "login step {} {} for role '{}' returned HTTP {}: {}",
                 template.method,
                 template.path,

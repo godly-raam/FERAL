@@ -4,7 +4,7 @@ use std::time::Duration;
 use serde_json::Value;
 
 use crate::auth::{RequestTemplate, Role, REQUEST_TIMEOUT};
-use crate::error::VerifyError;
+use crate::error::AuthError;
 
 const MAX_BODY_CHARS: usize = 64 * 1024;
 const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
@@ -76,14 +76,14 @@ pub async fn send(
     template: &RequestTemplate,
     role: &Role,
     timeout: Duration,
-) -> Result<Probe, VerifyError> {
+) -> Result<Probe, AuthError> {
     let url = if template.path.starts_with("http://") || template.path.starts_with("https://") {
         template.path.clone()
     } else {
         format!("{}{}", base_url.trim_end_matches('/'), template.path)
     };
     let method = reqwest::Method::from_bytes(template.method.as_bytes()).map_err(|_| {
-        VerifyError::Response(format!("unsupported HTTP method '{}'", template.method))
+        AuthError::Response(format!("unsupported HTTP method '{}'", template.method))
     })?;
 
     let mut request = client.request(method, url).timeout(timeout);
@@ -100,7 +100,7 @@ pub async fn send(
     let response = request
         .send()
         .await
-        .map_err(|err| VerifyError::Response(format!("request failed: {err}")))?;
+        .map_err(|err| AuthError::Response(format!("request failed: {err}")))?;
     let status = response.status().as_u16();
     let location = response
         .headers()
@@ -120,7 +120,7 @@ pub async fn send(
     let raw = response
         .bytes()
         .await
-        .map_err(|err| VerifyError::Response(format!("cannot read response: {err}")))?;
+        .map_err(|err| AuthError::Response(format!("cannot read response: {err}")))?;
     let capped = &raw[..raw.len().min(MAX_BODY_BYTES)];
     let full = String::from_utf8_lossy(capped).to_string();
     let body = serde_json::from_str(&full).unwrap_or(Value::Null);

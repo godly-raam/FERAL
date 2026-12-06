@@ -9,11 +9,11 @@ use std::time::Duration;
 use async_trait::async_trait;
 use serde_json::Value;
 
+use harness_auth::{AuthContext, RequestTemplate};
 use harness_core::scope::HostRateLimiter;
 use harness_core::tool::{
     Finding, SecurityTool, ToolCapabilities, ToolError, ToolMode, ToolOutput, ToolTask, VulnClass,
 };
-use harness_verify::{AuthContext, RequestTemplate};
 
 pub use import::{
     import_file, parse_burp_xml, parse_har, parse_openapi, parse_sarif, ImportedEndpoint,
@@ -308,7 +308,7 @@ mod tests {
         });
         let base = format!("http://{addr}");
 
-        let auth = AuthContext::default().with_role(harness_verify::Role {
+        let auth = AuthContext::default().with_role(harness_auth::Role {
             name: "user_a".to_string(),
             headers: [("Authorization".to_string(), "Bearer good".to_string())]
                 .into_iter()

@@ -36,6 +36,7 @@ impl IdorVerifier {
             crate::auth::REQUEST_TIMEOUT,
         )
         .await
+        .map_err(VerifyError::from)
     }
 }
 

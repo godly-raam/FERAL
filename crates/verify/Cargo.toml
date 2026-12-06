@@ -13,6 +13,7 @@ base64.workspace = true
 cfb-mode.workspace = true
 bollard = "0.22"
 futures-util = "0.3"
+harness-auth = { path = "../auth" }
 harness-core = { path = "../core" }
 rand.workspace = true
 regex.workspace = true

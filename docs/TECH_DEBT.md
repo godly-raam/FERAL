@@ -15,17 +15,6 @@ file, the problem and the fix criteria that closes it.
   the allow can be deleted. Close when `#![allow(dead_code)]` no longer appears
   under `crates/`.
 
-## [DEBT-002] Web adapter depends on the verifier crate
-
-- **File:** `crates/adapters/web/Cargo.toml`, `crates/adapters/web/src/lib.rs`
-- **Problem:** `harness-adapters-web` depends on `harness-verify` to reuse
-  `AuthContext` for discovery (`[tools] discovery_role`). This inverts the
-  intended layering: adapters should not depend on the verification crate.
-- **Fix:** extract `AuthContext`, role configuration and the session/CSRF
-  machinery into a `harness-auth` crate that both the web adapter and the
-  verifier depend on. Close when `crates/adapters/web/Cargo.toml` lists no
-  `harness-verify` dependency and discovery auth still passes its test.
-
 ## [DEBT-003] Interactsh registers per verified candidate
 
 - **File:** `crates/verify/src/callback.rs`

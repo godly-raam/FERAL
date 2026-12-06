@@ -326,7 +326,8 @@ Design rules:
 | path | contents |
 | --- | --- |
 | `crates/core` | config, scope/rate policy, ledger, planner providers, skills, closed loop |
-| `crates/verify` | auth context, request templates, JSON diffing, verifiers, sandbox |
+| `crates/auth` | auth contexts, request templates, HTTP replay probes, session importers |
+| `crates/verify` | JSON diffing, verifiers, sandbox |
 | `crates/adapters` | `web` (native HTTP + OpenAPI/HAR/Burp/SARIF import), `burp`, `nuclei`, `semgrep`, `mcp`, `mock` |
 | `crates/cli` | `harness` binary, reporting (Markdown/JSON/SARIF), benchmark runner |
 | `crates/api` | read-only ledger dashboard |

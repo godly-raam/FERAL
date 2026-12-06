@@ -17,3 +17,11 @@ pub enum VerifyError {
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
 }
+
+impl From<harness_auth::AuthError> for VerifyError {
+    fn from(err: harness_auth::AuthError) -> Self {
+        match err {
+            harness_auth::AuthError::Response(message) => VerifyError::Response(message),
+        }
+    }
+}
