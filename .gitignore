@@ -6,6 +6,10 @@
 !.env.example
 state/
 reports/*.md
+
+# Local AI coding-agent skills
+.agents/
+.claude/
 *.db
 *.db-shm
 *.db-wal

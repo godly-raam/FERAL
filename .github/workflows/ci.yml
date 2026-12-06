@@ -17,6 +17,8 @@ jobs:
         run: cargo fmt --all --check
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Comment ratchet
+        run: scripts/comment-ratchet.sh
       # semgrep_code_vuln.rs runs the real `semgrep` binary (no stub).
       - name: Install semgrep
         run: |
