@@ -89,6 +89,9 @@ receives security fixes; older tags are best-effort.
 
 ## Hardening notes for operators
 
+- Install binaries from the official GitHub Releases only, and check the
+  archive against the published `SHA256SUMS` before running it
+  (`sha256sum -c SHA256SUMS --ignore-missing`, or `shasum -a 256 -c`).
 - Keep engagement configs, imported sessions (`secrets/*.toml`,
   `*.storageState.json`, `cookies.txt`) and the ledger database out of version
   control; `.gitignore` covers the defaults.

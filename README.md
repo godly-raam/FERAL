@@ -358,6 +358,22 @@ API key is needed for CI.
   (RSA-OAEP-SHA256 + AES-256-CFB) and was verified against an encrypting mock
   server, not against a live `oast.pro` instance.
 
+## Verifying release binaries
+
+Tagged releases (`v*`) publish prebuilt archives plus a `SHA256SUMS` manifest
+for each target:
+
+```bash
+curl -fsSLO https://github.com/godly-raam/feral/releases/latest/download/SHA256SUMS
+curl -fsSLO https://github.com/godly-raam/feral/releases/latest/download/feral-v0.1.0-x86_64-unknown-linux-gnu.tar.gz
+sha256sum -c SHA256SUMS --ignore-missing   # macOS: shasum -a 256 -c SHA256SUMS
+tar -xzf feral-v0.1.0-x86_64-unknown-linux-gnu.tar.gz
+./harness --help
+```
+
+Each archive contains the `harness` binary, `README.md`, `LICENSE` and
+`SECURITY.md`. Build from source if a listed archive does not match its digest.
+
 ## License
 
 Apache-2.0. See [LICENSE](LICENSE).
