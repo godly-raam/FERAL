@@ -1,17 +1,5 @@
-//! Code-vulnerability verifier: prove a semgrep hit with a generated
-//! reproduction program that must trigger against the vulnerable source and
-//! stop triggering after the proposed fix is applied.
-//!
-//! Both runs happen in a disposable, networkless container with the source tree
-//! mounted read-only. A proof is only produced when the pair is differential:
-//! vulnerable run observes the effect, fixed run does not.
-//!
-//! The reproduction recipe (which symbol to drive, with which payload) comes
-//! from `<code_root>/.harness/probes.json`, authored by the tester for the rules
-//! in use. Without a recipe the row is left for a human: it is neither confirmed
-//! nor discarded.
-
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
@@ -23,20 +11,25 @@ use crate::engine::{Candidate, TargetContext, Verifier};
 use crate::error::VerifyError;
 use crate::proof::{ProofArtifact, ProofKind, Verdict};
 
-/// Same separator the semgrep adapter writes into a finding location.
 const RULE_MARKER: &str = "#semgrep:";
 const RUN_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_TAIL: usize = 240;
-/// Exit code the generated reproduction uses for "flaw not observed".
 const MARKER_ABSENT: i32 = 3;
 const MARKER_PRESENT: i32 = 0;
-/// Shortest literal that still counts as a leaked credential.
 const SECRET_LENGTH: usize = 16;
+const SKIP_DIRS: [&str; 6] = [
+    ".git",
+    "target",
+    "node_modules",
+    ".venv",
+    "__pycache__",
+    "state",
+];
+static SCRATCH_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone)]
 pub struct CodeVulnVerifier {
     image: String,
-    /// Host directory holding the analysed source tree.
     root: PathBuf,
     timeout: Duration,
 }
@@ -55,8 +48,6 @@ impl CodeVulnVerifier {
         self
     }
 
-    /// `docker run` vector for one reproduction pass. Network off, memory and
-    /// pids bounded, source mounted read-only.
     fn command(&self, dir: &Path) -> Vec<String> {
         vec![
             "run".to_string(),
@@ -108,7 +99,6 @@ struct RunOutput {
 }
 
 impl RunOutput {
-    /// One-line tail of both streams, for the discarded reason.
     fn tail(&self) -> String {
         let text = format!("{} {}", self.stdout.trim(), self.stderr.trim());
         let compact = text.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -134,13 +124,10 @@ impl Verifier for CodeVulnVerifier {
         true
     }
 
-    /// The reproduction carries its own runtime; no target container is started.
     fn needs_target(&self) -> bool {
         false
     }
 
-    /// Only semgrep candidates carry the rule marker, so no other class verifier
-    /// can be shadowed by this one.
     fn applies(&self, candidate: &Candidate) -> bool {
         candidate.location.contains(RULE_MARKER)
     }
@@ -190,8 +177,6 @@ impl Verifier for CodeVulnVerifier {
             ))));
         }
 
-        // A trigger alone is not a proof: the same program has to stop firing
-        // once the proposed fix is in place.
         let Some((find, replace)) = fix else {
             return Ok(Some(Verdict::discarded(format!(
                 "flaw reproduced (exit {}) but the rule supplies no proposed fix, so no differential proof exists",
@@ -209,7 +194,6 @@ impl Verifier for CodeVulnVerifier {
             ))));
         }
 
-        // The proof must not echo a credential: the recipe's literal is masked.
         let evidence = redact_literals(&format!(
             "semgrep rule '{rule}' at {}:{line} reproduced in an isolated container: generated /work/harness_repro.py exited {} with MARKER_PRESENT; after applying `{find}` -> `{replace}` the same reproduction exited {} with MARKER_ABSENT",
             relative.display(),
@@ -255,7 +239,6 @@ impl CodeVulnVerifier {
     }
 }
 
-/// `<path>:<line>#semgrep:<rule>` -> (path, line, rule).
 fn split_location(location: &str) -> Option<(String, u32, &str)> {
     let (file_line, rule) = location.split_once(RULE_MARKER)?;
     let (path, line) = file_line.rsplit_once(':')?;
@@ -282,8 +265,6 @@ fn probe_spec(root: &Path, rule: &str) -> Result<Option<Value>, VerifyError> {
     if let Some(spec) = probes.get(rule) {
         return Ok(Some(spec.clone()));
     }
-    // semgrep prefixes a rule id with the config namespace (for example
-    // `rules.harness.python...`), so accept a suffix match.
     Ok(probes
         .iter()
         .find(|(key, _)| rule.ends_with(key.as_str()) || key.ends_with(rule))
@@ -305,8 +286,6 @@ fn string_field(spec: &Value, key: &str) -> Result<String, VerifyError> {
         .ok_or_else(|| VerifyError::Response(format!("reproduction recipe is missing '{key}'")))
 }
 
-/// Build the program the container runs. It is a plain script, not a test
-/// framework: exit 0 means the flaw was observed, exit 3 means it was not.
 fn reproduction_script(relative: &Path, spec: &Value) -> Result<String, VerifyError> {
     let kind = string_field(spec, "kind")?;
     let loader = format!(
@@ -379,7 +358,6 @@ fn marker_line(script: &str) -> String {
         .unwrap_or_else(|| "constant literal length check".to_string())
 }
 
-/// Python accepts a JSON string literal, which keeps the payload escaped.
 fn json_literal(value: &str) -> String {
     serde_json::to_string(value).unwrap_or_else(|_| "\"\"".to_string())
 }
@@ -403,8 +381,6 @@ fn apply_fix(file: &Path, find: &str, replace: &str) -> Result<(), VerifyError> 
     })
 }
 
-/// Mask long quoted literals so a proof never echoes a real credential. Short
-/// strings and free-form code (spaces, punctuation) are left intact.
 fn redact_literals(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars();
@@ -450,7 +426,11 @@ fn scratch_dir() -> PathBuf {
         .duration_since(UNIX_EPOCH)
         .map(|elapsed| elapsed.as_nanos())
         .unwrap_or(0);
-    std::env::temp_dir().join(format!("harness-code-{}-{unique}", std::process::id()))
+    let sequence = SCRATCH_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    std::env::temp_dir().join(format!(
+        "harness-code-{}-{unique}-{sequence}",
+        std::process::id()
+    ))
 }
 
 fn copy_tree(src: &Path, dst: &Path) -> std::io::Result<()> {
@@ -458,7 +438,10 @@ fn copy_tree(src: &Path, dst: &Path) -> std::io::Result<()> {
     for entry in std::fs::read_dir(src)? {
         let entry = entry?;
         let name = entry.file_name();
-        if name == ".git" {
+        if SKIP_DIRS
+            .iter()
+            .any(|skipped| name == std::ffi::OsStr::new(skipped))
+        {
             continue;
         }
         let from = entry.path();
@@ -473,7 +456,6 @@ fn copy_tree(src: &Path, dst: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Removes the scratch tree on every exit path, including `?`.
 struct TempTree(PathBuf);
 
 impl Drop for TempTree {
@@ -559,7 +541,6 @@ mod tests {
         let redacted = redact_literals(text);
         assert!(!redacted.contains("sk_live"));
         assert!(redacted.contains("API_TOKEN = \"***\""));
-        // A short value and a free-form payload are not credentials.
         assert_eq!(redact_literals(r#"shell="true""#), r#"shell="true""#);
         assert_eq!(
             redact_literals(r#"payload="printf x > /tmp/m""#),

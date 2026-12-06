@@ -1,11 +1,3 @@
-//! Burp adapter for the Community-edition workflow: Burp has no active scanner
-//! without Professional, so this adapter reads proxy history from a loopback
-//! REST bridge (reburp, `127.0.0.1:9090`) and reports what Burp observed for the
-//! target host. It never drives Burp's UI and never scans.
-//!
-//! The bridge is unauthenticated but bound to loopback; the base URL is
-//! overridable with `HARNESS_BURP_URL` and must stay a loopback address.
-
 #![forbid(unsafe_code)]
 
 use std::time::Duration;
@@ -100,7 +92,6 @@ impl SecurityTool for BurpTool {
 
     fn capabilities(&self) -> ToolCapabilities {
         ToolCapabilities {
-            // Reading Burp's own history is observation, never attack traffic.
             categories: vec![VulnClass::Recon],
             mode: ToolMode::Passive,
         }
@@ -114,8 +105,6 @@ impl SecurityTool for BurpTool {
     }
 }
 
-/// Convert reburp `ProxyEntryDto` entries into recon findings for one host.
-/// Entries from other hosts are dropped even if the bridge ignored the filter.
 fn parse_history(payload: &Value, host: &str, limit: usize) -> Result<Vec<Finding>, ToolError> {
     let entries = payload
         .as_array()

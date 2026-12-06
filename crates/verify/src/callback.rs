@@ -1,15 +1,3 @@
-//! Out-of-band callback verifier.
-//!
-//! The verifier mints a per-run token and replays the candidate request
-//! template with that token substituted wherever the template (or a
-//! URL-shaped parameter) says `{callback}`. It only confirms when the target
-//! itself fetches that exact token, and a control token that was never sent is
-//! never requested.
-//!
-//! Two providers implement the same [`OastProvider`] seam: a local loopback
-//! listener (offline / Docker targets) and an external `interactsh` server
-//! (real-world targets that cannot reach the verifier host).
-
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -42,7 +30,6 @@ const CALLBACK_TIMEOUT: Duration = Duration::from_secs(10);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 const URL_PARAMETER_HINTS: [&str; 6] = ["url", "uri", "link", "target", "image", "callback"];
 
-/// 1x1 transparent PNG, so image-fetching sinks treat the response as an image.
 const PNG: &[u8] = &[
     0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
     0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4,
@@ -51,18 +38,14 @@ const PNG: &[u8] = &[
     0x42, 0x60, 0x82,
 ];
 
-/// One allocated correlation probe: the URL planted in the target plus the
-/// nonce its interaction must carry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OastProbe {
     pub id: String,
     pub url: String,
     pub nonce: String,
-    /// A token that is never sent; any traffic carrying it is a false positive.
     pub control: String,
 }
 
-/// One observed out-of-band interaction.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OastInteraction {
     pub protocol: String,
@@ -70,25 +53,20 @@ pub struct OastInteraction {
     pub request: String,
 }
 
-/// Pluggable out-of-band infrastructure.
 #[async_trait]
 pub trait OastProvider: Send + Sync {
-    /// Mint a callback URL whose interactions can be attributed to this probe.
     async fn allocate_probe(&self, label: &str) -> Result<OastProbe, VerifyError>;
 
-    /// Wait up to `timeout` for the first interaction carrying the probe nonce.
     async fn poll(
         &self,
         probe: &OastProbe,
         timeout: Duration,
     ) -> Result<Option<OastInteraction>, VerifyError>;
 
-    /// Whether the never-sent control token was requested (a false positive).
     async fn control_seen(&self, _probe: &OastProbe) -> bool {
         false
     }
 
-    /// Release the provider's server-side session, where one exists.
     async fn close(&self) -> Result<(), VerifyError> {
         Ok(())
     }
@@ -102,8 +80,6 @@ pub(crate) struct Hit {
     pub(crate) user_agent: String,
 }
 
-/// Shared with the code-execution verifier, which needs the same per-run
-/// listener to prove an injected command really ran inside the target.
 pub(crate) struct CallbackListener {
     hits: Arc<Mutex<Vec<Hit>>>,
     pub(crate) port: u16,
@@ -112,8 +88,6 @@ pub(crate) struct CallbackListener {
 
 impl CallbackListener {
     pub(crate) async fn start() -> Result<Self, VerifyError> {
-        // Bind all interfaces so the Docker bridge can reach the host. The port
-        // is random and the token is per-run, so the listener is short-lived.
         let listener = TcpListener::bind("0.0.0.0:0").await?;
         let port = listener.local_addr()?.port();
         let hits = Arc::new(Mutex::new(Vec::new()));
@@ -207,7 +181,6 @@ impl Drop for CallbackListener {
     }
 }
 
-/// Local HTTP listener: the default provider for offline and Docker targets.
 pub struct LoopbackOastProvider {
     listener: CallbackListener,
     host: String,
@@ -269,19 +242,13 @@ impl std::fmt::Debug for LoopbackOastProvider {
     }
 }
 
-/// External `interactsh` provider (projectdiscovery/interactsh).
-///
-/// Registration publishes an ephemeral RSA-2048 public key and a correlation
-/// id; minted probes are `https://<nonce>.<correlation>.<server host>`. Polled
-/// interactions arrive in the upstream hybrid envelope: a base64 AES-256 key
-/// wrapped with RSA-OAEP-SHA256 (`aes_key`), and base64 `data` items that are
-/// `16-byte IV || AES-256-CFB ciphertext` of the interaction JSON.
 pub struct InteractshProvider {
     client: reqwest::Client,
     server: String,
     host: String,
     correlation: String,
     secret: String,
+    token: Option<String>,
     private_key: RsaPrivateKey,
 }
 
@@ -296,7 +263,6 @@ impl std::fmt::Debug for InteractshProvider {
 }
 
 impl InteractshProvider {
-    /// Generate a keypair and register a correlation session with the server.
     pub async fn connect(config: &OastConfig) -> Result<Self, VerifyError> {
         let server_url = config.server_url.clone().ok_or_else(|| {
             VerifyError::Response(
@@ -332,7 +298,10 @@ impl InteractshProvider {
         let public_key = BASE64.encode(pem);
         let correlation = correlation_id();
         let secret = Uuid::new_v4().to_string();
-        let client = http::client();
+        let client = reqwest::Client::builder()
+            .timeout(REQUEST_TIMEOUT)
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
 
         let mut request = client
             .post(format!("{server}/register"))
@@ -362,6 +331,7 @@ impl InteractshProvider {
             host,
             correlation,
             secret,
+            token: config.token.clone().filter(|token| !token.is_empty()),
             private_key,
         })
     }
@@ -370,7 +340,6 @@ impl InteractshProvider {
         &self.secret
     }
 
-    /// Unwrap the polled AES-256 key with the registration private key.
     fn aes_key(&self, body: &Value) -> Option<Vec<u8>> {
         let encoded = body
             .get("aes_key")
@@ -384,8 +353,6 @@ impl InteractshProvider {
         (key.len() == 32).then_some(key)
     }
 
-    /// Decode one `data` item: a hybrid-encrypted string, a plaintext JSON
-    /// string, or a plain object from a lightweight mock server.
     fn decode_entry(
         &self,
         entry: &Value,
@@ -412,7 +379,6 @@ impl InteractshProvider {
     }
 }
 
-/// `16-byte IV || AES-256-CFB ciphertext` -> interaction JSON.
 fn decrypt_item(payload: &str, key: &[u8]) -> Option<Value> {
     let mut raw = BASE64.decode(payload).ok()?;
     if raw.len() <= 16 {
@@ -424,7 +390,6 @@ fn decrypt_item(payload: &str, key: &[u8]) -> Option<Value> {
     serde_json::from_slice(ciphertext).ok()
 }
 
-/// 20 lowercase alphanumeric characters, as interactsh expects.
 fn correlation_id() -> String {
     const CHARSET: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789";
     let mut bytes = [0u8; 20];
@@ -462,11 +427,15 @@ impl OastProvider for InteractshProvider {
     ) -> Result<Option<OastInteraction>, VerifyError> {
         let deadline = Instant::now() + timeout;
         loop {
-            let response = self
+            let mut poll = self
                 .client
                 .get(format!("{}/poll", self.server))
                 .query(&[("id", self.correlation.as_str()), ("secret", self.secret())])
-                .timeout(REQUEST_TIMEOUT)
+                .timeout(REQUEST_TIMEOUT);
+            if let Some(token) = &self.token {
+                poll = poll.header("Authorization", token);
+            }
+            let response = poll
                 .send()
                 .await
                 .map_err(|err| VerifyError::Response(format!("interactsh poll failed: {err}")))?;
@@ -495,14 +464,18 @@ impl OastProvider for InteractshProvider {
     }
 
     async fn close(&self) -> Result<(), VerifyError> {
-        let response = self
+        let mut deregister = self
             .client
             .post(format!("{}/deregister", self.server))
             .timeout(REQUEST_TIMEOUT)
             .json(&json!({
                 "correlation-id": self.correlation,
                 "secret-key": self.secret,
-            }))
+            }));
+        if let Some(token) = &self.token {
+            deregister = deregister.header("Authorization", token);
+        }
+        let response = deregister
             .send()
             .await
             .map_err(|err| VerifyError::Response(format!("interactsh deregister failed: {err}")))?;
@@ -516,7 +489,6 @@ impl OastProvider for InteractshProvider {
     }
 }
 
-/// Find the interaction whose `full-id` carries `nonce`.
 fn interaction_from_value(entry: &Value, nonce: &str) -> Option<OastInteraction> {
     let full_id = entry
         .get("full-id")
@@ -575,14 +547,11 @@ impl CallbackVerifier {
         self
     }
 
-    /// Use an external OAST provider instead of the loopback listener.
     pub fn with_oast(mut self, oast: OastConfig) -> Self {
         self.oast = Some(oast);
         self
     }
 
-    /// Templates that name the callback explicitly, plus a generic pass that
-    /// swaps every URL-shaped parameter for the callback URL.
     fn probes(template: &RequestTemplate, callback: &str) -> Vec<RequestTemplate> {
         let mut values = std::collections::BTreeMap::new();
         values.insert("callback".to_string(), callback.to_string());
@@ -691,9 +660,6 @@ impl CallbackVerifier {
             }
         }
 
-        // Some sinks only parse multipart bodies. Retry the templated body as
-        // a form before giving up; the field names come from the candidate,
-        // never from a hardcoded target schema.
         if interaction.is_none() {
             if let Some(Value::Object(body)) = &template
                 .render(
@@ -764,7 +730,7 @@ impl CallbackVerifier {
                 .into_iter()
                 .collect(),
         );
-        let curl = curl.to_curl(target.base_url());
+        let curl = curl.with_role_headers(&role).to_curl(target.base_url());
         let proof = ProofArtifact::new(
             ProofKind::Callback,
             format!(
@@ -804,8 +770,6 @@ impl Verifier for CallbackVerifier {
     ) -> Result<Option<Verdict>, VerifyError> {
         let provider = self.provider(target).await?;
         let result = self.replay(provider.as_ref(), target, candidate).await;
-        // Drop the server-side correlation session even on failure, so
-        // self-hosted servers do not accumulate orphaned registrations.
         if let Err(err) = provider.close().await {
             tracing::warn!(%err, "OAST deregistration failed");
         }
@@ -874,7 +838,6 @@ mod tests {
         struct Mock {
             correlation: Mutex<String>,
             public_key: Mutex<Option<RsaPublicKey>>,
-            // Plaintext interaction records the mock encrypts on /poll.
             interactions: Mutex<Vec<Value>>,
             deregistered: Mutex<u32>,
         }
@@ -926,7 +889,6 @@ mod tests {
                 .clone()
                 .expect("registered public key");
 
-            // Upstream envelope: random AES-256 key, 16-byte IV per item.
             let mut aes_key = [0u8; 32];
             OsRng.fill_bytes(&mut aes_key);
             let mut encrypted = Vec::new();
@@ -989,14 +951,12 @@ mod tests {
         assert!(probe.url.contains(&probe.nonce));
         assert!(probe.url.ends_with(&format!(".{}", "127.0.0.1")));
 
-        // No interaction yet: the poll times out cleanly instead of hanging.
         assert!(provider
             .poll(&probe, Duration::from_millis(200))
             .await
             .expect("poll")
             .is_none());
 
-        // An interaction for another nonce decrypts but must not match.
         mock.interactions.lock().unwrap().push(json!({
             "full-id": "someone-else",
             "protocol": "dns",
@@ -1008,7 +968,6 @@ mod tests {
             .expect("poll")
             .is_none());
 
-        // A matching interaction survives the hybrid envelope intact.
         mock.interactions.lock().unwrap().push(json!({
             "full-id": format!("{}.{}", probe.nonce, correlation),
             "unique-id": probe.nonce,
@@ -1025,7 +984,6 @@ mod tests {
         assert_eq!(interaction.remote_address, "203.0.113.7");
         assert!(interaction.request.contains(&probe.nonce));
 
-        // Plaintext fallbacks still parse for lightweight mock servers.
         let plain = json!({"full-id": probe.nonce, "protocol": "dns"}).to_string();
         assert!(provider
             .decode_entry(&Value::String(plain), None, &probe.nonce)

@@ -37,8 +37,6 @@ async fn confirms_command_execution_on_the_vulnerable_route_and_discards_the_san
     let verifier = CodeExecVerifier::new();
     let context = target.context();
 
-    // Positive: /run passes the parameter to a shell, so the injected payload
-    // fires an out-of-band callback from inside the container.
     let positive = candidate(
         "/run?cmd=localhost",
         "append a shell command to the ping parameter",
@@ -58,8 +56,6 @@ async fn confirms_command_execution_on_the_vulnerable_route_and_discards_the_san
         Verdict::Discarded { reason } => panic!("expected confirmation, got: {reason}"),
     }
 
-    // Negative: the sanitised equivalent drops the parameter, so no callback
-    // can arrive even though the request succeeds.
     let negative = candidate(
         "/safe?cmd=localhost",
         "scanner flagged a sanitised command wrapper",

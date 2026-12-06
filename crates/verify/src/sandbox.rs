@@ -1,6 +1,3 @@
-//! Docker sandbox: every verification gets a fresh target container, published
-//! only on loopback with a random host port, removed when verification ends.
-
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -43,14 +40,11 @@ impl Sandbox {
         })
     }
 
-    /// Apply resource, capability and filesystem limits to every ephemeral
-    /// verification container.
     pub fn with_hardening(mut self, hardening: SandboxConfig) -> Self {
         self.hardening = hardening;
         self
     }
 
-    /// Start one disposable target and wait until it answers HTTP.
     pub async fn spawn(&self) -> Result<SandboxedTarget, VerifyError> {
         let name = format!(
             "harness-verify-{}-{}",
@@ -64,7 +58,6 @@ impl Sandbox {
             container_port.clone(),
             Some(vec![PortBinding {
                 host_ip: Some("127.0.0.1".to_string()),
-                // Empty host port lets Docker pick a free loopback port.
                 host_port: Some(String::new()),
             }]),
         );
@@ -82,8 +75,6 @@ impl Sandbox {
             host_config: Some(HostConfig {
                 port_bindings: Some(bindings),
                 auto_remove: Some(true),
-                // Ephemeral, resource-capped and unprivileged: verification
-                // probes are untrusted by definition.
                 memory: Some((self.hardening.memory_mb as i64).saturating_mul(1024 * 1024)),
                 pids_limit: Some(self.hardening.pids_limit),
                 cap_drop: self.hardening.cap_drop_all.then(|| vec!["ALL".to_string()]),
@@ -103,8 +94,6 @@ impl Sandbox {
             platform: String::new(),
         };
 
-        // A fresh clone has no local lab images yet: pull on demand instead of
-        // panicking with a 404 from the daemon.
         let mut created = self
             .docker
             .create_container(Some(options.clone()), config.clone())
@@ -167,8 +156,6 @@ impl Sandbox {
 
         let base_url = format!("http://127.0.0.1:{host_port}");
         if let Err(err) = wait_until_ready(&base_url, self.startup_timeout).await {
-            // The target never became usable: remove it here, because no
-            // SandboxedTarget exists yet to own the cleanup.
             let _ = self
                 .docker
                 .remove_container(
@@ -191,8 +178,6 @@ impl Sandbox {
         })
     }
 
-    /// Pull `self.image`, draining the progress stream so the pull completes
-    /// before the caller retries `create_container`.
     async fn pull_image(&self) -> Result<(), VerifyError> {
         let options = CreateImageOptions {
             from_image: Some(self.image.clone()),
@@ -238,7 +223,6 @@ impl SandboxedTarget {
         &self.id
     }
 
-    /// Force-remove the container. Cleanup failures are logged, not fatal.
     pub async fn stop(mut self) -> Result<(), VerifyError> {
         self.stopped = true;
         if let Err(err) = self
@@ -282,7 +266,10 @@ impl Drop for SandboxedTarget {
 }
 
 async fn wait_until_ready(base_url: &str, timeout: Duration) -> Result<(), VerifyError> {
-    let client = reqwest::Client::new();
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new());
     let deadline = Instant::now() + timeout;
 
     loop {

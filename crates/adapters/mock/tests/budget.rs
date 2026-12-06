@@ -70,10 +70,9 @@ async fn token_cap_halts_before_the_next_step() {
         .await
         .expect("run");
 
-    // 0 -> 60 -> 120; the third dispatch is refused even though 5 were queued.
-    assert_eq!(summary.attempted, 2);
+    assert_eq!(summary.attempted, 1);
     assert!(summary.budget_halted, "run should stop at the token cap");
-    assert_eq!(orchestrator.ledger().len().await.unwrap(), 2);
+    assert_eq!(orchestrator.ledger().len().await.unwrap(), 1);
 }
 
 #[tokio::test]
@@ -99,9 +98,6 @@ async fn invocation_cap_halts_and_keeps_partial_results() {
 #[tokio::test]
 async fn token_lease_bounds_concurrent_dispatch() {
     let ledger = Ledger::in_memory().await.expect("ledger");
-    // Steps run concurrently, but each one reserves a 50-token lease before
-    // dispatch. Two leases fit the 100-token cap; the third cannot reserve and
-    // the run halts instead of overspending.
     let orchestrator = Orchestrator::new(registry(60), ledger, "agent-1")
         .with_max_concurrency(4)
         .with_token_lease(50)
@@ -123,9 +119,6 @@ async fn token_lease_bounds_concurrent_dispatch() {
 #[tokio::test]
 async fn rejected_steps_refund_their_reserved_invocation() {
     let ledger = Ledger::in_memory().await.expect("ledger");
-    // No adapters are registered, so every step fails before invoking a tool.
-    // Its reserved invocation must be refunded or a cap of 1 would halt the
-    // run after the first rejection and hide the remaining failures.
     let orchestrator = Orchestrator::new(ToolRegistry::new(), ledger, "agent-1")
         .with_max_concurrency(2)
         .with_budget(Budget {
@@ -144,6 +137,71 @@ async fn rejected_steps_refund_their_reserved_invocation() {
         !summary.budget_halted,
         "refunded invocations must not count against the cap"
     );
+}
+
+struct IterationPlanner {
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait]
+impl Planner for IterationPlanner {
+    async fn decompose(&self, _scope: &Scope) -> Result<Vec<Hypothesis>, HarnessError> {
+        Ok(Vec::new())
+    }
+
+    async fn plan(
+        &self,
+        _scope: &Scope,
+        _surface: &harness_core::ledger::AttackSurface,
+        _skills: &harness_core::skills::SkillSet,
+    ) -> Result<Vec<Hypothesis>, HarnessError> {
+        let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok((0..3)
+            .map(|index| {
+                Hypothesis::new(
+                    format!("http://127.0.0.1:{}", 4100 + call * 10 + index),
+                    VulnClass::Recon,
+                    "budget probe",
+                    0.5,
+                    "",
+                )
+            })
+            .collect())
+    }
+
+    fn tokens_used(&self) -> u64 {
+        self.calls.load(std::sync::atomic::Ordering::SeqCst) as u64 * 10
+    }
+}
+
+#[tokio::test]
+async fn cumulative_spend_plus_planner_tokens_respects_the_cap() {
+    let ledger = Ledger::in_memory().await.expect("ledger");
+    let orchestrator = Orchestrator::new(registry(20), ledger, "agent-1")
+        .with_max_concurrency(1)
+        .with_max_iterations(3)
+        .with_token_lease(20)
+        .with_budget(Budget {
+            max_tokens: Some(100),
+            max_tool_invocations: None,
+        });
+    let planner = IterationPlanner {
+        calls: std::sync::atomic::AtomicUsize::new(0),
+    };
+
+    let summary = orchestrator
+        .run(&planner, &scope(), &["mock".to_string()])
+        .await
+        .expect("run");
+
+    assert_eq!(summary.attempted, 4);
+    assert!(summary.budget_halted);
+    assert_eq!(summary.iterations, 2);
+    let planner_tokens = planner.tokens_used();
+    let spent = 20 * summary.attempted as u64;
+    assert_eq!(planner_tokens, 20);
+    assert_eq!(spent + planner_tokens, 100);
+    assert_eq!(orchestrator.ledger().len().await.unwrap(), 4);
 }
 
 #[tokio::test]

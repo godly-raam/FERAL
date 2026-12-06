@@ -23,7 +23,6 @@ impl Planner for FixedPlanner {
     }
 }
 
-/// A passive tool that records how many invocations overlap in time.
 struct SlowTool {
     name: String,
     delay: Duration,
@@ -89,8 +88,6 @@ async fn five_plus_hypotheses_run_concurrently_without_duplicate_rows() {
     )
     .with_max_concurrency(8);
 
-    // Six distinct (target, class) pairs, the same pair twice, and one extra
-    // pair that only exists through the duplicate target/class.
     let mut hypotheses = Vec::new();
     for target in TARGETS {
         for class in CLASSES {

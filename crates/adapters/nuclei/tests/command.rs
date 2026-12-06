@@ -28,8 +28,6 @@ async fn runs_the_binary_and_parses_its_jsonl() {
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("chmod");
 
     let tool = NucleiTool::new().with_binary(&script);
-    // ETXTBSY is a transient Linux race when a freshly written script is
-    // exec'd from a multi-threaded test process; retry instead of flaking.
     let mut attempt = 0;
     let output = loop {
         match tool

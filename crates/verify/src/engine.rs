@@ -1,5 +1,3 @@
-//! Verification engine: one fresh sandbox per candidate, dispatched by class.
-
 use async_trait::async_trait;
 
 use harness_core::tool::VulnClass;
@@ -10,7 +8,6 @@ use crate::http;
 use crate::proof::Verdict;
 use crate::sandbox::Sandbox;
 
-/// Where the isolated target is reachable and how it can reach this verifier.
 #[derive(Debug, Clone)]
 pub struct TargetContext {
     base_url: String,
@@ -40,14 +37,10 @@ impl TargetContext {
         &self.auth
     }
 
-    /// Host the sandboxed target uses to reach the verifier: the Docker bridge
-    /// gateway, or loopback when the target shares the host network.
     pub fn callback_host(&self) -> &str {
         self.gateway.as_deref().unwrap_or("127.0.0.1")
     }
 
-    /// Resolve every configured login flow against this target. Roles are
-    /// created inside the disposable instance and die with it.
     pub async fn authenticate(&self) -> Result<Self, VerifyError> {
         if !self.auth.configured {
             return Ok(self.clone());
@@ -58,17 +51,12 @@ impl TargetContext {
     }
 }
 
-/// A ledger row queued for independent replay.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Candidate {
     pub target: String,
-    /// Absolute URL or path from the original finding. May carry a method
-    /// prefix and an inline JSON body (see [`RequestTemplate`]).
     pub location: String,
     pub class: VulnClass,
     pub technique: String,
-    /// Full request template when the caller has one; otherwise the location is
-    /// parsed.
     pub request: Option<RequestTemplate>,
 }
 
@@ -85,20 +73,14 @@ impl Candidate {
 pub trait Verifier: Send + Sync {
     fn supports(&self, class: VulnClass) -> bool;
 
-    /// Whether this verifier needs the disposable target container. A verifier
-    /// that brings its own runtime (a code replay image) skips the spawn.
     fn needs_target(&self) -> bool {
         true
     }
 
-    /// Whether this verifier should handle the candidate. Defaults to the class
-    /// check; verifiers that share a class narrow it.
     fn applies(&self, candidate: &Candidate) -> bool {
         self.supports(candidate.class)
     }
 
-    /// Replay against a freshly started instance. `Ok(None)` means this
-    /// verifier cannot judge the class (the row is left untouched).
     async fn verify(
         &self,
         target: &TargetContext,
@@ -121,19 +103,16 @@ impl VerificationEngine {
         }
     }
 
-    /// Add another class-specific verifier. The first supporting verifier wins.
     pub fn with_verifier(mut self, verifier: Box<dyn Verifier>) -> Self {
         self.verifiers.push(verifier);
         self
     }
 
-    /// Configure named roles from `engagement.toml`.
     pub fn with_auth(mut self, auth: AuthContext) -> Self {
         self.auth = auth;
         self
     }
 
-    /// Start an isolated target, replay, and always tear the target down.
     pub async fn verify(&self, candidate: &Candidate) -> Result<Option<Verdict>, VerifyError> {
         let Some(verifier) = self
             .verifiers

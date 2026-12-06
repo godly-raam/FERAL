@@ -1,22 +1,12 @@
-//! Recursive JSON inspection and structural response diffing.
-//!
-//! Verifiers compare what each named role receives rather than string-splitting
-//! a specific application's field names. Only paths and scalar presence are
-//! reported, never whole bodies, so evidence stays small and redaction-safe.
-
 use std::collections::BTreeSet;
 
 use serde_json::Value;
 
-/// Structural difference between two JSON documents.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct JsonDiff {
     pub equal: bool,
-    /// Paths present only in the second document.
     pub added: Vec<String>,
-    /// Paths present only in the first document.
     pub removed: Vec<String>,
-    /// Paths present in both with different scalar values.
     pub changed: Vec<String>,
 }
 
@@ -94,14 +84,12 @@ fn walk(left: (String, &Value), right: (String, &Value), diff: &mut JsonDiff) {
             }
         }
         (a, b) if a != b => {
-            // Scalars, objects and arrays are all reported by path in evidence.
             diff.changed.push(left.0);
         }
         _ => {}
     }
 }
 
-/// Whether any scalar in `body` equals (or, for strings, contains) `needle`.
 pub fn body_contains(body: &Value, needle: &str) -> bool {
     if needle.trim().is_empty() {
         return false;
@@ -114,8 +102,6 @@ pub fn body_contains(body: &Value, needle: &str) -> bool {
     })
 }
 
-/// Scalar paths whose value matches one of `needles`. An exact scalar match is
-/// preferred; strings also match by containment (a nested email field).
 pub fn identity_hits(body: &Value, needles: &[String]) -> Vec<String> {
     let mut hits = BTreeSet::new();
     for needle in needles {
@@ -139,8 +125,6 @@ pub fn identity_hits(body: &Value, needles: &[String]) -> Vec<String> {
     hits.into_iter().collect()
 }
 
-/// Paths of object keys whose name suggests ownership (`UserId`, `owner`,
-/// `account_id`).
 pub fn ownership_paths(body: &Value) -> Vec<String> {
     let mut paths = Vec::new();
     walk_objects(body, &mut |path, key, value| {
@@ -159,7 +143,6 @@ pub fn ownership_paths(body: &Value) -> Vec<String> {
     paths
 }
 
-/// Key paths only, never values: safe to put in evidence.
 pub fn structure_summary(body: &Value, max: usize) -> String {
     let mut paths = Vec::new();
     walk_scalars(body, &mut |path, _| paths.push(path.to_string()));

@@ -35,8 +35,6 @@ async fn confirms_the_admin_directory_read_and_discards_a_protected_endpoint() {
         .await
         .expect("login flows");
 
-    // Positive: /api/Users is admin-only (anonymous -> 401) yet a plain
-    // customer session receives the whole account directory.
     let positive = candidate(
         "/api/Users",
         "call the admin account directory with a low-privilege session",
@@ -53,14 +51,11 @@ async fn confirms_the_admin_directory_read_and_discards_a_protected_endpoint() {
             assert!(proof.evidence.contains("HTTP 401"));
             assert!(proof.evidence.contains("HTTP 200"));
             assert!(proof.reproducible_steps.len() >= 5);
-            // Proof snippets are redacted, never raw addresses.
             assert!(!proof.evidence.contains("admin@juice-sh.op"));
         }
         Verdict::Discarded { reason } => panic!("expected confirmation, got: {reason}"),
     }
 
-    // Negative: an endpoint that denies both anonymous and customer sessions in
-    // this instance must be discarded rather than confirmed.
     let negative = candidate(
         "/api/SecurityAnswers",
         "scanner guessed that security answers are exposed to customers",

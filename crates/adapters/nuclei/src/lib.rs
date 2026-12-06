@@ -1,10 +1,3 @@
-//! Adapter for the `nuclei` CLI. It runs the scanner as a subprocess and turns
-//! its JSONL output into structured [`Finding`]s; raw template output never
-//! reaches the planner.
-//!
-//! Safety: interactsh (out-of-band callbacks) is disabled and the update check
-//! is disabled, so a run only touches the target it was given.
-
 #![forbid(unsafe_code)]
 
 use std::path::PathBuf;
@@ -17,9 +10,7 @@ use harness_core::tool::{
     Finding, SecurityTool, ToolCapabilities, ToolError, ToolMode, ToolOutput, ToolTask, VulnClass,
 };
 
-/// Bound on findings kept from one scan so a single target cannot flood memory.
 const MAX_FINDINGS: usize = 200;
-/// Evidence is metadata only, and short.
 const MAX_EVIDENCE: usize = 300;
 
 #[derive(Debug, Clone)]
@@ -68,7 +59,6 @@ impl NucleiTool {
         self
     }
 
-    /// Exact argument vector, kept separate so the command line is testable.
     fn arguments(&self, target: &str) -> Vec<String> {
         let mut args = vec![
             "-u".to_string(),
@@ -76,9 +66,7 @@ impl NucleiTool {
             "-jsonl".to_string(),
             "-silent".to_string(),
             "-nc".to_string(),
-            // No out-of-band callback traffic during an engagement.
             "-ni".to_string(),
-            // Never mutate the template install mid-run.
             "-duc".to_string(),
             "-timeout".to_string(),
             "10".to_string(),
@@ -115,8 +103,6 @@ impl SecurityTool for NucleiTool {
                 VulnClass::Rce,
                 VulnClass::Other,
             ],
-            // Nuclei sends attack templates, so it is intrusive by design and
-            // the scope guard keeps it on localhost/Docker targets.
             mode: ToolMode::Active,
         }
     }
@@ -154,9 +140,6 @@ impl SecurityTool for NucleiTool {
     }
 }
 
-/// Parse nuclei `-jsonl` output. Malformed lines are skipped (a noisy scan
-/// should still yield its valid findings), but output that is entirely
-/// malformed is an error rather than an empty success.
 fn parse_jsonl(stdout: &[u8], target: &str) -> Result<Vec<Finding>, ToolError> {
     let mut findings = Vec::new();
     let mut seen = 0usize;
@@ -244,7 +227,6 @@ fn finding_from(value: &Value, target: &str) -> Option<Finding> {
     ))
 }
 
-/// Template tags are the only stable class signal nuclei exposes.
 fn classify(tags: &[String], severity: &str) -> VulnClass {
     let has = |needle: &str| tags.iter().any(|tag| tag.eq_ignore_ascii_case(needle));
 

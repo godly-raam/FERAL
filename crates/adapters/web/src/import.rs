@@ -1,18 +1,11 @@
-//! Importers for the formats security engineers already export:
-//! OpenAPI (JSON), HAR, Burp XML and SARIF.
-//!
-//! Importing is pure: it turns a file into endpoints (or findings), and the
-//! caller decides what to queue. No network access, no target-specific
-//! assumptions.
-
 use std::path::Path;
 
+use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::Engine;
 use serde_json::Value;
 
 use harness_core::tool::VulnClass;
 
-/// One endpoint discovered from an imported document. `route` is normalized to
-/// a template with `{id}` placeholders.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImportedEndpoint {
     pub method: String,
@@ -33,7 +26,7 @@ impl ImportedEndpoint {
         let parameter = parameter.filter(|value| !value.trim().is_empty());
         Self {
             method: method.to_ascii_uppercase(),
-            route: normalize_route(route, parameter.as_deref()),
+            route: harness_core::orchestrator::route_template(route),
             parameter,
             target,
             source: source.to_string(),
@@ -41,7 +34,6 @@ impl ImportedEndpoint {
     }
 }
 
-/// A finding exported by a static analyser (typically semgrep SARIF).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SarifFinding {
     pub rule_id: String,
@@ -52,34 +44,6 @@ pub struct SarifFinding {
     pub vuln_class: VulnClass,
 }
 
-/// Normalize a URL or path into a route template.
-pub fn normalize_route(location: &str, _parameter: Option<&str>) -> String {
-    let path = if let Ok(url) = url::Url::parse(location) {
-        url.path().to_string()
-    } else {
-        location
-            .split(['?', '#'])
-            .next()
-            .unwrap_or(location)
-            .to_string()
-    };
-    let mut out = Vec::new();
-    for segment in path.split('/') {
-        if segment.is_empty() {
-            continue;
-        }
-        let numeric = segment.parse::<u64>().is_ok();
-        let uuid = segment.len() == 36 && segment.chars().filter(|ch| *ch == '-').count() == 4;
-        if numeric || uuid {
-            out.push("{id}".to_string());
-        } else {
-            out.push(segment.to_string());
-        }
-    }
-    format!("/{}", out.join("/"))
-}
-
-/// Import any supported file, detected from its content (and extension).
 pub fn import_file(path: &Path) -> Result<Vec<ImportedEndpoint>, String> {
     let raw = std::fs::read_to_string(path)
         .map_err(|err| format!("cannot read {}: {err}", path.display()))?;
@@ -114,10 +78,6 @@ pub fn import_file(path: &Path) -> Result<Vec<ImportedEndpoint>, String> {
     ))
 }
 
-// ---------------------------------------------------------------------------
-// OpenAPI
-// ---------------------------------------------------------------------------
-
 pub fn parse_openapi(document: &Value) -> Vec<ImportedEndpoint> {
     let mut endpoints = Vec::new();
     let servers = document
@@ -143,7 +103,6 @@ pub fn parse_openapi(document: &Value) -> Vec<ImportedEndpoint> {
         let Some(operations) = item.as_object() else {
             continue;
         };
-        // Path-level parameters apply to every operation.
         let path_params = operation_parameters(item);
         for (method, operation) in operations {
             if !matches!(
@@ -171,8 +130,6 @@ pub fn parse_openapi(document: &Value) -> Vec<ImportedEndpoint> {
                 "openapi",
             ));
 
-            // One row per query parameter: two parameters on one route are
-            // distinct work.
             if path_parameter.is_none() {
                 for (location, name) in &params {
                     if location == "query" && Some(name) != query_parameter.as_ref() {
@@ -212,10 +169,6 @@ fn operation_parameters(operation: &Value) -> Vec<(String, String)> {
         .unwrap_or_default()
 }
 
-// ---------------------------------------------------------------------------
-// HAR
-// ---------------------------------------------------------------------------
-
 pub fn parse_har(document: &Value) -> Vec<ImportedEndpoint> {
     let mut endpoints = Vec::new();
     let Some(entries) = document.pointer("/log/entries").and_then(Value::as_array) else {
@@ -251,10 +204,6 @@ pub fn parse_har(document: &Value) -> Vec<ImportedEndpoint> {
     }
     endpoints
 }
-
-// ---------------------------------------------------------------------------
-// Burp XML
-// ---------------------------------------------------------------------------
 
 pub fn parse_burp_xml(xml: &str) -> Vec<ImportedEndpoint> {
     let mut endpoints = Vec::new();
@@ -302,7 +251,6 @@ pub fn parse_burp_xml(xml: &str) -> Vec<ImportedEndpoint> {
 fn tag_text(xml: &str, tag: &str) -> Option<String> {
     let open = format!("<{tag}");
     let start = xml.find(&open)?;
-    // Skip attributes such as `base64="true"`.
     let content_start = xml[start..].find('>')? + start + 1;
     let close = format!("</{tag}>");
     let end = xml[content_start..].find(&close)? + content_start;
@@ -315,36 +263,12 @@ fn tag_text(xml: &str, tag: &str) -> Option<String> {
 }
 
 fn decode_base64(input: &str) -> Option<String> {
-    let cleaned: Vec<u8> = input
-        .bytes()
-        .filter(|byte| !byte.is_ascii_whitespace())
-        .collect();
-    let mut out = Vec::with_capacity(cleaned.len() * 3 / 4);
-    let mut buffer = 0u32;
-    let mut bits = 0u32;
-    for byte in cleaned {
-        let value = match byte {
-            b'A'..=b'Z' => byte - b'A',
-            b'a'..=b'z' => byte - b'a' + 26,
-            b'0'..=b'9' => byte - b'0' + 52,
-            b'+' => 62,
-            b'/' => 63,
-            b'=' => break,
-            _ => return None,
-        } as u32;
-        buffer = (buffer << 6) | value;
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push((buffer >> bits) as u8);
-        }
-    }
-    String::from_utf8(out).ok()
+    let cleaned: String = input.chars().filter(|ch| !ch.is_whitespace()).collect();
+    BASE64
+        .decode(cleaned)
+        .ok()
+        .and_then(|bytes| String::from_utf8(bytes).ok())
 }
-
-// ---------------------------------------------------------------------------
-// SARIF
-// ---------------------------------------------------------------------------
 
 pub fn parse_sarif(document: &Value) -> Vec<SarifFinding> {
     let mut findings = Vec::new();
@@ -355,7 +279,6 @@ pub fn parse_sarif(document: &Value) -> Vec<SarifFinding> {
         let Some(results) = run.get("results").and_then(Value::as_array) else {
             continue;
         };
-        // Rule metadata carries the CWE mapping the planner can reason about.
         let rules = run
             .pointer("/tool/driver/rules")
             .and_then(Value::as_array)

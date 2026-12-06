@@ -1,13 +1,3 @@
-//! Generic authentication/authorization-bypass verifier.
-//!
-//! Three throwaway states are compared inside the isolated instance: no session
-//! at all, a low-privilege session, and (when configured) a second low-privilege
-//! session and an admin session. A finding is only confirmed when the
-//! unauthenticated control is denied and the low-privilege session is
-//! nevertheless served data attributable to another account or to an admin.
-//!
-//! Redirects are never followed: a `302` to `/login` is a denial, not a `200`.
-
 use async_trait::async_trait;
 
 use harness_core::tool::VulnClass;
@@ -104,8 +94,6 @@ impl Verifier for AuthBypassVerifier {
             ))));
         }
 
-        // Horizontal first: can a low-privilege session reach another user's
-        // object by replaying that object's request template?
         if let Some(other) = &accounts.other {
             let other_identifiers = other.identity_values();
             if !other_identifiers.is_empty() {
@@ -136,7 +124,9 @@ the owner {} receives HTTP {}; anonymous request -> HTTP {}; structural diff: {}
                             anon.status,
                             diff.summary(MAX_SUMMARY)
                         );
-                        let curl = attack_template.to_curl(base);
+                        let curl = attack_template
+                            .with_role_headers(&accounts.low)
+                            .to_curl(base);
                         let proof = ProofArtifact::new(
                             ProofKind::AuthBypass,
                             redact_emails(&eval),
@@ -172,8 +162,6 @@ the owner {} receives HTTP {}; anonymous request -> HTTP {}; structural diff: {}
             }
         }
 
-        // Vertical: the low-privilege session itself reaches records only an
-        // admin or another account should see.
         let user = self.probe(auth, base, &template, &accounts.low).await?;
         if !user.is_success() {
             return Ok(Some(Verdict::discarded(format!(
@@ -216,7 +204,7 @@ the owner {} receives HTTP {}; anonymous request -> HTTP {}; structural diff: {}
 the same request without a session returned HTTP {}",
             template.method, template.path, user.status, accounts.low.name, anon.status
         );
-        let curl = template.to_curl(base);
+        let curl = template.with_role_headers(&accounts.low).to_curl(base);
         let proof = ProofArtifact::new(
             ProofKind::AuthBypass,
             redact_emails(&eval),
@@ -299,7 +287,6 @@ mod tests {
             );
         };
         if uid == 1 && id == 2 {
-            // Vulnerable: any authenticated user can read order 2.
             return (
                 StatusCode::OK,
                 Json(json!({ "data": { "id": 2, "email": "b@example.test" } })),

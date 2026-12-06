@@ -1,8 +1,3 @@
-//! Test fixtures for the local multi-user demo target.
-//!
-//! Account seeding lives here, not in `crates/verify`: the library only knows
-//! about named roles, login steps and captured values.
-
 #![allow(dead_code)]
 
 use std::collections::BTreeMap;
@@ -12,7 +7,6 @@ use serde_json::json;
 
 pub const PASSWORD: &str = "Harness-Passw0rd!";
 
-/// Two throwaway customer accounts on the Juice Shop lab target.
 pub fn juice_shop_auth() -> AuthConfig {
     AuthConfig {
         roles: vec![role("user_a"), role("user_b")],

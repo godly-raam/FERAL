@@ -1,30 +1,13 @@
-//! Generic IDOR verifier.
-//!
-//! It replays a full request template as two named roles and asks a structural
-//! question: does role A receive an object owned by role B? Confirmation needs
-//! the cross-account read plus negative controls (anonymous denied, own-object
-//! access succeeds without matching the attacked document, a missing identifier
-//! fails), so a noisy `200 OK` never confirms.
-//!
-//! Identical bodies between B reading its own object and A reading that object
-//! are expected. Identical bodies between A's *own* object and the attacked one
-//! are not: that is an authenticated shared resource, not a cross-account read.
-//!
-//! There is no target-specific endpoint, field name or registration logic here.
-
 use async_trait::async_trait;
-use serde_json::Value;
 
 use harness_core::tool::VulnClass;
 
 use crate::auth::{AuthContext, Role};
-use crate::diff::{diff_json, identity_hits, structure_summary};
+use crate::diff::{diff_json, identity_hits};
 use crate::engine::{Candidate, TargetContext, Verifier};
 use crate::error::VerifyError;
 use crate::http::{self, missing_identifier, with_last_identifier, Probe};
 use crate::proof::{redact_emails, ProofArtifact, ProofKind, Verdict};
-
-const MAX_SUMMARY: usize = 6;
 
 #[derive(Debug, Default)]
 pub struct IdorVerifier {
@@ -56,7 +39,6 @@ impl IdorVerifier {
     }
 }
 
-/// The pair of accounts a differential needs.
 fn accounts(auth: &AuthContext) -> Option<(Role, Role)> {
     let roles = auth.session_roles();
     if roles.len() < 2 {
@@ -65,8 +47,6 @@ fn accounts(auth: &AuthContext) -> Option<(Role, Role)> {
     Some((roles[0].clone(), roles[1].clone()))
 }
 
-/// Identity values belonging to `role`, excluding the object id named in the
-/// request path (an echoed path id is not proof of ownership).
 fn attributable(role: &Role, path: &str) -> Vec<String> {
     let object_id = path
         .split('?')
@@ -109,15 +89,12 @@ impl Verifier for IdorVerifier {
         candidate: &Candidate,
     ) -> Result<Option<Verdict>, VerifyError> {
         let Some((a, b)) = accounts(target.auth()) else {
-            // Without two configured identities there is no differential to
-            // run; the row stays pending instead of guessing.
             return Ok(None);
         };
         let base = target.base_url();
         let auth = target.auth();
         let template = candidate.template()?;
 
-        // B's object, read as A: this is the attack.
         let attack_template = template.render(&b.values);
         let attack_path = attack_template.path.clone();
         let b_identifiers = attributable(&b, &attack_path);
@@ -180,27 +157,12 @@ impl Verifier for IdorVerifier {
             )));
         }
 
-        // Own-object control: a legitimate read of A's own object must work, or
-        // the "denied" cross-account read means nothing.
         let own_template = template.render(&a.values);
-        let own_path = if own_template.path != attack_path {
-            own_template.path.clone()
-        } else {
-            let Some(replacement) = a
-                .preferred_numeric_value(&attack_path)
-                .filter(|value| with_last_identifier(&attack_path, value).is_some())
-            else {
-                return Ok(Some(Verdict::discarded(
-                    "no own-object control: the route has no identifier to swap and role A has no numeric identity"
-                        .to_string(),
-                )));
-            };
-            let Some(path) = with_last_identifier(&attack_path, &replacement) else {
-                return Ok(Some(Verdict::discarded(
-                    "no own-object control available for this route".to_string(),
-                )));
-            };
-            path
+        let Some(own_path) = select_own_path(&own_template, &a, &b, &attack_path) else {
+            return Ok(Some(Verdict::discarded(
+                "no own-object control: the route has no identifier to swap and role A has no numeric identity"
+                    .to_string(),
+            )));
         };
         let own_template = crate::auth::RequestTemplate {
             path: own_path.clone(),
@@ -213,11 +175,6 @@ impl Verifier for IdorVerifier {
                 own_path, own.status
             ))));
         }
-        // Ownership variance: the attacked document must differ from the
-        // document role A receives for its own object. A shared endpoint (a
-        // catalog, a feed, any account-independent resource) answers both
-        // paths with the same body, so anything A "leaks" from it is public to
-        // every authenticated caller, not a cross-account read.
         if diff_json(&attack.body, &own.body).equal {
             return Ok(Some(Verdict::discarded(format!(
                 "shared resource: {own_path} as {} and {attack_path} as {} return the same document, so there is no per-account ownership boundary",
@@ -231,7 +188,6 @@ impl Verifier for IdorVerifier {
             ))));
         }
 
-        // Missing-object control: a non-existent identifier must fail.
         let missing_path = attack_path
             .split('?')
             .next()
@@ -248,9 +204,6 @@ impl Verifier for IdorVerifier {
                 };
                 let missing =
                     send_as(self, auth, base, &template, &a, "missing-object control").await?;
-                // An envelope such as `{"status":"success","data":null}` is a
-                // normal "nothing here" answer. What must not happen is the
-                // fabricated identifier returning the owner's data.
                 let repeated = missing.is_success()
                     && identity_hits(&missing.body, &b_identifiers)
                         .into_iter()
@@ -269,10 +222,6 @@ impl Verifier for IdorVerifier {
             None => "not applicable (identifier is not numeric)".to_string(),
         };
 
-        // Identical bodies are expected here: B reading its own object and A
-        // reading the same object return the same document. The cross-account
-        // evidence is that A's response carries B's identifiers while the
-        // anonymous control is denied and A's own object differs.
         let eval = format!(
             "cross-account read: {} {} as {} returned HTTP {} and exposed {}'s identifiers ({}); \
 anonymous request -> HTTP {}; owner {} sees the same object (HTTP {}); own-object control {} -> HTTP {}; \
@@ -293,7 +242,10 @@ missing-object control: {}; cross-account parity: response matches {}'s own-obje
             a.name
         );
 
-        let curl = attack_template.render(&b.values).to_curl(base);
+        let curl = attack_template
+            .render(&b.values)
+            .with_role_headers(&a)
+            .to_curl(base);
         let proof = ProofArtifact::new(
             ProofKind::DataLeak,
             redact_emails(&eval),
@@ -328,17 +280,46 @@ missing-object control: {}; cross-account parity: response matches {}'s own-obje
     }
 }
 
-/// Build the response body a proxy would see, keyed by role name, for reports.
-pub fn observed_shape(probe: &Probe) -> String {
-    if probe.body.is_null() {
-        structure_summary(&Value::Null, MAX_SUMMARY)
-    } else {
-        structure_summary(&probe.body, MAX_SUMMARY)
+fn trailing_numeric(path: &str) -> Option<&str> {
+    let last = path
+        .split('?')
+        .next()?
+        .trim_end_matches('/')
+        .rsplit('/')
+        .next()?;
+    (!last.is_empty() && last.chars().all(|ch| ch.is_ascii_digit())).then_some(last)
+}
+
+fn select_own_path(
+    own_template: &crate::auth::RequestTemplate,
+    a: &Role,
+    b: &Role,
+    attack_path: &str,
+) -> Option<String> {
+    if own_template.path != attack_path {
+        return Some(own_template.path.clone());
     }
+    if let Some(path) = key_matched_own_path(a, b, attack_path) {
+        return Some(path);
+    }
+    let value = a.preferred_numeric_value(attack_path)?;
+    with_last_identifier(attack_path, &value)
+}
+
+fn key_matched_own_path(a: &Role, b: &Role, attack_path: &str) -> Option<String> {
+    let segment = trailing_numeric(attack_path)?;
+    let key = b
+        .values
+        .iter()
+        .find(|(_, value)| value.as_str() == segment)
+        .map(|(key, _)| key)?;
+    let own = a.values.get(key)?;
+    with_last_identifier(attack_path, own)
 }
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
     use std::net::SocketAddr;
     use std::sync::Arc;
 
@@ -392,9 +373,6 @@ mod tests {
         )
     }
 
-    /// An account-independent document: every signed-in caller receives the
-    /// same JSON, including one record's owner fields. This is the shared
-    /// resource that must never look like an IDOR.
     async fn catalog(Path(_id): Path<u64>, headers: HeaderMap) -> (StatusCode, Json<Value>) {
         if user(&headers).is_none() {
             return (
@@ -509,8 +487,6 @@ mod tests {
         );
     }
 
-    /// Trap: an authenticated shared resource returns identical JSON to both
-    /// accounts. `body_a == body_b` alone must not confirm an IDOR.
     #[tokio::test]
     async fn discards_authenticated_shared_resource_with_identical_bodies() {
         let base = spawn(MockState {
@@ -576,6 +552,65 @@ mod tests {
             .await
             .expect("verify")
             .is_none());
+    }
+
+    #[test]
+    fn key_matching_picks_the_capture_named_by_the_attack_segment() {
+        let a = Role {
+            name: "user_a".to_string(),
+            headers: BTreeMap::new(),
+            values: [
+                ("basket".to_string(), "7".to_string()),
+                ("uid".to_string(), "22".to_string()),
+            ]
+            .into_iter()
+            .collect(),
+        };
+        let b = Role {
+            name: "user_b".to_string(),
+            headers: BTreeMap::new(),
+            values: [
+                ("basket".to_string(), "6".to_string()),
+                ("uid".to_string(), "23".to_string()),
+            ]
+            .into_iter()
+            .collect(),
+        };
+        assert_eq!(
+            key_matched_own_path(&a, &b, "/rest/basket/6").as_deref(),
+            Some("/rest/basket/7")
+        );
+    }
+
+    #[test]
+    fn explicit_placeholder_templates_take_precedence_over_key_matching() {
+        let a = Role {
+            name: "user_a".to_string(),
+            headers: BTreeMap::new(),
+            values: [
+                ("uid".to_string(), "99".to_string()),
+                ("basket".to_string(), "7".to_string()),
+            ]
+            .into_iter()
+            .collect(),
+        };
+        let b = Role {
+            name: "user_b".to_string(),
+            headers: BTreeMap::new(),
+            values: [
+                ("uid".to_string(), "6".to_string()),
+                ("basket".to_string(), "6".to_string()),
+            ]
+            .into_iter()
+            .collect(),
+        };
+        let template = RequestTemplate::get("/users/{uid}");
+        let attack_path = template.render(&b.values).path;
+        let own_template = template.render(&a.values);
+        assert_eq!(
+            select_own_path(&own_template, &a, &b, &attack_path).as_deref(),
+            Some("/users/99")
+        );
     }
 
     #[test]

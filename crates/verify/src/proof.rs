@@ -1,9 +1,3 @@
-//! Proof artifacts. A finding is only confirmed when one of these can be
-//! produced by an independent replay, never from an agent's own claim.
-//!
-//! Evidence is metadata and redacted snippets only: no credentials, tokens or
-//! full response bodies.
-
 use crate::error::VerifyError;
 
 const MAX_EVIDENCE: usize = 800;
@@ -14,8 +8,6 @@ pub enum ProofKind {
     AuthBypass,
     Callback,
     CodeExec,
-    /// A source-level flaw reproduced by a generated program that stops firing
-    /// after the proposed fix.
     CodeVuln,
 }
 
@@ -31,15 +23,11 @@ impl ProofKind {
     }
 }
 
-/// The machine-checkable record attached to a confirmed finding.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProofArtifact {
     pub kind: ProofKind,
-    /// Redacted, truncated evidence (for example masked emails and object ids).
     pub evidence: String,
-    /// Commands/steps that reproduce the artifact against a fresh instance.
     pub reproducible_steps: Vec<String>,
-    /// Self-contained curl command with credentials masked.
     pub curl: Option<String>,
 }
 
@@ -91,7 +79,6 @@ impl Verdict {
     }
 }
 
-/// Mask the local part of an email address: `admin@juice-sh.op` -> `a***@juice-sh.op`.
 pub fn redact_email(email: &str) -> String {
     match email.split_once('@') {
         Some((local, domain)) => {
@@ -102,8 +89,6 @@ pub fn redact_email(email: &str) -> String {
     }
 }
 
-/// Mask every email-shaped token in a free-form message, so a proof snippet
-/// never contains a real address even when it came from a listing endpoint.
 pub fn redact_emails(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut token = String::new();

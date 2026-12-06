@@ -1,12 +1,3 @@
-//! MCP (Model Context Protocol) client adapter.
-//!
-//! A security engineer can point the harness at any MCP server — Burp, Caido,
-//! Semgrep, Playwright, or a custom script — purely through configuration.
-//! The adapter speaks newline-delimited JSON-RPC 2.0 over the server's stdio,
-//! lists its tools, and turns a tool result into structured findings.
-//!
-//! No external tool is special-cased in Rust.
-
 #![forbid(unsafe_code)]
 
 use std::time::Duration;
@@ -23,14 +14,11 @@ use harness_core::tool::{
 const PROTOCOL_VERSION: &str = "2025-06-18";
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// Static description of one configured MCP server.
 #[derive(Debug, Clone)]
 pub struct McpServer {
-    /// Adapter name exposed to `tools.enabled` in the engagement.
     pub name: String,
     pub command: String,
     pub args: Vec<String>,
-    /// Remote tool to call. Empty means "the first tool the server advertises".
     pub tool: Option<String>,
 }
 
@@ -105,7 +93,6 @@ impl McpTool {
             .ok_or_else(|| ToolError::Execution("MCP server has no stdout".to_string()))?;
         let mut lines = BufReader::new(stdout).lines();
 
-        // initialize
         send(
             &mut stdin,
             json!({
@@ -214,7 +201,6 @@ async fn await_response(
         if message.get("id").and_then(Value::as_i64) == Some(id) {
             return Ok(message);
         }
-        // Server-initiated notifications are allowed and ignored.
     }
 }
 
@@ -236,8 +222,6 @@ async fn first_tool(
         .ok_or_else(|| ToolError::Parse("MCP server advertises no tools".to_string()))
 }
 
-/// Turn MCP content blocks into structured findings. JSON text blocks are
-/// preferred (a scanner's own schema); plain text becomes one finding.
 fn findings_from(result: &Value, class: VulnClass, target: &str) -> Vec<Finding> {
     let mut findings = Vec::new();
     let Some(contents) = result.get("content").and_then(Value::as_array) else {
@@ -328,7 +312,6 @@ mod tests {
 
     #[tokio::test]
     async fn speaks_json_rpc_to_a_server_process() {
-        // A tiny Python MCP server: answers initialize and tools/call.
         let script = r#"
 import json, sys
 for line in sys.stdin:

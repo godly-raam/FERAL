@@ -22,7 +22,6 @@ fn copy_tree(src: &Path, dst: &Path) {
     }
 }
 
-/// Removes the scratch copy even when an assertion panics.
 struct Scratch(PathBuf);
 
 impl Drop for Scratch {
@@ -31,8 +30,6 @@ impl Drop for Scratch {
     }
 }
 
-/// Semgrep's default .semgrepignore excludes anything under a `tests/`
-/// directory, so the live scan runs on a copy outside the repository.
 fn scratch_fixture() -> Scratch {
     let unique = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -46,7 +43,6 @@ fn scratch_fixture() -> Scratch {
     Scratch(dir)
 }
 
-/// semgrep reports paths as given, so compare on the file name only.
 fn file_of(location: &str) -> String {
     let file_line = location.split("#semgrep:").next().unwrap_or(location);
     let path = file_line

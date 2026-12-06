@@ -35,7 +35,6 @@ async fn confirms_cross_account_basket_and_discards_public_catalog() {
         .await
         .expect("login flows");
 
-    // Positive: a cross-account basket read, like the ledger's FoundCandidate.
     let positive = candidate(
         "/rest/basket/7",
         "change the numeric basket id and read another account's basket",
@@ -56,8 +55,6 @@ async fn confirms_cross_account_basket_and_discards_public_catalog() {
         Verdict::Discarded { reason } => panic!("expected confirmation, discarded: {reason}"),
     }
 
-    // Negative: a noisy scanner hit on a public catalog endpoint. Both accounts
-    // see the same public data, so there is no proof of cross-user access.
     let negative = candidate(
         "/api/Products/1",
         "scanner flagged a numeric product endpoint as IDOR",

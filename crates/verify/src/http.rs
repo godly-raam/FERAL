@@ -1,10 +1,3 @@
-//! Shared HTTP plumbing for verifiers.
-//!
-//! Every client is built with `redirect::Policy::none()`. A `301/302/307` to
-//! `/login` is an authentication boundary, and following it would turn a denied
-//! request into a signed-out `200 OK` page — the classic false positive this
-//! harness must not produce.
-
 use std::collections::BTreeMap;
 use std::time::Duration;
 
@@ -14,9 +7,11 @@ use crate::auth::{RequestTemplate, Role, REQUEST_TIMEOUT};
 use crate::error::VerifyError;
 
 const MAX_BODY_CHARS: usize = 64 * 1024;
+const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
 
 pub fn client() -> reqwest::Client {
     reqwest::Client::builder()
+        .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(REQUEST_TIMEOUT)
         .build()
@@ -27,11 +22,9 @@ pub fn client() -> reqwest::Client {
 pub struct Probe {
     pub status: u16,
     pub location: Option<String>,
-    /// Response headers keyed by lowercase name, for CSRF token carriage.
     pub headers: BTreeMap<String, String>,
     pub body: Value,
     pub text: String,
-    /// Number of bytes the target returned, for body-size controls.
     pub bytes: usize,
 }
 
@@ -44,7 +37,6 @@ impl Probe {
         matches!(self.status, 401 | 403 | 407)
     }
 
-    /// A redirect counts as a boundary when it points at a login/SSO page.
     pub fn is_login_redirect(&self) -> bool {
         matches!(self.status, 301 | 302 | 303 | 307 | 308)
             && self
@@ -61,7 +53,6 @@ impl Probe {
                 .unwrap_or(false)
     }
 
-    /// Denied either explicitly or by an authentication redirect.
     pub fn is_denied(&self) -> bool {
         self.is_denial() || self.is_login_redirect()
     }
@@ -79,7 +70,6 @@ impl Probe {
     }
 }
 
-/// Send one templated request as `role`.
 pub async fn send(
     client: &reqwest::Client,
     base_url: &str,
@@ -104,7 +94,7 @@ pub async fn send(
         request = request.header(name, value);
     }
     if let Some(body) = &template.body {
-        request = request.json(body);
+        request = attach_body(request, &[&role.headers, &template.headers], body);
     }
 
     let response = request
@@ -127,26 +117,46 @@ pub async fn send(
                 .map(|value| (name.as_str().to_ascii_lowercase(), value.to_string()))
         })
         .collect();
-    let text: String = response
-        .text()
+    let raw = response
+        .bytes()
         .await
-        .map_err(|err| VerifyError::Response(format!("cannot read response: {err}")))?
-        .chars()
-        .take(MAX_BODY_CHARS)
-        .collect();
-    let body = serde_json::from_str(&text).unwrap_or(Value::Null);
+        .map_err(|err| VerifyError::Response(format!("cannot read response: {err}")))?;
+    let capped = &raw[..raw.len().min(MAX_BODY_BYTES)];
+    let full = String::from_utf8_lossy(capped).to_string();
+    let body = serde_json::from_str(&full).unwrap_or(Value::Null);
+    let bytes = full.len();
+    let text: String = full.chars().take(MAX_BODY_CHARS).collect();
 
     Ok(Probe {
         status,
         location,
         headers,
         body,
-        bytes: text.len(),
+        bytes,
         text,
     })
 }
 
-/// A path that names a concrete object, so controls can swap the identifier.
+pub fn attach_body(
+    request: reqwest::RequestBuilder,
+    headers: &[&BTreeMap<String, String>],
+    body: &Value,
+) -> reqwest::RequestBuilder {
+    let form = headers.iter().any(|headers| {
+        headers.iter().any(|(name, value)| {
+            name.eq_ignore_ascii_case("content-type")
+                && value
+                    .to_ascii_lowercase()
+                    .contains("application/x-www-form-urlencoded")
+        })
+    });
+    if form {
+        request.form(body)
+    } else {
+        request.json(body)
+    }
+}
+
 pub fn with_last_identifier(path: &str, replacement: &str) -> Option<String> {
     let (route, query) = match path.split_once('?') {
         Some((route, query)) => (route, Some(query)),
@@ -165,7 +175,6 @@ pub fn with_last_identifier(path: &str, replacement: &str) -> Option<String> {
     Some(out)
 }
 
-/// A near-certainly-missing identifier derived from a real one.
 pub fn missing_identifier(value: &str) -> Option<String> {
     if !value.chars().all(|ch| ch.is_ascii_digit()) {
         return None;

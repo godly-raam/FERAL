@@ -37,8 +37,6 @@ async fn confirms_a_server_side_fetch_and_discards_a_route_that_never_fetches() 
     let verifier = CallbackVerifier::new();
     let context = target.context();
 
-    // Positive: /fetch retrieves the caller-supplied URL server-side, so this
-    // run's unique callback token arrives at the verifier.
     let positive = candidate(
         r#"POST /fetch {"target":"{callback}"}"#,
         "point an import-from-link feature at a callback listener",
@@ -58,8 +56,6 @@ async fn confirms_a_server_side_fetch_and_discards_a_route_that_never_fetches() 
         Verdict::Discarded { reason } => panic!("expected callback confirmation, got: {reason}"),
     }
 
-    // Negative: the same callback URL reaches a route that accepts the
-    // parameter but never fetches it. No callback means no proof.
     let negative = candidate(
         "GET /safe?url={callback}",
         "scanner guessed a fetch that the handler never performs",

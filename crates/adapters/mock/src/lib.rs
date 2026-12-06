@@ -1,6 +1,3 @@
-//! A deterministic adapter with no external dependencies. It exists so the
-//! orchestrator loop can be tested end-to-end before any real tool is wired.
-
 #![forbid(unsafe_code)]
 
 use async_trait::async_trait;
@@ -48,7 +45,6 @@ impl MockTool {
         self
     }
 
-    /// Simulate token spend so budget enforcement can be tested end-to-end.
     pub fn with_cost(mut self, cost_tokens: u64) -> Self {
         self.cost_tokens = cost_tokens;
         self

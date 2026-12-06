@@ -1,13 +1,3 @@
-//! Native, headless web adapter.
-//!
-//! This is the Burp-free path: one process holds several named HTTP sessions
-//! and replays request templates with them. It also owns the importers for
-//! OpenAPI, HAR, Burp XML and SARIF, so a security engineer can feed the
-//! harness from whichever tool they already use.
-//!
-//! Nothing here decides whether a finding is real: the adapter only reports
-//! candidates, exactly like every other tool.
-
 #![forbid(unsafe_code)]
 
 pub mod import;
@@ -33,28 +23,18 @@ pub use import::{
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_BODY: usize = 4096;
 
-/// One named actor and the headers that authenticate it. Tokens stay in this
-/// process; adapters never log them.
 #[derive(Debug, Clone, Default)]
 pub struct Session {
     pub name: String,
     pub headers: BTreeMap<String, String>,
 }
 
-/// Replays one HTTP request template per task.
-///
-/// Task params (all optional):
-/// `method`, `location` (absolute URL or path against the target),
-/// `headers` (object), `body` (JSON), `actor` (session name).
 pub struct HttpTool {
     name: String,
     client: reqwest::Client,
     sessions: BTreeMap<String, Session>,
     mode: ToolMode,
     limiter: Option<Arc<HostRateLimiter>>,
-    /// When set, discovery requests are replayed through the role's live
-    /// session, so they get the same 401 refresh and CSRF handling as
-    /// verification instead of stale static headers.
     auth: Option<Arc<AuthContext>>,
     discovery_role: Option<String>,
 }
@@ -68,7 +48,6 @@ impl HttpTool {
         Self {
             name: name.into(),
             client: reqwest::Client::builder()
-                // A login redirect is an authentication boundary, not a success.
                 .redirect(reqwest::redirect::Policy::none())
                 .timeout(DEFAULT_TIMEOUT)
                 .build()
@@ -81,14 +60,12 @@ impl HttpTool {
         }
     }
 
-    /// Route requests through `auth` as `role` (see `[tools] discovery_role`).
     pub fn with_auth_context(mut self, auth: Arc<AuthContext>, role: impl Into<String>) -> Self {
         self.auth = Some(auth);
         self.discovery_role = Some(role.into());
         self
     }
 
-    /// Pace requests per host, so a wide engagement never bursts one target.
     pub fn with_rate_limit(mut self, per_second: Option<f64>) -> Self {
         self.limiter = Some(Arc::new(HostRateLimiter::new(per_second)));
         self
@@ -104,7 +81,6 @@ impl HttpTool {
         self
     }
 
-    /// Build a verifier request template from task params.
     fn template(&self, params: &Value) -> RequestTemplate {
         let method = params
             .get("method")
@@ -132,8 +108,6 @@ impl HttpTool {
         }
     }
 
-    /// Perform the request either through the shared auth context or with the
-    /// adapter's own static sessions. Returns (status, location, body).
     async fn exchange(&self, task: &ToolTask) -> Result<(u16, String, String), ToolError> {
         if let (Some(auth), Some(default_role)) = (&self.auth, &self.discovery_role) {
             let role = task
@@ -263,9 +237,6 @@ impl SecurityTool for HttpTool {
             .unwrap_or(&task.target)
             .to_string();
 
-        // A discovery task reports the surface it reached; everything else only
-        // reports a candidate when the response actually varies from a plain
-        // success. The verifier decides whether it is real.
         let findings = if task.vuln_class == VulnClass::Recon {
             vec![Finding::new(
                 VulnClass::Recon,
@@ -358,7 +329,6 @@ mod tests {
             output.findings
         );
 
-        // Unknown roles fail loudly instead of silently dropping the session.
         let tool = HttpTool::new().with_auth_context(Arc::new(AuthContext::default()), "ghost");
         let mut task = ToolTask::new(base, VulnClass::Recon, "discovery crawl");
         task.params = serde_json::json!({ "location": "/private" });

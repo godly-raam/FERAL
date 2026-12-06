@@ -1,12 +1,3 @@
-//! Adapter for the `semgrep` static source analyser.
-//!
-//! It runs semgrep as a subprocess and turns each result into one *candidate*.
-//! A pattern match is not a finding: `crates/verify` has to reproduce the flaw
-//! with a generated program before anything is confirmed.
-//!
-//! The finding location carries the rule id, because verification needs it:
-//! `<path>:<line>#semgrep:<check_id>`.
-
 #![forbid(unsafe_code)]
 
 use std::path::PathBuf;
@@ -19,7 +10,6 @@ use harness_core::tool::{
     Finding, SecurityTool, ToolCapabilities, ToolError, ToolMode, ToolOutput, ToolTask, VulnClass,
 };
 
-/// Separator between the source location and the semgrep rule id.
 pub const RULE_MARKER: &str = "#semgrep:";
 
 const MAX_FINDINGS: usize = 200;
@@ -29,7 +19,6 @@ const MAX_EVIDENCE: usize = 300;
 pub struct SemgrepTool {
     name: String,
     binary: PathBuf,
-    /// `auto` (registry rules) or a path to a local rule file/directory.
     config: String,
 }
 
@@ -53,13 +42,11 @@ impl SemgrepTool {
         self
     }
 
-    /// Use a local rule file or directory instead of the registry's `auto` set.
     pub fn with_config(mut self, config: impl Into<String>) -> Self {
         self.config = config.into();
         self
     }
 
-    /// Exact argument vector, kept separate so the command line is testable.
     fn arguments(&self, target: &str) -> Vec<String> {
         vec![
             "scan".to_string(),
@@ -67,11 +54,9 @@ impl SemgrepTool {
             self.config.clone(),
             "--json".to_string(),
             "--quiet".to_string(),
-            // No telemetry and no version-check traffic during an engagement.
             "--metrics".to_string(),
             "off".to_string(),
             "--disable-version-check".to_string(),
-            // Bound the run: a huge generated file must not stall a scan.
             "--timeout".to_string(),
             "30".to_string(),
             "--max-target-bytes".to_string(),
@@ -99,7 +84,6 @@ impl SecurityTool for SemgrepTool {
                 VulnClass::Idor,
                 VulnClass::Other,
             ],
-            // Source is parsed, never executed: passive by construction.
             mode: ToolMode::Passive,
         }
     }
@@ -129,8 +113,6 @@ impl SecurityTool for SemgrepTool {
                 ))
             })?;
 
-        // semgrep exits 1 when it reports findings; only an empty stdout with a
-        // failed exit means the run itself failed.
         if !output.status.success() && output.stdout.iter().all(u8::is_ascii_whitespace) {
             let stderr = String::from_utf8_lossy(&output.stderr);
             return Err(ToolError::Execution(format!(
@@ -141,8 +123,6 @@ impl SecurityTool for SemgrepTool {
         }
 
         let parsed = parse_results(&output.stdout)?;
-        // Semgrep's default .semgrepignore excludes test/vendor directories. A
-        // run that read no file must not look like a clean scan.
         if parsed.scanned == Some(0) && parsed.findings.is_empty() {
             return Err(ToolError::Execution(format!(
                 "semgrep scanned no files under '{target}': the default .semgrepignore excludes test/, vendor/ and similar directories; scan the source root instead"
@@ -154,12 +134,9 @@ impl SecurityTool for SemgrepTool {
 
 struct Parsed {
     findings: Vec<Finding>,
-    /// Number of files semgrep actually read; `None` when the tool omitted it.
     scanned: Option<usize>,
 }
 
-/// Parse semgrep's `--json` document. `results[].extra.metadata` carries the
-/// rule category, CWE and vulnerability class we classify on.
 fn parse_results(stdout: &[u8]) -> Result<Parsed, ToolError> {
     if stdout.iter().all(u8::is_ascii_whitespace) {
         return Ok(Parsed {
@@ -238,9 +215,6 @@ fn parse_results(stdout: &[u8]) -> Result<Parsed, ToolError> {
     })
 }
 
-/// Map a semgrep rule to the harness's class vocabulary. Rule metadata is the
-/// primary signal (vulnerability class, CWE, category); the rule id is the
-/// fallback, so `--config auto` results classify without a local rule file.
 fn classify(check_id: &str, metadata: Option<&Value>) -> VulnClass {
     let mut signals = check_id.to_ascii_lowercase();
     if let Some(metadata) = metadata {

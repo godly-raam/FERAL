@@ -96,7 +96,6 @@ async fn second_run_dedups_against_the_ledger() {
 
 #[tokio::test]
 async fn active_tool_requires_a_public_target_to_be_explicitly_scoped() {
-    // Explicitly named public host: the engagement asked for it, so it runs.
     let orchestrator = Orchestrator::new(
         registry_with(MockTool::active("mock-active")),
         Ledger::in_memory().await.expect("ledger"),
@@ -113,7 +112,6 @@ async fn active_tool_requires_a_public_target_to_be_explicitly_scoped() {
     assert_eq!(summary.errors, 0);
     assert_eq!(summary.attempted, 1);
 
-    // The same host excluded by policy is refused before the adapter runs.
     let orchestrator = Orchestrator::new(
         registry_with(MockTool::active("mock-active")),
         Ledger::in_memory().await.expect("ledger"),

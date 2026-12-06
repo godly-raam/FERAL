@@ -1,7 +1,5 @@
 use thiserror::Error;
 
-/// Errors that mean "the verifier could not reach a verdict", as opposed to a
-/// genuine negative result (which is a `Verdict::Discarded`).
 #[derive(Debug, Error)]
 pub enum VerifyError {
     #[error("docker error: {0}")]
