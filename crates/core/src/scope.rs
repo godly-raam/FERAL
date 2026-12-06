@@ -1,7 +1,8 @@
 use std::collections::HashMap;
 use std::net::IpAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use url::Url;
 
@@ -333,10 +334,20 @@ pub fn guard_method(method: &str) -> Result<(), ToolError> {
     policy.check_method(method)
 }
 
+const MAX_BACKOFF: Duration = Duration::from_secs(30);
+const BASE_BACKOFF: Duration = Duration::from_secs(1);
+
+#[derive(Debug, Default)]
+struct ThrottleState {
+    failures: u32,
+    until: Option<Instant>,
+}
+
 #[derive(Debug)]
 pub struct RateLimiter {
     interval: Option<Duration>,
     next: Mutex<Instant>,
+    throttle: Mutex<ThrottleState>,
 }
 
 impl RateLimiter {
@@ -347,10 +358,12 @@ impl RateLimiter {
         Self {
             interval,
             next: Mutex::new(Instant::now()),
+            throttle: Mutex::new(ThrottleState::default()),
         }
     }
 
     pub async fn acquire(&self) {
+        self.wait_for_backoff().await;
         let Some(interval) = self.interval else {
             return;
         };
@@ -364,10 +377,76 @@ impl RateLimiter {
             *next = scheduled + interval;
             scheduled.saturating_duration_since(now)
         };
+        let wait = wait.saturating_add(jitter(interval));
         if !wait.is_zero() {
             tokio::time::sleep(wait).await;
         }
     }
+
+    async fn wait_for_backoff(&self) {
+        let wait = {
+            let state = self
+                .throttle
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state
+                .until
+                .map(|until| until.saturating_duration_since(Instant::now()))
+                .unwrap_or_default()
+        };
+        if !wait.is_zero() {
+            tokio::time::sleep(wait).await;
+        }
+    }
+
+    pub fn record_throttle(&self, retry_after: Option<Duration>) {
+        let mut state = self
+            .throttle
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.failures = state.failures.saturating_add(1);
+        let delay = retry_after
+            .unwrap_or_else(|| backoff_for(state.failures))
+            .min(MAX_BACKOFF);
+        let until = Instant::now() + delay;
+        state.until = Some(
+            state
+                .until
+                .map(|existing| existing.max(until))
+                .unwrap_or(until),
+        );
+    }
+
+    pub fn record_success(&self) {
+        let mut state = self
+            .throttle
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.failures = 0;
+        state.until = None;
+    }
+}
+
+fn backoff_for(failures: u32) -> Duration {
+    let exponent = failures.saturating_sub(1).min(5);
+    BASE_BACKOFF
+        .saturating_mul(1u32 << exponent)
+        .min(MAX_BACKOFF)
+}
+
+fn jitter(interval: Duration) -> Duration {
+    let span = interval.as_nanos() / 4;
+    if span == 0 {
+        return Duration::ZERO;
+    }
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let tick = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos())
+        .unwrap_or(0);
+    let mixed = now ^ u128::from(tick).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    Duration::from_nanos((mixed % (span + 1)) as u64)
 }
 
 pub fn guard(target: &str, mode: ToolMode) -> Result<TargetAddress, ToolError> {
@@ -408,19 +487,28 @@ impl HostRateLimiter {
     }
 
     pub async fn acquire(&self, target: &str) {
+        self.limiter_for(target).acquire().await;
+    }
+
+    pub fn record_throttle(&self, target: &str, retry_after: Option<Duration>) {
+        self.limiter_for(target).record_throttle(retry_after);
+    }
+
+    pub fn record_success(&self, target: &str) {
+        self.limiter_for(target).record_success();
+    }
+
+    fn limiter_for(&self, target: &str) -> Arc<RateLimiter> {
         let host = host_of(target);
-        let limiter = {
-            let mut hosts = self
-                .hosts
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            Arc::clone(
-                hosts
-                    .entry(host)
-                    .or_insert_with(|| Arc::new(RateLimiter::new(self.per_second))),
-            )
-        };
-        limiter.acquire().await;
+        let mut hosts = self
+            .hosts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        Arc::clone(
+            hosts
+                .entry(host)
+                .or_insert_with(|| Arc::new(RateLimiter::new(self.per_second))),
+        )
     }
 }
 
@@ -579,5 +667,52 @@ mod tests {
         assert!(guard("https://example.com", ToolMode::Exploit).is_err());
         assert!(guard("http://127.0.0.1:3000", ToolMode::Active).is_ok());
         assert!(guard("https://example.com", ToolMode::Passive).is_ok());
+    }
+
+    #[test]
+    fn jitter_stays_within_a_quarter_of_the_interval() {
+        let interval = Duration::from_millis(400);
+        let bound = interval / 4;
+        for _ in 0..64 {
+            assert!(jitter(interval) <= bound);
+        }
+        assert_eq!(jitter(Duration::ZERO), Duration::ZERO);
+    }
+
+    #[test]
+    fn exponential_backoff_is_bounded() {
+        assert_eq!(backoff_for(1), Duration::from_secs(1));
+        assert_eq!(backoff_for(2), Duration::from_secs(2));
+        assert_eq!(backoff_for(3), Duration::from_secs(4));
+        assert_eq!(backoff_for(9), MAX_BACKOFF);
+    }
+
+    #[tokio::test]
+    async fn throttling_honors_retry_after_and_success_resets_it() {
+        let limiter = HostRateLimiter::new(None);
+        let host = "https://throttled.example";
+        let started = std::time::Instant::now();
+        limiter.record_throttle(host, Some(Duration::from_millis(80)));
+        limiter.acquire(host).await;
+        assert!(started.elapsed() >= Duration::from_millis(70));
+
+        limiter.record_success(host);
+        let reset = std::time::Instant::now();
+        limiter.acquire(host).await;
+        assert!(reset.elapsed() < Duration::from_millis(50));
+
+        let other = std::time::Instant::now();
+        limiter.acquire("https://clear.example").await;
+        assert!(other.elapsed() < Duration::from_millis(50));
+    }
+
+    #[tokio::test]
+    async fn throttling_without_retry_after_waits_the_exponential_step() {
+        let limiter = HostRateLimiter::new(None);
+        let host = "https://slow.example";
+        limiter.record_throttle(host, None);
+        let started = std::time::Instant::now();
+        limiter.acquire(host).await;
+        assert!(started.elapsed() >= Duration::from_millis(950));
     }
 }

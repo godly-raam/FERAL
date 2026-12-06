@@ -525,6 +525,7 @@ pub struct CallbackVerifier {
     client: reqwest::Client,
     timeout: Duration,
     oast: Option<OastConfig>,
+    provider: tokio::sync::Mutex<Option<Arc<InteractshProvider>>>,
 }
 
 impl Default for CallbackVerifier {
@@ -539,6 +540,7 @@ impl CallbackVerifier {
             client: http::client(),
             timeout: CALLBACK_TIMEOUT,
             oast: None,
+            provider: tokio::sync::Mutex::new(None),
         }
     }
 
@@ -592,15 +594,33 @@ impl CallbackVerifier {
         probes
     }
 
-    async fn provider(&self, target: &TargetContext) -> Result<Box<dyn OastProvider>, VerifyError> {
-        match &self.oast {
-            Some(config) if config.is_interactsh() => {
-                Ok(Box::new(InteractshProvider::connect(config).await?))
-            }
-            _ => Ok(Box::new(
-                LoopbackOastProvider::start(target.callback_host()).await?,
-            )),
+    async fn interactsh_provider(
+        &self,
+        config: &OastConfig,
+    ) -> Result<Arc<InteractshProvider>, VerifyError> {
+        let mut provider = self.provider.lock().await;
+        if let Some(provider) = provider.as_ref() {
+            return Ok(Arc::clone(provider));
         }
+        let connected = Arc::new(InteractshProvider::connect(config).await?);
+        *provider = Some(Arc::clone(&connected));
+        Ok(connected)
+    }
+}
+
+impl Drop for CallbackVerifier {
+    fn drop(&mut self) {
+        let Some(provider) = self.provider.get_mut().take() else {
+            return;
+        };
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        handle.spawn(async move {
+            if let Err(err) = provider.close().await {
+                tracing::warn!(%err, "interactsh deregistration failed");
+            }
+        });
     }
 }
 
@@ -768,12 +788,16 @@ impl Verifier for CallbackVerifier {
         target: &TargetContext,
         candidate: &Candidate,
     ) -> Result<Option<Verdict>, VerifyError> {
-        let provider = self.provider(target).await?;
-        let result = self.replay(provider.as_ref(), target, candidate).await;
-        if let Err(err) = provider.close().await {
-            tracing::warn!(%err, "OAST deregistration failed");
+        match &self.oast {
+            Some(config) if config.is_interactsh() => {
+                let provider = self.interactsh_provider(config).await?;
+                self.replay(provider.as_ref(), target, candidate).await
+            }
+            _ => {
+                let provider = LoopbackOastProvider::start(target.callback_host()).await?;
+                self.replay(&provider, target, candidate).await
+            }
         }
-        result
     }
 }
 
@@ -1023,5 +1047,126 @@ mod tests {
         let verifier = CallbackVerifier::new();
         assert!(verifier.supports(VulnClass::Ssrf));
         assert!(!verifier.supports(VulnClass::Idor));
+    }
+
+    #[test]
+    fn interactions_are_attributed_to_the_matching_nonce() {
+        let entry = json!({ "full-id": "abc123.correlation.example", "protocol": "dns" });
+        assert!(interaction_from_value(&entry, "abc123").is_some());
+        assert!(interaction_from_value(&entry, "other").is_none());
+    }
+
+    #[tokio::test]
+    async fn one_registration_serves_multiple_candidates_with_distinct_nonces() {
+        use std::collections::HashMap;
+        use std::sync::atomic::{AtomicU32, Ordering};
+
+        use axum::extract::{Query, State};
+        use axum::routing::{get, post};
+        use axum::{Json, Router};
+
+        #[derive(Default)]
+        struct Mock {
+            registers: AtomicU32,
+            deregisters: AtomicU32,
+        }
+
+        async fn register(State(mock): State<Arc<Mock>>, Json(_body): Json<Value>) -> Json<Value> {
+            mock.registers.fetch_add(1, Ordering::SeqCst);
+            Json(json!({ "message": "registration successful" }))
+        }
+
+        async fn deregister(
+            State(mock): State<Arc<Mock>>,
+            Json(_body): Json<Value>,
+        ) -> Json<Value> {
+            mock.deregisters.fetch_add(1, Ordering::SeqCst);
+            Json(json!({ "message": "deregistered" }))
+        }
+
+        async fn poll() -> Json<Value> {
+            Json(json!({ "data": [] }))
+        }
+
+        async fn fetch(
+            State(seen): State<Arc<Mutex<Vec<String>>>>,
+            Query(params): Query<HashMap<String, String>>,
+        ) -> &'static str {
+            seen.lock()
+                .unwrap()
+                .push(params.get("url").cloned().unwrap_or_default());
+            "ok"
+        }
+
+        let mock = Arc::new(Mock::default());
+        let app = Router::new()
+            .route("/register", post(register))
+            .route("/deregister", post(deregister))
+            .route("/poll", get(poll))
+            .with_state(Arc::clone(&mock));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let seen: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let target_app = Router::new()
+            .route("/fetch", get(fetch))
+            .with_state(Arc::clone(&seen));
+        let target_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = target_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(target_listener, target_app).await.unwrap();
+        });
+
+        let config = OastConfig {
+            provider: "interactsh".to_string(),
+            server_url: Some(format!("http://{addr}")),
+            token: None,
+        };
+        let verifier = CallbackVerifier::new()
+            .with_timeout(Duration::from_millis(50))
+            .with_oast(config);
+        let base = format!("http://{target_addr}");
+        let target = TargetContext::new(base.clone(), None);
+        for technique in ["first candidate", "second candidate"] {
+            let candidate = Candidate {
+                target: base.clone(),
+                location: "/fetch?url={callback}".to_string(),
+                class: VulnClass::Ssrf,
+                technique: technique.to_string(),
+                request: None,
+            };
+            let verdict = verifier.verify(&target, &candidate).await.expect("verify");
+            assert!(matches!(verdict, Some(Verdict::Discarded { .. })));
+        }
+
+        assert_eq!(
+            mock.registers.load(Ordering::SeqCst),
+            1,
+            "one registration must serve every candidate"
+        );
+        let urls = seen.lock().unwrap().clone();
+        assert_eq!(urls.len(), 2, "each candidate sends its own callback URL");
+        assert_ne!(urls[0], urls[1]);
+        let label = |url: &str, index: usize| {
+            url.trim_start_matches("https://")
+                .split('.')
+                .nth(index)
+                .map(str::to_string)
+        };
+        assert_ne!(label(&urls[0], 0), label(&urls[1], 0));
+        assert_eq!(label(&urls[0], 1), label(&urls[1], 1));
+        assert!(label(&urls[0], 1).is_some());
+
+        drop(verifier);
+        for _ in 0..100 {
+            if mock.deregisters.load(Ordering::SeqCst) > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(mock.deregisters.load(Ordering::SeqCst), 1);
     }
 }

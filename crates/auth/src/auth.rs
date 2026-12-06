@@ -532,6 +532,13 @@ impl AuthContext {
                 rate.acquire(base_url).await;
             }
             let probe = http::send(client, base_url, &prepared, &session, timeout).await?;
+            if let Some(rate) = &self.rate {
+                if probe.is_throttled() {
+                    rate.record_throttle(base_url, probe.retry_after());
+                } else {
+                    rate.record_success(base_url);
+                }
+            }
 
             if refreshed || !self.is_expired(&probe, &session.name) {
                 return Ok(probe);

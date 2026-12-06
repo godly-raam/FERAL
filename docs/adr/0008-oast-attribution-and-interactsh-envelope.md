@@ -19,13 +19,18 @@ alphanumeric correlation id and a UUID secret; probes are
 `https://<nonce>.<correlation>.<server>`. Polled interactions carry a base64
 `aes_key` wrapped with RSA-OAEP-SHA256 and `data` items that are
 `16-byte IV || AES-256-CFB ciphertext`; plaintext items are still accepted for
-lightweight mocks. The provider deregisters (`/deregister`) even when
-verification fails, so self-hosted servers do not accumulate sessions.
+lightweight mocks. One `CallbackVerifier` registers once and shares that
+correlation session across every candidate in the run, minting a distinct nonce
+label per candidate underneath the registered correlation id, so attribution
+stays per candidate without extra `/register` calls. The provider deregisters
+once (`/deregister`) when the verifier is dropped, so self-hosted servers do not
+accumulate sessions.
 
 ## Consequences
 
 - Multipart-only sinks are retried as a form body, with field names taken from
   the candidate rather than a hard-coded schema.
 - A target that sanitises the payload is discarded, never confirmed.
-- Each verified candidate opens its own correlation session (see
-  `docs/TECH_DEBT.md`).
+- A run holds one interactsh correlation session; candidates differ only by
+  nonce, so a large verification queue costs one RSA keypair and one
+  registration round-trip.

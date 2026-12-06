@@ -15,14 +15,3 @@ file, the problem and the fix criteria that closes it.
   the allow can be deleted. Close when `#![allow(dead_code)]` no longer appears
   under `crates/`.
 
-## [DEBT-003] Interactsh registers per verified candidate
-
-- **File:** `crates/verify/src/callback.rs`
-- **Problem:** `CallbackVerifier::verify` registers a correlation session per
-  candidate and deregisters at the end. For a large verification queue this is
-  one RSA keypair and two HTTP round-trips per row, and self-hosted servers see
-  a burst of registrations.
-- **Fix:** register once per verification run and mint per-candidate nonces
-  under that correlation id, deregistering once when the run ends. Close when
-  the mock-server test asserts a single `/register` for multiple verified
-  candidates.

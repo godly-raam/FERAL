@@ -57,6 +57,20 @@ impl Probe {
         self.is_denial() || self.is_login_redirect()
     }
 
+    pub fn retry_after(&self) -> Option<Duration> {
+        let seconds = self
+            .headers
+            .get("retry-after")?
+            .trim()
+            .parse::<u64>()
+            .ok()?;
+        Some(Duration::from_secs(seconds))
+    }
+
+    pub fn is_throttled(&self) -> bool {
+        matches!(self.status, 429 | 503)
+    }
+
     pub fn is_empty(&self) -> bool {
         !self.is_success()
             || self.body.is_null()
@@ -226,5 +240,35 @@ mod tests {
         assert!(with_last_identifier("/api/Users", "9").is_none());
         assert_eq!(missing_identifier("7").as_deref(), Some("100007"));
         assert!(missing_identifier("abc").is_none());
+    }
+
+    #[test]
+    fn parses_retry_after_and_throttle_statuses() {
+        let mut headers = BTreeMap::new();
+        headers.insert("retry-after".to_string(), "7".to_string());
+        let throttled = Probe {
+            status: 429,
+            location: None,
+            headers,
+            body: Value::Null,
+            text: String::new(),
+            bytes: 0,
+        };
+        assert!(throttled.is_throttled());
+        assert_eq!(throttled.retry_after(), Some(Duration::from_secs(7)));
+
+        let unavailable = Probe {
+            status: 503,
+            ..throttled.clone()
+        };
+        assert!(unavailable.is_throttled());
+
+        let ok = Probe {
+            status: 200,
+            headers: BTreeMap::new(),
+            ..throttled.clone()
+        };
+        assert!(!ok.is_throttled());
+        assert_eq!(ok.retry_after(), None);
     }
 }
