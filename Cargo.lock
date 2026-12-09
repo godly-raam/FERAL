@@ -712,6 +712,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "harness-adapters-sarif"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "harness-core",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "harness-adapters-semgrep"
 version = "0.1.0"
 dependencies = [
@@ -779,6 +789,7 @@ dependencies = [
  "harness-adapters-mcp",
  "harness-adapters-mock",
  "harness-adapters-nuclei",
+ "harness-adapters-sarif",
  "harness-adapters-semgrep",
  "harness-adapters-web",
  "harness-api",
@@ -788,6 +799,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_yaml",
+ "sha2",
  "tokio",
  "toml",
  "tracing",

@@ -20,6 +20,7 @@ harness-adapters-burp = { path = "../adapters/burp" }
 harness-adapters-mock = { path = "../adapters/mock" }
 harness-adapters-nuclei = { path = "../adapters/nuclei" }
 harness-adapters-semgrep = { path = "../adapters/semgrep" }
+harness-adapters-sarif = { path = "../adapters/sarif" }
 harness-adapters-web = { path = "../adapters/web" }
 harness-adapters-mcp = { path = "../adapters/mcp" }
 harness-auth = { path = "../auth" }
@@ -28,6 +29,7 @@ harness-verify = { path = "../verify" }
 serde.workspace = true
 serde_json.workspace = true
 serde_yaml.workspace = true
+sha2.workspace = true
 toml.workspace = true
 tokio.workspace = true
 tracing.workspace = true

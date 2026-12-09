@@ -8,6 +8,7 @@ members = [
     "crates/adapters/nuclei",
     "crates/adapters/burp",
     "crates/adapters/semgrep",
+    "crates/adapters/sarif",
     "crates/adapters/web",
     "crates/adapters/mcp",
     "crates/verify",

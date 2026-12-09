@@ -14,6 +14,7 @@ use harness_adapters_burp::BurpTool;
 use harness_adapters_mcp::{McpServer, McpTool};
 use harness_adapters_mock::MockTool;
 use harness_adapters_nuclei::NucleiTool;
+use harness_adapters_sarif::SarifAdapter;
 use harness_adapters_semgrep::SemgrepTool;
 use harness_adapters_web::{import, HttpTool};
 use harness_auth::{AuthContext, RequestTemplate};
@@ -1105,6 +1106,7 @@ fn build_registry(config: &EngagementConfig) -> Result<ToolRegistry, HarnessErro
             "nuclei" => registry.register(Arc::new(NucleiTool::new())),
             "burp" => registry.register(Arc::new(BurpTool::new())),
             "semgrep" => registry.register(Arc::new(SemgrepTool::new())),
+            "sarif" => registry.register(Arc::new(SarifAdapter::new(config.ingest.sarif.clone()))),
             "http" => {
                 let rate = config
                     .scope
@@ -1142,7 +1144,7 @@ fn build_registry(config: &EngagementConfig) -> Result<ToolRegistry, HarnessErro
                     continue;
                 }
                 return Err(HarnessError::Config(format!(
-                    "tool adapter '{other}' is not registered (available: mock, nuclei, burp, semgrep, http, and any mcp.servers[].name)"
+                    "tool adapter '{other}' is not registered (available: mock, nuclei, burp, semgrep, sarif, http, and any mcp.servers[].name)"
                 )));
             }
         }

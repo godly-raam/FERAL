@@ -391,56 +391,56 @@ pub fn render_sarif(
     entries: &[LedgerEntry],
     proofs: &[ProofRecord],
 ) -> Result<String, serde_json::Error> {
-    let mut rules = Vec::new();
-    let mut seen_rules = std::collections::BTreeSet::new();
-    for class in VulnClass::ALL {
-        if entries.iter().any(|entry| entry.hypothesis == class) {
-            seen_rules.insert(class.as_str());
-            rules.push(serde_json::json!({
-                "id": format!("feral/{}", class.as_str()),
-                "name": class.as_str(),
-                "shortDescription": { "text": format!("Verified {} finding", class.as_str()) },
-                "properties": { "tags": ["security", "feral"] },
-            }));
-        }
-    }
-    let _ = seen_rules;
-
-    let mut results = Vec::new();
-    for entry in entries
+    let confirmed: Vec<&LedgerEntry> = entries
         .iter()
         .filter(|entry| entry.result == AttemptResult::Confirmed)
-    {
+        .collect();
+
+    let mut rules = Vec::new();
+    for class in VulnClass::ALL {
+        if !confirmed.iter().any(|entry| entry.hypothesis == class) {
+            continue;
+        }
+        rules.push(serde_json::json!({
+            "id": format!("feral/{}", class.as_str()),
+            "name": class.as_str(),
+            "shortDescription": { "text": format!("Verified {} finding", class.as_str()) },
+            "defaultConfiguration": { "level": "error" },
+            "properties": { "tags": ["security", "feral"] },
+        }));
+    }
+
+    let mut results = Vec::new();
+    for entry in confirmed {
         let proof = proof_for(proofs, entry);
         let kind = proof.and_then(|proof| proof.kind.as_deref());
         let (severity, impact) = severity_for(entry.hypothesis, kind);
-        let level = match severity {
-            "Critical" | "High" => "error",
-            "Medium" => "warning",
-            _ => "note",
-        };
         let mut properties = serde_json::json!({
             "vuln_class": entry.hypothesis.as_str(),
+            "severity": severity,
             "impact": impact,
             "proof_kind": kind,
+            "proof_id": proof.map(|proof| proof.id.to_string()),
             "technique": entry.technique,
+            "chain_id": entry.chain_id,
         });
         if let Some(proof) = proof {
             properties["evidence"] = serde_json::json!(proof.evidence);
-            if let Some(curl) = &proof.curl {
-                properties["reproduction"] = serde_json::json!(curl);
-            }
+            properties["evidence_hash"] = serde_json::json!(sha256_hex(&proof.evidence));
+            properties["reproduction"] = serde_json::json!({
+                "curl": proof.curl,
+                "steps": proof.steps,
+            });
         }
         results.push(serde_json::json!({
             "ruleId": format!("feral/{}", entry.hypothesis.as_str()),
-            "level": level,
-            "message": { "text": proof.map(|proof| proof.evidence.clone()).unwrap_or_else(|| entry.technique.clone()) },
-            "locations": [{
-                "physicalLocation": {
-                    "artifactLocation": { "uri": entry.endpoint_or_target },
-                    "region": { "startLine": 1 }
-                }
-            }],
+            "level": "error",
+            "message": {
+                "text": proof
+                    .map(|proof| proof.evidence.clone())
+                    .unwrap_or_else(|| entry.technique.clone())
+            },
+            "locations": [sarif_location(&entry.endpoint_or_target)],
             "properties": properties,
         }));
     }
@@ -452,6 +452,7 @@ pub fn render_sarif(
             "tool": {
                 "driver": {
                     "name": "feral",
+                    "version": env!("CARGO_PKG_VERSION"),
                     "informationUri": "https://github.com/godly-raam/feral",
                     "rules": rules
                 }
@@ -462,6 +463,36 @@ pub fn render_sarif(
             "results": results
         }]
     }))
+}
+
+fn sarif_location(location: &str) -> serde_json::Value {
+    match code_location(location) {
+        Some((path, line)) => serde_json::json!({
+            "physicalLocation": {
+                "artifactLocation": { "uri": path },
+                "region": { "startLine": line }
+            }
+        }),
+        None => serde_json::json!({
+            "logicalLocations": [{ "fullyQualifiedName": location, "kind": "resource" }]
+        }),
+    }
+}
+
+fn code_location(location: &str) -> Option<(&str, u64)> {
+    let (path_line, _rule) = location.split_once("#semgrep:")?;
+    match path_line.rsplit_once(':') {
+        Some((path, line)) => Some((path, line.parse().ok()?)),
+        None => Some((path_line, 1)),
+    }
+}
+
+fn sha256_hex(text: &str) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(text.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 #[cfg(test)]
@@ -554,6 +585,82 @@ mod tests {
         assert_eq!(document["runs"][0]["results"][0]["ruleId"], "feral/idor");
         assert_eq!(document["runs"][0]["results"][0]["level"], "error");
         assert_eq!(document["runs"][0]["tool"]["driver"]["name"], "feral");
+    }
+
+    fn proof(entry: &LedgerEntry, kind: &str, evidence: &str) -> ProofRecord {
+        ProofRecord::new(
+            entry.id,
+            AttemptResult::Confirmed,
+            Some(kind.to_string()),
+            evidence,
+            vec!["step one".to_string()],
+        )
+    }
+
+    #[test]
+    fn sarif_report_dedupes_rules_and_locates_routes_and_files() {
+        let http = entry(AttemptResult::Confirmed, VulnClass::Idor);
+        let code = LedgerEntry::new(
+            "vuln_app.py:9#semgrep:harness.python.command-injection-shell-true",
+            VulnClass::Rce,
+            "generated reproduction",
+            "agent-1",
+            AttemptResult::Confirmed,
+            0,
+        );
+        let duplicate = entry(AttemptResult::Confirmed, VulnClass::Idor);
+        let proofs = vec![
+            proof(&http, "data_leak", "user_a read user_b's basket"),
+            proof(&code, "code_vuln", "reproduction fired then cleared"),
+            proof(&duplicate, "data_leak", "second idor proof"),
+        ];
+        let entries = vec![http.clone(), code.clone(), duplicate];
+
+        let rendered = render_sarif(&config(), &entries, &proofs).expect("sarif");
+        let document: serde_json::Value = serde_json::from_str(&rendered).expect("parse");
+        assert_eq!(
+            document["$schema"],
+            "https://json.schemastore.org/sarif-2.1.0.json"
+        );
+
+        let run = &document["runs"][0];
+        assert_eq!(run["tool"]["driver"]["version"], env!("CARGO_PKG_VERSION"));
+        let rules = run["tool"]["driver"]["rules"].as_array().expect("rules");
+        assert_eq!(rules.len(), 2);
+        let ids: Vec<&str> = rules
+            .iter()
+            .filter_map(|rule| rule["id"].as_str())
+            .collect();
+        assert!(ids.contains(&"feral/idor"));
+        assert!(ids.contains(&"feral/rce"));
+
+        let results = run["results"].as_array().expect("results");
+        assert_eq!(results.len(), 3);
+        assert_eq!(
+            results[0]["properties"]["proof_id"],
+            proofs[0].id.to_string()
+        );
+        assert_eq!(
+            results[0]["properties"]["evidence_hash"]
+                .as_str()
+                .map(str::len),
+            Some(64)
+        );
+        assert_eq!(results[0]["properties"]["proof_kind"], "data_leak");
+        assert_eq!(results[0]["level"], "error");
+        assert_eq!(
+            results[0]["locations"][0]["logicalLocations"][0]["fullyQualifiedName"],
+            http.endpoint_or_target
+        );
+        assert_eq!(results[1]["ruleId"], "feral/rce");
+        assert_eq!(
+            results[1]["locations"][0]["physicalLocation"]["artifactLocation"]["uri"],
+            "vuln_app.py"
+        );
+        assert_eq!(
+            results[1]["locations"][0]["physicalLocation"]["region"]["startLine"],
+            9
+        );
     }
 
     #[test]

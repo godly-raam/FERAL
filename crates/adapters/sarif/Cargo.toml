@@ -1,0 +1,15 @@
+[package]
+name = "harness-adapters-sarif"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "SARIF 2.1.0 import adapter (Semgrep, CodeQL, Trivy, Gitleaks, GitHub Code Scanning)"
+
+[dependencies]
+async-trait.workspace = true
+harness-core = { path = "../../core" }
+serde_json.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true
