@@ -98,7 +98,9 @@ pub enum AttemptResult {
     Tried,
     FoundCandidate,
     Confirmed,
-    Discarded,
+    Likely,
+    Rejected,
+    Inconclusive,
 }
 
 impl AttemptResult {
@@ -107,9 +109,25 @@ impl AttemptResult {
             AttemptResult::Tried => "tried",
             AttemptResult::FoundCandidate => "found_candidate",
             AttemptResult::Confirmed => "confirmed",
-            AttemptResult::Discarded => "discarded",
+            AttemptResult::Likely => "likely",
+            AttemptResult::Rejected => "rejected",
+            AttemptResult::Inconclusive => "inconclusive",
         }
     }
+
+    pub fn is_verdict(self) -> bool {
+        matches!(
+            self,
+            AttemptResult::Confirmed
+                | AttemptResult::Likely
+                | AttemptResult::Rejected
+                | AttemptResult::Inconclusive
+        )
+    }
+}
+
+pub fn tokens_per_confirmed(total_tokens: u64, confirmed: usize) -> Option<u64> {
+    (confirmed > 0).then(|| total_tokens / confirmed as u64)
 }
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -124,7 +142,9 @@ impl FromStr for AttemptResult {
             "tried" => AttemptResult::Tried,
             "found_candidate" => AttemptResult::FoundCandidate,
             "confirmed" => AttemptResult::Confirmed,
-            "discarded" => AttemptResult::Discarded,
+            "likely" => AttemptResult::Likely,
+            "rejected" | "discarded" => AttemptResult::Rejected,
+            "inconclusive" | "pending" => AttemptResult::Inconclusive,
             other => return Err(UnknownAttemptResult(other.to_string())),
         })
     }
@@ -373,9 +393,9 @@ impl Ledger {
     }
 
     pub async fn set_result(&self, id: Uuid, result: AttemptResult) -> Result<(), HarnessError> {
-        if !matches!(result, AttemptResult::Confirmed | AttemptResult::Discarded) {
+        if !result.is_verdict() {
             return Err(HarnessError::Config(format!(
-                "only confirmed/discarded verdicts may rewrite a ledger row (got '{}')",
+                "only verdict states may rewrite a ledger row (got '{}')",
                 result.as_str()
             )));
         }
@@ -595,7 +615,7 @@ impl Ledger {
                     accum.hypotheses_completed += 1;
                     accum.hypothesis_confirmed += 1;
                 }
-                "discarded" => accum.hypotheses_completed += 1,
+                "likely" | "rejected" | "discarded" => accum.hypotheses_completed += 1,
                 _ => accum.has_pending = true,
             }
         }
@@ -616,8 +636,12 @@ impl Ledger {
                     accum.probes_completed += 1;
                     accum.entry_confirmed += 1;
                 }
-                AttemptResult::Discarded | AttemptResult::Tried => accum.probes_completed += 1,
-                AttemptResult::FoundCandidate => accum.has_pending = true,
+                AttemptResult::Rejected | AttemptResult::Likely | AttemptResult::Tried => {
+                    accum.probes_completed += 1
+                }
+                AttemptResult::FoundCandidate | AttemptResult::Inconclusive => {
+                    accum.has_pending = true
+                }
             }
         }
 
@@ -673,6 +697,18 @@ impl Ledger {
             coverage_pct,
             endpoints: rows,
         })
+    }
+
+    pub async fn total_tokens(&self) -> Result<u64, HarnessError> {
+        let total: i64 = sqlx::query_scalar("SELECT COALESCE(SUM(cost_tokens), 0) FROM ledger")
+            .fetch_one(&self.pool)
+            .await?;
+        Ok(total as u64)
+    }
+
+    pub async fn tokens_per_confirmed_finding(&self) -> Result<Option<u64>, HarnessError> {
+        let confirmed = self.confirmed().await?.len();
+        Ok(tokens_per_confirmed(self.total_tokens().await?, confirmed))
     }
 
     pub async fn len(&self) -> Result<i64, HarnessError> {
@@ -1253,7 +1289,7 @@ mod tests {
             VulnClass::Idor,
             "public catalog",
             "agent-1",
-            AttemptResult::Discarded,
+            AttemptResult::Rejected,
             0,
         );
         ledger.record(&tested).await.expect("tested");
@@ -1262,7 +1298,7 @@ mod tests {
             VulnClass::AuthBypass,
             "order read",
             "agent-1",
-            AttemptResult::Discarded,
+            AttemptResult::Rejected,
             0,
         );
         ledger.record(&partial).await.expect("partial");

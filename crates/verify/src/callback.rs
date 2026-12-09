@@ -729,18 +729,18 @@ impl CallbackVerifier {
         }
 
         let Some(interaction) = interaction else {
-            return Ok(Some(Verdict::discarded(format!(
+            return Ok(Some(Verdict::rejected(format!(
                 "no out-of-band callback reached the provider; probes: {}",
                 probes.join("; ")
             ))));
         };
         if !interaction.request.is_empty() && !interaction.request.contains(&token) {
-            return Ok(Some(Verdict::discarded(
+            return Ok(Some(Verdict::rejected(
                 "provider returned an interaction without this run's token".to_string(),
             )));
         }
         if provider.control_seen(&probe).await {
-            return Ok(Some(Verdict::discarded(
+            return Ok(Some(Verdict::rejected(
                 "control token was requested before it was ever sent".to_string(),
             )));
         }
@@ -1139,7 +1139,7 @@ mod tests {
                 request: None,
             };
             let verdict = verifier.verify(&target, &candidate).await.expect("verify");
-            assert!(matches!(verdict, Some(Verdict::Discarded { .. })));
+            assert!(matches!(verdict, Some(Verdict::Rejected { .. })));
         }
 
         assert_eq!(

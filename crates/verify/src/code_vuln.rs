@@ -169,7 +169,7 @@ impl Verifier for CodeVulnVerifier {
 
         let vulnerable = self.run(&source).await?;
         if !vulnerable.observed() {
-            return Ok(Some(Verdict::discarded(format!(
+            return Ok(Some(Verdict::rejected(format!(
                 "generated reproduction did not trigger {} (exit {}): {}",
                 rule,
                 vulnerable.exit_code,
@@ -178,7 +178,7 @@ impl Verifier for CodeVulnVerifier {
         }
 
         let Some((find, replace)) = fix else {
-            return Ok(Some(Verdict::discarded(format!(
+            return Ok(Some(Verdict::rejected(format!(
                 "flaw reproduced (exit {}) but the rule supplies no proposed fix, so no differential proof exists",
                 vulnerable.exit_code
             ))));
@@ -187,7 +187,7 @@ impl Verifier for CodeVulnVerifier {
 
         let fixed = self.run(&patched).await?;
         if !fixed.cleared() {
-            return Ok(Some(Verdict::discarded(format!(
+            return Ok(Some(Verdict::rejected(format!(
                 "reproduction still fires after the proposed fix (exit {}): {}",
                 fixed.exit_code,
                 fixed.tail()

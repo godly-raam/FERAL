@@ -11,8 +11,9 @@ deterministic SAST-to-DAST verification. There is no binary exploitation, no
 fuzzing engine and no report-only mode that trusts a scanner. Earlier
 prototype binary and crash-triage experiments (`radare2`/ASAN) were
 intentionally removed during the v0.1 architecture refactor, so the harness
-stays focused on deterministic, zero-false-positive web, API and SAST
-verification.
+stays focused on deterministic web, API and SAST verification. Every lead ends
+in one of four transparent states — Confirmed, Likely, Rejected or
+Inconclusive — so an unverified signal never reads as a proven finding.
 
 ## Quickstart
 
@@ -294,7 +295,8 @@ engagement.toml ──▶ config (scope, roles, tools, budget, sandbox)
        │   IDOR · auth bypass · SSRF · code exec · code vuln│
        │        │                                           │
        │        ▼                                           │
-       │ Confirmed + ProofArtifact, or Discarded + reason   │
+       │ Confirmed + ProofArtifact · Likely · Inconclusive  │
+       │ Rejected (reason recorded for every unproven lead) │
        └────────────────────────────────────────────────────┘
                             │
                             ▼

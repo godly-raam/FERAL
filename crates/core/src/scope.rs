@@ -4,9 +4,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use chrono::{DateTime, Timelike, Utc};
 use url::Url;
 
-use crate::tool::{ToolError, ToolMode};
+use crate::tool::{ToolError, ToolMode, VulnClass};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TargetOrigin {
@@ -21,11 +22,105 @@ pub struct TargetAddress {
     pub origin: TargetOrigin,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PolicyViolation {
+    Expired,
+    OutsideTestingWindow,
+    DisallowedClass,
+}
+
+impl PolicyViolation {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PolicyViolation::Expired => "expired",
+            PolicyViolation::OutsideTestingWindow => "outside_testing_window",
+            PolicyViolation::DisallowedClass => "disallowed_class",
+        }
+    }
+}
+
+impl std::fmt::Display for PolicyViolation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Authorization {
+    pub expires_at: Option<DateTime<Utc>>,
+    pub testing_window: Option<(u16, u16)>,
+    pub allowed_classes: Vec<VulnClass>,
+}
+
+impl Authorization {
+    pub fn parse(
+        expires_at: Option<&str>,
+        testing_window: Option<(&str, &str)>,
+        allowed_classes: &[String],
+    ) -> Result<Self, String> {
+        let expires_at = expires_at.map(parse_timestamp).transpose()?;
+        let testing_window = testing_window
+            .map(|(start, end)| {
+                Ok::<_, String>((parse_minute_of_day(start)?, parse_minute_of_day(end)?))
+            })
+            .transpose()?;
+        if testing_window.is_some_and(|(start, end)| start == end) {
+            return Err("scope.testing_window start_utc and end_utc must differ".to_string());
+        }
+        let mut classes = Vec::new();
+        for name in allowed_classes {
+            let class = parse_class(name)?;
+            if !classes.contains(&class) {
+                classes.push(class);
+            }
+        }
+        Ok(Self {
+            expires_at,
+            testing_window,
+            allowed_classes: classes,
+        })
+    }
+}
+
+fn parse_timestamp(value: &str) -> Result<DateTime<Utc>, String> {
+    DateTime::parse_from_rfc3339(value.trim())
+        .map(|parsed| parsed.with_timezone(&Utc))
+        .map_err(|err| format!("scope.expires_at '{value}' is not an RFC 3339 timestamp: {err}"))
+}
+
+fn parse_minute_of_day(value: &str) -> Result<u16, String> {
+    let (hours, minutes) = value
+        .trim()
+        .split_once(':')
+        .ok_or_else(|| format!("scope.testing_window '{value}' must use the HH:MM UTC format"))?;
+    let bad = || format!("scope.testing_window '{value}' must use the HH:MM UTC format");
+    if hours.len() != 2 || minutes.len() != 2 {
+        return Err(bad());
+    }
+    let hours: u16 = hours.parse().map_err(|_| bad())?;
+    let minutes: u16 = minutes.parse().map_err(|_| bad())?;
+    if hours > 23 || minutes > 59 {
+        return Err(bad());
+    }
+    Ok(hours * 60 + minutes)
+}
+
+fn parse_class(name: &str) -> Result<VulnClass, String> {
+    let normalised = name.trim().to_ascii_lowercase();
+    match normalised.as_str() {
+        "code_exec" | "code-exec" => Ok(VulnClass::Rce),
+        other => other
+            .parse::<VulnClass>()
+            .map_err(|_| format!("scope.allowed_classes has unknown class '{other}'")),
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Scope {
     pub targets: Vec<String>,
     pub exclude: Vec<String>,
     pub max_requests_per_sec: Option<u32>,
+    pub authorization: Authorization,
 }
 
 impl Scope {
@@ -34,6 +129,7 @@ impl Scope {
             targets,
             exclude: Vec::new(),
             max_requests_per_sec: None,
+            authorization: Authorization::default(),
         }
     }
 
@@ -45,6 +141,50 @@ impl Scope {
     pub fn with_rate_limit(mut self, per_second: Option<u32>) -> Self {
         self.max_requests_per_sec = per_second.filter(|rate| *rate > 0);
         self
+    }
+
+    pub fn with_authorization(mut self, authorization: Authorization) -> Self {
+        self.authorization = authorization;
+        self
+    }
+
+    pub fn time_violation(&self, now: DateTime<Utc>) -> Option<PolicyViolation> {
+        if self
+            .authorization
+            .expires_at
+            .is_some_and(|expires_at| now >= expires_at)
+        {
+            return Some(PolicyViolation::Expired);
+        }
+        let (start, end) = self.authorization.testing_window?;
+        let minute = now.hour() as u16 * 60 + now.minute() as u16;
+        let inside = if start < end {
+            minute >= start && minute < end
+        } else {
+            minute >= start || minute < end
+        };
+        (!inside).then_some(PolicyViolation::OutsideTestingWindow)
+    }
+
+    pub fn policy_violation(
+        &self,
+        class: VulnClass,
+        now: DateTime<Utc>,
+    ) -> Option<PolicyViolation> {
+        self.time_violation(now).or_else(|| {
+            (!self.authorization.allowed_classes.is_empty()
+                && !self.authorization.allowed_classes.contains(&class))
+            .then_some(PolicyViolation::DisallowedClass)
+        })
+    }
+
+    pub fn policy_check(&self, class: VulnClass) -> Result<(), ToolError> {
+        match self.policy_violation(class, Utc::now()) {
+            Some(violation) => Err(ToolError::OutOfScope(format!(
+                "engagement authorization policy: {violation}"
+            ))),
+            None => Ok(()),
+        }
     }
 
     pub fn wildcards(&self) -> Vec<String> {
@@ -520,6 +660,91 @@ pub fn host_of(target: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn at(value: &str) -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339(value)
+            .expect("timestamp")
+            .with_timezone(&Utc)
+    }
+
+    fn policy_with(
+        expires_at: Option<&str>,
+        window: Option<(&str, &str)>,
+        classes: &[&str],
+    ) -> Scope {
+        let classes: Vec<String> = classes.iter().map(|class| class.to_string()).collect();
+        Scope::new(vec!["http://127.0.0.1:3000".to_string()])
+            .with_authorization(Authorization::parse(expires_at, window, &classes).expect("policy"))
+    }
+
+    #[test]
+    fn expiry_blocks_past_and_allows_future_instants() {
+        let expired = policy_with(Some("2026-01-01T00:00:00Z"), None, &[]);
+        assert_eq!(
+            expired.time_violation(at("2026-01-01T00:00:00Z")),
+            Some(PolicyViolation::Expired)
+        );
+        assert_eq!(expired.time_violation(at("2025-12-31T23:59:59Z")), None);
+
+        let future = policy_with(Some("2030-01-01T00:00:00Z"), None, &[]);
+        assert_eq!(
+            future.policy_violation(VulnClass::Idor, at("2026-06-01T12:00:00Z")),
+            None
+        );
+    }
+
+    #[test]
+    fn malformed_authorization_fails_closed() {
+        assert!(Authorization::parse(Some("2026-12-31 23:59:59"), None, &[]).is_err());
+        assert!(Authorization::parse(None, Some(("9:00", "17:00")), &[]).is_err());
+        assert!(Authorization::parse(None, Some(("09:00", "24:00")), &[]).is_err());
+        assert!(Authorization::parse(None, Some(("09:00", "09:00")), &[]).is_err());
+        assert!(Authorization::parse(None, None, &["nonsense".to_string()]).is_err());
+    }
+
+    #[test]
+    fn standard_testing_window_allows_only_its_hours() {
+        let scope = policy_with(None, Some(("09:00", "17:00")), &[]);
+        assert_eq!(scope.time_violation(at("2026-06-01T09:00:00Z")), None);
+        assert_eq!(scope.time_violation(at("2026-06-01T16:59:00Z")), None);
+        assert_eq!(
+            scope.time_violation(at("2026-06-01T08:59:00Z")),
+            Some(PolicyViolation::OutsideTestingWindow)
+        );
+        assert_eq!(
+            scope.time_violation(at("2026-06-01T17:00:00Z")),
+            Some(PolicyViolation::OutsideTestingWindow)
+        );
+    }
+
+    #[test]
+    fn overnight_testing_window_wraps_midnight() {
+        let scope = policy_with(None, Some(("22:00", "06:00")), &[]);
+        assert_eq!(scope.time_violation(at("2026-06-01T23:30:00Z")), None);
+        assert_eq!(scope.time_violation(at("2026-06-01T02:00:00Z")), None);
+        assert_eq!(
+            scope.time_violation(at("2026-06-01T06:00:00Z")),
+            Some(PolicyViolation::OutsideTestingWindow)
+        );
+        assert_eq!(
+            scope.time_violation(at("2026-06-01T12:00:00Z")),
+            Some(PolicyViolation::OutsideTestingWindow)
+        );
+    }
+
+    #[test]
+    fn allowed_classes_restrict_per_hypothesis_classes() {
+        let scope = policy_with(None, None, &["idor", "code_exec"]);
+        let now = at("2026-06-01T12:00:00Z");
+        assert_eq!(scope.policy_violation(VulnClass::Idor, now), None);
+        assert_eq!(scope.policy_violation(VulnClass::Rce, now), None);
+        assert_eq!(
+            scope.policy_violation(VulnClass::AuthBypass, now),
+            Some(PolicyViolation::DisallowedClass)
+        );
+        let open = policy_with(None, None, &[]);
+        assert_eq!(open.policy_violation(VulnClass::AuthBypass, now), None);
+    }
 
     #[test]
     fn classifies_loopback_and_lab_hosts() {

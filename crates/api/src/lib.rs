@@ -10,7 +10,9 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
-use harness_core::ledger::{AttemptResult, CoverageSummary, Ledger, LedgerEntry, ProofRecord};
+use harness_core::ledger::{
+    tokens_per_confirmed, AttemptResult, CoverageSummary, Ledger, LedgerEntry, ProofRecord,
+};
 use serde_json::{json, Value};
 use tokio_stream::{wrappers::IntervalStream, StreamExt};
 
@@ -119,7 +121,9 @@ fn metrics(entries: &[LedgerEntry]) -> Value {
     let mut tried = 0usize;
     let mut pending = 0usize;
     let mut confirmed = 0usize;
-    let mut discarded = 0usize;
+    let mut likely = 0usize;
+    let mut rejected = 0usize;
+    let mut inconclusive = 0usize;
     let mut tokens = 0u64;
     let mut tool_ms = 0u64;
     for entry in entries {
@@ -129,12 +133,14 @@ fn metrics(entries: &[LedgerEntry]) -> Value {
             AttemptResult::Tried => tried += 1,
             AttemptResult::FoundCandidate => pending += 1,
             AttemptResult::Confirmed => confirmed += 1,
-            AttemptResult::Discarded => discarded += 1,
+            AttemptResult::Likely => likely += 1,
+            AttemptResult::Rejected => rejected += 1,
+            AttemptResult::Inconclusive => inconclusive += 1,
         }
     }
-    let verified = confirmed + discarded;
+    let verified = confirmed + likely + rejected;
     let candidate_rejection_rate =
-        (verified > 0).then(|| discarded as f64 * 100.0 / verified as f64);
+        (verified > 0).then(|| rejected as f64 * 100.0 / verified as f64);
 
     json!({
         "entries": entries.len(),
@@ -142,12 +148,15 @@ fn metrics(entries: &[LedgerEntry]) -> Value {
         "pending": pending,
         "candidates": pending,
         "confirmed": confirmed,
-        "discarded": discarded,
+        "likely": likely,
+        "rejected": rejected,
+        "inconclusive": inconclusive,
         "verified": verified,
         "candidate_rejection_rate": candidate_rejection_rate,
+        "total_tokens": tokens,
         "tokens": tokens,
+        "tokens_per_confirmed_finding": tokens_per_confirmed(tokens, confirmed),
         "tool_ms": tool_ms,
-        "cost_per_confirmed": (confirmed > 0).then(|| tokens as f64 / confirmed as f64),
     })
 }
 
@@ -268,7 +277,7 @@ const INDEX: &str = r#"<!doctype html>
   table { width: 100%; border-collapse: collapse; background: #151c24; border: 1px solid #24303d; border-radius: 8px; overflow: hidden; }
   th, td { text-align: left; padding: 7px 10px; border-bottom: 1px solid #1f2a35; vertical-align: top; }
   th { color: #8fa8c0; font-weight: 600; font-size: 11px; text-transform: uppercase; letter-spacing: .06em; }
-  .confirmed { color: #6ee7a8; } .discarded { color: #f29b9b; } .candidate { color: #f2d479; } .tried { color: #9fb2c6; }
+  .confirmed { color: #6ee7a8; } .likely { color: #8fc2f2; } .rejected { color: #f29b9b; } .inconclusive { color: #c3a6f2; } .candidate { color: #f2d479; } .tried { color: #9fb2c6; }
   .tested { color: #8fc2f2; } .partial { color: #f2d479; } .discovered { color: #9fb2c6; }
   .badge { display: inline-block; padding: 1px 8px; border-radius: 999px; border: 1px solid currentColor; font-size: 10px; text-transform: uppercase; letter-spacing: .05em; }
   .muted { color: #73879b; }
@@ -291,20 +300,22 @@ function esc(value) {
   return String(value ?? '').replace(/[&<>"']/g, ch => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
 }
 function render(entries, proofs) {
-  const counts = { tried: 0, found_candidate: 0, confirmed: 0, discarded: 0 };
+  const counts = { tried: 0, found_candidate: 0, confirmed: 0, likely: 0, rejected: 0, inconclusive: 0 };
   let tokens = 0;
   entries.forEach(e => { counts[e.result] = (counts[e.result] || 0) + 1; tokens += Number(e.cost_tokens || 0); });
-  const perFinding = counts.confirmed ? (tokens / counts.confirmed) : null;
-  const verified = counts.confirmed + counts.discarded;
-  const fpRate = verified ? (counts.discarded * 100 / verified) : null;
+  const perFinding = counts.confirmed ? Math.floor(tokens / counts.confirmed) : null;
+  const verified = counts.confirmed + counts.likely + counts.rejected;
+  const rejectionRate = verified ? (counts.rejected * 100 / verified) : null;
   const cards = [
     ['attempts', entries.length],
     ['pending', counts.found_candidate],
     ['confirmed', counts.confirmed],
-    ['discarded', counts.discarded],
-    ['FP rate', fpRate === null ? 'n/a' : fpRate.toFixed(0) + '%'],
-    ['tokens', tokens],
-    ['tokens / confirmed', perFinding === null ? 'n/a' : perFinding.toFixed(1)],
+    ['likely', counts.likely],
+    ['rejected', counts.rejected],
+    ['inconclusive', counts.inconclusive],
+    ['rejection rate', rejectionRate === null ? 'n/a' : rejectionRate.toFixed(0) + '%'],
+    ['total tokens', tokens],
+    ['tokens / confirmed', perFinding === null ? 'n/a' : perFinding],
   ];
   document.getElementById('cards').innerHTML = cards.map(([label, value]) =>
     '<div class="card"><b>' + esc(value) + '</b><span>' + esc(label) + '</span></div>').join('');

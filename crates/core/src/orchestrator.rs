@@ -172,7 +172,7 @@ impl Planner for MockPlanner {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedProof {
-    pub confirmed: bool,
+    pub verdict: AttemptResult,
     pub kind: Option<String>,
     pub evidence: String,
     pub steps: Vec<String>,
@@ -318,7 +318,9 @@ pub struct EngagementSummary {
     pub attempted: usize,
     pub candidates: usize,
     pub confirmed: usize,
-    pub discarded: usize,
+    pub likely: usize,
+    pub rejected: usize,
+    pub inconclusive: usize,
     pub skipped_duplicates: usize,
     pub errors: usize,
     pub iterations: usize,
@@ -333,7 +335,9 @@ impl EngagementSummary {
         println!("attempted:         {}", self.attempted);
         println!("candidates:        {}", self.candidates);
         println!("confirmed:         {}", self.confirmed);
-        println!("discarded:         {}", self.discarded);
+        println!("likely:            {}", self.likely);
+        println!("rejected:          {}", self.rejected);
+        println!("inconclusive:      {}", self.inconclusive);
         println!("skipped (deduped): {}", self.skipped_duplicates);
         println!("errors:            {}", self.errors);
         if self.budget_halted {
@@ -347,7 +351,9 @@ enum TaskOutcome {
     Attempted {
         pending: usize,
         confirmed: usize,
-        discarded: usize,
+        likely: usize,
+        rejected: usize,
+        inconclusive: usize,
         cost_tokens: u64,
     },
     Error {
@@ -450,6 +456,11 @@ impl Orchestrator {
         scope: &Scope,
         enabled_tools: &[String],
     ) -> Result<EngagementSummary, HarnessError> {
+        if let Some(violation) = scope.time_violation(chrono::Utc::now()) {
+            return Err(HarnessError::Config(format!(
+                "engagement authorization policy: {violation}"
+            )));
+        }
         let mut summary = EngagementSummary::default();
         let lease = self.token_lease.unwrap_or_else(|| {
             let limit = self.budget.max_tokens.unwrap_or(0);
@@ -722,7 +733,50 @@ impl Orchestrator {
 
         loop {
             while agents.len() < self.max_concurrency {
-                let Some(_) = queue.peek() else { break };
+                let Some(next) = queue.peek() else { break };
+                let violation = plan_scope.policy_violation(next.class, chrono::Utc::now());
+                if let Some(violation) = violation {
+                    let Some(hypothesis) = queue.next() else {
+                        break;
+                    };
+                    let detail = format!(
+                        "engagement authorization policy blocked the hypothesis: {violation}"
+                    );
+                    self.ledger
+                        .record(&LedgerEntry::new(
+                            hypothesis.target.clone(),
+                            hypothesis.class,
+                            detail.clone(),
+                            "policy",
+                            AttemptResult::Tried,
+                            0,
+                        ))
+                        .await?;
+                    self.ledger
+                        .record_hypothesis(&HypothesisRecord {
+                            id: uuid::Uuid::new_v4(),
+                            dedupe_key: hypothesis.dedupe_key(),
+                            target: hypothesis.target.clone(),
+                            method: hypothesis.method.clone(),
+                            route: hypothesis.route.clone(),
+                            parameter: hypothesis.parameter.clone(),
+                            vuln_class: hypothesis.class,
+                            actor_role: hypothesis.actor.clone(),
+                            technique: hypothesis.technique.clone(),
+                            priority: hypothesis.priority,
+                            status: "error".to_string(),
+                        })
+                        .await?;
+                    tracing::warn!(
+                        target = %hypothesis.target,
+                        class = %hypothesis.class,
+                        violation = violation.as_str(),
+                        "refusing to run: engagement authorization policy"
+                    );
+                    summary.errors += 1;
+                    ran += 1;
+                    continue;
+                }
                 if self.budget.exhausted(tokens.tokens_seen(), *invocations) {
                     break;
                 }
@@ -778,14 +832,18 @@ impl Orchestrator {
                 Ok(TaskOutcome::Attempted {
                     pending,
                     confirmed,
-                    discarded,
+                    likely,
+                    rejected,
+                    inconclusive,
                     cost_tokens,
                 }) => {
                     summary.attempted += 1;
                     tokens.settle(cost_tokens);
                     summary.confirmed += confirmed;
-                    summary.discarded += discarded;
-                    summary.candidates += pending + confirmed + discarded;
+                    summary.likely += likely;
+                    summary.rejected += rejected;
+                    summary.inconclusive += inconclusive;
+                    summary.candidates += pending + confirmed + likely + rejected + inconclusive;
                 }
                 Ok(TaskOutcome::Error { invoked }) => {
                     summary.errors += 1;
@@ -945,7 +1003,9 @@ async fn run_hypothesis(
             }
             let mut pending = 0usize;
             let mut confirmed = 0usize;
-            let mut discarded = 0usize;
+            let mut likely = 0usize;
+            let mut rejected = 0usize;
+            let mut inconclusive = 0usize;
 
             for (index, finding_location) in targets.into_iter().enumerate() {
                 let verify_location = match &finding_location {
@@ -984,11 +1044,7 @@ async fn run_hypothesis(
                 };
                 match verifier.verify(&verify_target).await {
                     Ok(Some(proof)) => {
-                        let outcome = if proof.confirmed {
-                            AttemptResult::Confirmed
-                        } else {
-                            AttemptResult::Discarded
-                        };
+                        let outcome = proof.verdict;
                         let mut record = ProofRecord::new(
                             entry.id,
                             outcome,
@@ -1004,10 +1060,11 @@ async fn run_hypothesis(
                         } else if let Err(err) = ledger.set_result(entry.id, outcome).await {
                             tracing::warn!(%err, "failed to set verified result");
                         } else {
-                            if proof.confirmed {
-                                confirmed += 1;
-                            } else {
-                                discarded += 1;
+                            match outcome {
+                                AttemptResult::Confirmed => confirmed += 1,
+                                AttemptResult::Likely => likely += 1,
+                                AttemptResult::Rejected => rejected += 1,
+                                _ => inconclusive += 1,
                             }
                             let _ = ledger
                                 .set_hypothesis_status(&hypothesis.dedupe_key(), outcome.as_str())
@@ -1038,8 +1095,10 @@ async fn run_hypothesis(
 
             let status = if confirmed > 0 {
                 "confirmed"
-            } else if discarded > 0 {
-                "discarded"
+            } else if likely > 0 {
+                "likely"
+            } else if rejected > 0 {
+                "rejected"
             } else if positive {
                 "found_candidate"
             } else {
@@ -1060,7 +1119,9 @@ async fn run_hypothesis(
             TaskOutcome::Attempted {
                 pending,
                 confirmed,
-                discarded,
+                likely,
+                rejected,
+                inconclusive,
                 cost_tokens,
             }
         }
@@ -1164,7 +1225,7 @@ mod tests {
         ) -> Result<Option<VerifiedProof>, HarnessError> {
             if hypothesis.location.ends_with("/one") {
                 Ok(Some(VerifiedProof {
-                    confirmed: true,
+                    verdict: AttemptResult::Confirmed,
                     kind: Some("test".to_string()),
                     evidence: "one confirmed".to_string(),
                     steps: Vec::new(),
@@ -1172,7 +1233,7 @@ mod tests {
                 }))
             } else if hypothesis.location.ends_with("/two") {
                 Ok(Some(VerifiedProof {
-                    confirmed: false,
+                    verdict: AttemptResult::Rejected,
                     kind: None,
                     evidence: "two discarded".to_string(),
                     steps: Vec::new(),
@@ -1207,7 +1268,7 @@ mod tests {
         assert_eq!(summary.hypotheses, 1);
         assert_eq!(summary.attempted, 1);
         assert_eq!(summary.confirmed, 1);
-        assert_eq!(summary.discarded, 1);
+        assert_eq!(summary.rejected, 1);
         assert_eq!(summary.candidates, 3);
     }
 
@@ -1224,6 +1285,108 @@ mod tests {
                 "",
             )])
         }
+    }
+
+    struct ClassPlanner;
+
+    #[async_trait]
+    impl Planner for ClassPlanner {
+        async fn decompose(&self, _scope: &Scope) -> Result<Vec<Hypothesis>, HarnessError> {
+            Ok(vec![
+                Hypothesis::new(
+                    "http://127.0.0.1:3000",
+                    VulnClass::Idor,
+                    "read another account's object",
+                    0.9,
+                    "",
+                ),
+                Hypothesis::new(
+                    "http://127.0.0.1:3000",
+                    VulnClass::Rce,
+                    "execute an operator command",
+                    0.8,
+                    "",
+                ),
+            ])
+        }
+    }
+
+    struct CountingTool {
+        invocations: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl SecurityTool for CountingTool {
+        fn name(&self) -> &str {
+            "counting"
+        }
+
+        fn capabilities(&self) -> ToolCapabilities {
+            ToolCapabilities {
+                categories: vec![VulnClass::Idor, VulnClass::Rce],
+                mode: ToolMode::Passive,
+            }
+        }
+
+        async fn invoke(&self, task: ToolTask) -> Result<ToolOutput, crate::tool::ToolError> {
+            self.invocations
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(ToolOutput::new("counting", task.target, Vec::new()))
+        }
+    }
+
+    #[tokio::test]
+    async fn expired_engagements_are_refused_before_discovery() {
+        let ledger = Ledger::in_memory().await.expect("ledger");
+        let mut registry = ToolRegistry::new();
+        registry.register(std::sync::Arc::new(SplitTool));
+        let orchestrator = Orchestrator::new(registry, ledger, "agent-1");
+        let authorization =
+            crate::scope::Authorization::parse(Some("2020-01-01T00:00:00Z"), None, &[])
+                .expect("authorization");
+        let scope = scope().with_authorization(authorization);
+
+        let error = orchestrator
+            .run(&MockPlanner::new(1), &scope, &["split".to_string()])
+            .await
+            .expect_err("expired engagement must be refused");
+        assert!(error.to_string().contains("expired"));
+    }
+
+    #[tokio::test]
+    async fn allowed_classes_block_disallowed_hypotheses_before_dispatch() {
+        let ledger = Ledger::in_memory().await.expect("ledger");
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut registry = ToolRegistry::new();
+        registry.register(std::sync::Arc::new(CountingTool {
+            invocations: std::sync::Arc::clone(&calls),
+        }));
+        let orchestrator = Orchestrator::new(registry, ledger.clone(), "agent-1");
+        let authorization = crate::scope::Authorization::parse(None, None, &["idor".to_string()])
+            .expect("authorization");
+        let scope =
+            Scope::new(vec!["http://127.0.0.1:3000".to_string()]).with_authorization(authorization);
+
+        let summary = orchestrator
+            .run(&ClassPlanner, &scope, &["counting".to_string()])
+            .await
+            .expect("run");
+
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(summary.errors, 1);
+        let hypotheses = ledger.hypotheses().await.expect("hypotheses");
+        let blocked = hypotheses
+            .iter()
+            .find(|record| record.vuln_class == VulnClass::Rce)
+            .expect("blocked row");
+        assert_eq!(blocked.status, "error");
+        let audit = ledger.entries().await.expect("entries");
+        let policy_rows: Vec<_> = audit
+            .iter()
+            .filter(|entry| entry.agent_id == "policy")
+            .collect();
+        assert_eq!(policy_rows.len(), 1);
+        assert!(policy_rows[0].technique.contains("disallowed_class"));
     }
 
     #[tokio::test]

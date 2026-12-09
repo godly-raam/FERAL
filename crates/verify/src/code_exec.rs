@@ -123,13 +123,13 @@ impl Verifier for CodeExecVerifier {
         }
 
         let Some(hit) = hit else {
-            return Ok(Some(Verdict::discarded(format!(
+            return Ok(Some(Verdict::rejected(format!(
                 "no command execution callback reached the verifier listener; probes: {}",
                 probes.join("; ")
             ))));
         };
         if listener.saw(&control) {
-            return Ok(Some(Verdict::discarded(
+            return Ok(Some(Verdict::rejected(
                 "control token was requested before it was ever sent".to_string(),
             )));
         }
@@ -230,7 +230,8 @@ mod tests {
                 assert!(proof.evidence.contains("control token"));
                 assert!(proof.reproducible_steps.len() >= 5);
             }
-            Verdict::Discarded { reason } => panic!("expected confirmation, got: {reason}"),
+            Verdict::Rejected { reason } => panic!("expected confirmation, got: {reason}"),
+            other => panic!("unexpected verdict: {other:?}"),
         }
 
         let verdict = verifier
@@ -242,7 +243,7 @@ mod tests {
             .expect("verify")
             .expect("rce is supported");
         assert!(
-            matches!(verdict, Verdict::Discarded { .. }),
+            matches!(verdict, Verdict::Rejected { .. }),
             "sanitised endpoint must be discarded, got {verdict:?}"
         );
     }

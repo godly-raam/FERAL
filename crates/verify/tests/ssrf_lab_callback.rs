@@ -53,7 +53,8 @@ async fn confirms_a_server_side_fetch_and_discards_a_route_that_never_fetches() 
             assert!(proof.evidence.contains("control token"));
             assert!(proof.reproducible_steps.len() >= 4);
         }
-        Verdict::Discarded { reason } => panic!("expected callback confirmation, got: {reason}"),
+        Verdict::Rejected { reason } => panic!("expected callback confirmation, got: {reason}"),
+        other => panic!("unexpected verdict: {other:?}"),
     }
 
     let negative = candidate(
@@ -66,7 +67,7 @@ async fn confirms_a_server_side_fetch_and_discards_a_route_that_never_fetches() 
         .expect("verify")
         .expect("ssrf is supported");
     assert!(
-        matches!(verdict, Verdict::Discarded { .. }),
+        matches!(verdict, Verdict::Rejected { .. }),
         "non-fetching route must be discarded, got {verdict:?}"
     );
 

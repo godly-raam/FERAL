@@ -53,7 +53,8 @@ async fn confirms_command_execution_on_the_vulnerable_route_and_discards_the_san
             assert!(proof.evidence.contains("control token"));
             assert!(proof.reproducible_steps.len() >= 5);
         }
-        Verdict::Discarded { reason } => panic!("expected confirmation, got: {reason}"),
+        Verdict::Rejected { reason } => panic!("expected confirmation, got: {reason}"),
+        other => panic!("unexpected verdict: {other:?}"),
     }
 
     let negative = candidate(
@@ -66,7 +67,7 @@ async fn confirms_command_execution_on_the_vulnerable_route_and_discards_the_san
         .expect("verify")
         .expect("rce is supported");
     assert!(
-        matches!(verdict, Verdict::Discarded { .. }),
+        matches!(verdict, Verdict::Rejected { .. }),
         "sanitised route must be discarded, got {verdict:?}"
     );
 

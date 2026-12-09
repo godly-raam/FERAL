@@ -53,7 +53,8 @@ async fn confirms_the_admin_directory_read_and_discards_a_protected_endpoint() {
             assert!(proof.reproducible_steps.len() >= 5);
             assert!(!proof.evidence.contains("admin@juice-sh.op"));
         }
-        Verdict::Discarded { reason } => panic!("expected confirmation, got: {reason}"),
+        Verdict::Rejected { reason } => panic!("expected confirmation, got: {reason}"),
+        other => panic!("unexpected verdict: {other:?}"),
     }
 
     let negative = candidate(
@@ -66,7 +67,7 @@ async fn confirms_the_admin_directory_read_and_discards_a_protected_endpoint() {
         .expect("verify")
         .expect("auth_bypass is supported");
     assert!(
-        matches!(verdict, Verdict::Discarded { .. }),
+        matches!(verdict, Verdict::Rejected { .. }),
         "correctly protected endpoint must be discarded, got {verdict:?}"
     );
 

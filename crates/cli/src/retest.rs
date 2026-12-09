@@ -40,7 +40,13 @@ pub(crate) async fn run(
         .with_rate_limit(rate);
     let scope = Scope::new(config.scope.targets.clone())
         .with_exclude(config.scope.exclude.clone())
-        .with_rate_limit(config.scope.max_requests_per_sec);
+        .with_rate_limit(config.scope.max_requests_per_sec)
+        .with_authorization(config.scope.authorization().map_err(HarnessError::Config)?);
+    if let Some(violation) = scope.time_violation(chrono::Utc::now()) {
+        return Err(HarnessError::Config(format!(
+            "engagement authorization policy: {violation}"
+        )));
+    }
     let limiter = HostRateLimiter::new(rate);
     let mut records = Vec::new();
     for item in items {
@@ -95,6 +101,17 @@ pub(crate) async fn retest_proof(
     rate: &HostRateLimiter,
     item: ConfirmedProof,
 ) -> Result<RetestRecord, HarnessError> {
+    if let Some(violation) = scope.policy_violation(item.finding.hypothesis, chrono::Utc::now()) {
+        let record = RetestRecord::new(
+            item.proof.id,
+            item.finding.id,
+            RetestOutcome::Error,
+            "engagement authorization policy refused the retest",
+        )
+        .with_error(violation.as_str());
+        ledger.record_retest(&record).await?;
+        return Ok(record);
+    }
     let location = item.finding.endpoint_or_target.clone();
     if let Err(err) = scope::guard_in(&location, scope) {
         let record = RetestRecord::new(
@@ -155,12 +172,26 @@ pub(crate) async fn retest_proof(
             RetestOutcome::StillVulnerable,
             confirmed_summary(&item.proof, &artifact),
         ),
-        Ok(Some(Verdict::Discarded { reason })) => RetestRecord::new(
+        Ok(Some(Verdict::Rejected { reason })) => RetestRecord::new(
             item.proof.id,
             item.finding.id,
             RetestOutcome::Remediated,
             reason,
         ),
+        Ok(Some(Verdict::Likely { reason })) => RetestRecord::new(
+            item.proof.id,
+            item.finding.id,
+            RetestOutcome::Error,
+            "retest produced a likely but unconfirmed signal",
+        )
+        .with_error(reason),
+        Ok(Some(Verdict::Inconclusive { reason })) => RetestRecord::new(
+            item.proof.id,
+            item.finding.id,
+            RetestOutcome::Error,
+            "retest was inconclusive",
+        )
+        .with_error(reason),
         Ok(None) => RetestRecord::new(
             item.proof.id,
             item.finding.id,
@@ -336,6 +367,7 @@ mod tests {
     use axum::{Json, Router};
     use harness_auth::Role;
     use harness_core::ledger::{AttemptResult, LedgerEntry, ProofRecord};
+    use harness_core::scope::Authorization;
     use serde_json::{json, Value};
 
     use super::*;
@@ -519,6 +551,40 @@ mod tests {
             .expect("retest");
         assert_eq!(record.outcome, RetestOutcome::Error);
         assert!(!clean(std::slice::from_ref(&record)));
+    }
+
+    #[tokio::test]
+    async fn authorization_policy_blocks_retests_before_probing() {
+        let ledger = Ledger::in_memory().await.expect("ledger");
+        let item = seed(&ledger, "http://127.0.0.1:1").await;
+        let expired =
+            Authorization::parse(Some("2020-01-01T00:00:00Z"), None, &[]).expect("expired policy");
+        let scope = Scope::new(vec!["http://127.0.0.1:1".to_string()]).with_authorization(expired);
+        let record = retest_proof(&ledger, &auth(), &scope, &limiter(), item)
+            .await
+            .expect("retest");
+        assert_eq!(record.outcome, RetestOutcome::Error);
+        assert!(record
+            .error_detail
+            .as_deref()
+            .expect("detail")
+            .contains("expired"));
+
+        let ledger = Ledger::in_memory().await.expect("ledger");
+        let item = seed(&ledger, "http://127.0.0.1:1").await;
+        let idor_only =
+            Authorization::parse(None, None, &["auth_bypass".to_string()]).expect("class policy");
+        let scope =
+            Scope::new(vec!["http://127.0.0.1:1".to_string()]).with_authorization(idor_only);
+        let record = retest_proof(&ledger, &auth(), &scope, &limiter(), item)
+            .await
+            .expect("retest");
+        assert_eq!(record.outcome, RetestOutcome::Error);
+        assert!(record
+            .error_detail
+            .as_deref()
+            .expect("detail")
+            .contains("disallowed_class"));
     }
 
     #[tokio::test]

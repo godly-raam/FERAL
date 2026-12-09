@@ -37,6 +37,28 @@ pub struct ScopeConfig {
     pub targets: Vec<String>,
     pub exclude: Vec<String>,
     pub max_requests_per_sec: Option<u32>,
+    pub expires_at: Option<String>,
+    pub testing_window: Option<TestingWindow>,
+    pub allowed_classes: Vec<String>,
+}
+
+impl ScopeConfig {
+    pub fn authorization(&self) -> Result<scope::Authorization, String> {
+        scope::Authorization::parse(
+            self.expires_at.as_deref(),
+            self.testing_window
+                .as_ref()
+                .map(|window| (window.start_utc.as_str(), window.end_utc.as_str())),
+            &self.allowed_classes,
+        )
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Default, PartialEq, Eq)]
+#[serde(deny_unknown_fields, default)]
+pub struct TestingWindow {
+    pub start_utc: String,
+    pub end_utc: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -431,6 +453,7 @@ impl EngagementConfig {
                 "scope.max_requests_per_sec must be at least 1".to_string(),
             ));
         }
+        self.scope.authorization().map_err(HarnessError::Config)?;
         let mut seen = std::collections::HashSet::new();
         for role in &self.verify.auth.roles {
             if role.name.trim().is_empty() {

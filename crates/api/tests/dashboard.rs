@@ -29,7 +29,7 @@ async fn serves_the_dashboard_and_summary() {
         VulnClass::Idor,
         "public catalog",
         "agent-1",
-        AttemptResult::Discarded,
+        AttemptResult::Rejected,
         0,
     );
     ledger.record(&noisy).await.expect("record noisy");
@@ -51,8 +51,12 @@ async fn serves_the_dashboard_and_summary() {
         .await
         .expect("json");
     assert_eq!(summary["confirmed"], 1);
-    assert_eq!(summary["discarded"], 1);
+    assert_eq!(summary["likely"], 0);
+    assert_eq!(summary["rejected"], 1);
+    assert_eq!(summary["inconclusive"], 0);
     assert_eq!(summary["tokens"], 120);
+    assert_eq!(summary["total_tokens"], 120);
+    assert_eq!(summary["tokens_per_confirmed_finding"], 120);
     assert_eq!(summary["proofs"], 1);
     assert_eq!(summary["verified"], 2);
     assert_eq!(summary["candidate_rejection_rate"], 50.0);
@@ -137,6 +141,8 @@ async fn empty_ledger_renders_zero_coverage_without_panicking() {
         .await
         .expect("json");
     assert_eq!(summary["coverage"]["discovered_endpoints"], 0);
+    assert_eq!(summary["confirmed"], 0);
+    assert!(summary["tokens_per_confirmed_finding"].is_null());
 
     let page = reqwest::get(format!("{base}/"))
         .await

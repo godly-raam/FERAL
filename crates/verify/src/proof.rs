@@ -68,12 +68,26 @@ impl ProofArtifact {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Verdict {
     Confirmed(ProofArtifact),
-    Discarded { reason: String },
+    Likely { reason: String },
+    Rejected { reason: String },
+    Inconclusive { reason: String },
 }
 
 impl Verdict {
-    pub fn discarded(reason: impl Into<String>) -> Self {
-        Verdict::Discarded {
+    pub fn likely(reason: impl Into<String>) -> Self {
+        Verdict::Likely {
+            reason: reason.into(),
+        }
+    }
+
+    pub fn rejected(reason: impl Into<String>) -> Self {
+        Verdict::Rejected {
+            reason: reason.into(),
+        }
+    }
+
+    pub fn inconclusive(reason: impl Into<String>) -> Self {
+        Verdict::Inconclusive {
             reason: reason.into(),
         }
     }

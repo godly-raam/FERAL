@@ -13,6 +13,19 @@ targets = ["http://127.0.0.1:3000"]
 # exclude = ["billing.example.com", "*/logout", "*/delete-account"]
 # Per-host cap for discovery and replay. Unset keeps the 5 req/s default.
 # max_requests_per_sec = 3
+#
+# Authorization guardrails, enforced in Rust before any active probe, verifier
+# or retest. Unset fields impose no constraint.
+# RFC 3339 UTC instant after which testing and retests are refused.
+# expires_at = "2026-12-31T23:59:59Z"
+# Allowed testing window in 24-hour "HH:MM" UTC. An overnight window such as
+# "22:00".."06:00" wraps midnight. Outside the window every probe is refused.
+# [scope.testing_window]
+# start_utc = "09:00"
+# end_utc = "17:00"
+# Allowlist of vulnerability classes. Empty means every class is permitted.
+# "code_exec" is accepted as an alias for "rce".
+# allowed_classes = ["idor", "auth_bypass"]
 
 [planner]
 # "mock" runs the deterministic baseline planner with no API calls.

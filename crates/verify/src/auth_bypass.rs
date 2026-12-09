@@ -83,13 +83,13 @@ impl Verifier for AuthBypassVerifier {
         let auth = target.auth();
         let anon = self.probe(auth, base, &template, &Role::anon()).await?;
         if anon.is_success() {
-            return Ok(Some(Verdict::discarded(format!(
+            return Ok(Some(Verdict::rejected(format!(
                 "no authentication boundary: {} {} answered HTTP {} without a session",
                 template.method, template.path, anon.status
             ))));
         }
         if !anon.is_denied() {
-            return Ok(Some(Verdict::discarded(format!(
+            return Ok(Some(Verdict::rejected(format!(
                 "unauthenticated control returned HTTP {} instead of 401/403 or a login redirect",
                 anon.status
             ))));
@@ -165,7 +165,7 @@ the owner {} receives HTTP {}; anonymous request -> HTTP {}; structural diff: {}
 
         let user = self.probe(auth, base, &template, &accounts.low).await?;
         if !user.is_success() {
-            return Ok(Some(Verdict::discarded(format!(
+            return Ok(Some(Verdict::rejected(format!(
                 "correctly protected: {} {} returned HTTP {} to {} after HTTP {} anonymously",
                 template.method, template.path, user.status, accounts.low.name, anon.status
             ))));
@@ -185,7 +185,7 @@ the owner {} receives HTTP {}; anonymous request -> HTTP {}; structural diff: {}
             }
         }
         if privileged.is_empty() {
-            return Ok(Some(Verdict::discarded(format!(
+            return Ok(Some(Verdict::rejected(format!(
                 "{} {} returned HTTP {} to {} but exposed no other account's identifiers ({} byte body)",
                 template.method,
                 template.path,
@@ -367,7 +367,8 @@ mod tests {
                 assert!(proof.curl.is_some());
                 assert!(!proof.evidence.contains("b@example.test"));
             }
-            Verdict::Discarded { reason } => panic!("expected confirmation: {reason}"),
+            Verdict::Rejected { reason } => panic!("expected confirmation: {reason}"),
+            other => panic!("unexpected verdict: {other:?}"),
         }
     }
 
@@ -380,7 +381,7 @@ mod tests {
             .await
             .expect("verify")
             .expect("auth_bypass recipe");
-        assert!(matches!(verdict, Verdict::Discarded { .. }));
+        assert!(matches!(verdict, Verdict::Rejected { .. }));
     }
 
     #[tokio::test]

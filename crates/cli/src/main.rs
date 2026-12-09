@@ -451,19 +451,37 @@ impl CandidateVerifier for EngineVerifier {
         };
 
         match self.engine.verify(&candidate).await {
-            Ok(Some(Verdict::Confirmed(proof))) => Ok(Some(VerifiedProof {
-                confirmed: true,
-                kind: Some(proof.kind.as_str().to_string()),
-                evidence: proof.evidence,
-                steps: proof.reproducible_steps,
-                curl: proof.curl,
-            })),
-            Ok(Some(Verdict::Discarded { reason })) => Ok(Some(VerifiedProof {
-                confirmed: false,
-                kind: None,
-                evidence: reason,
-                steps: vec!["Independent replay produced no proof artifact".to_string()],
-                curl: None,
+            Ok(Some(verdict)) => Ok(Some(match verdict {
+                Verdict::Confirmed(proof) => VerifiedProof {
+                    verdict: AttemptResult::Confirmed,
+                    kind: Some(proof.kind.as_str().to_string()),
+                    evidence: proof.evidence,
+                    steps: proof.reproducible_steps,
+                    curl: proof.curl,
+                },
+                Verdict::Likely { reason } => VerifiedProof {
+                    verdict: AttemptResult::Likely,
+                    kind: None,
+                    evidence: reason,
+                    steps: vec![
+                        "Passive signal only; exploitability needs manual confirmation".to_string(),
+                    ],
+                    curl: None,
+                },
+                Verdict::Rejected { reason } => VerifiedProof {
+                    verdict: AttemptResult::Rejected,
+                    kind: None,
+                    evidence: reason,
+                    steps: vec!["Independent replay produced no proof artifact".to_string()],
+                    curl: None,
+                },
+                Verdict::Inconclusive { reason } => VerifiedProof {
+                    verdict: AttemptResult::Inconclusive,
+                    kind: None,
+                    evidence: reason,
+                    steps: vec!["Verification did not complete reliably".to_string()],
+                    curl: None,
+                },
             })),
             Ok(None) => Ok(None),
             Err(err) => Err(HarnessError::Config(format!("verification failed: {err}"))),
@@ -563,7 +581,8 @@ pub(crate) async fn run_engagement(
 
     let scope = Scope::new(config.scope.targets.clone())
         .with_exclude(config.scope.exclude.clone())
-        .with_rate_limit(config.scope.max_requests_per_sec);
+        .with_rate_limit(config.scope.max_requests_per_sec)
+        .with_authorization(config.scope.authorization().map_err(HarnessError::Config)?);
     let summary = orchestrator
         .run(planner, &scope, &config.tools.enabled)
         .await?;
@@ -627,12 +646,14 @@ async fn ingest_config(config: &EngagementConfig, ledger: &Ledger) -> Result<(),
 }
 
 /// Independently replay every FoundCandidate row. A row only becomes confirmed
-/// when the verifier produces a proof artifact; otherwise it is discarded with
-/// the verifier's reason recorded next to it.
+/// when the verifier produces a proof artifact; otherwise it is rejected,
+/// marked likely or inconclusive with the verifier's reason next to it.
 pub(crate) struct VerifyStats {
     pub total: usize,
     pub confirmed: usize,
-    pub discarded: usize,
+    pub likely: usize,
+    pub rejected: usize,
+    pub inconclusive: usize,
     pub skipped: usize,
     pub errors: usize,
 }
@@ -640,11 +661,13 @@ pub(crate) struct VerifyStats {
 impl VerifyStats {
     pub fn report(&self) {
         println!();
-        println!("candidates: {}", self.total);
-        println!("confirmed:  {}", self.confirmed);
-        println!("discarded:  {}", self.discarded);
-        println!("skipped:    {}", self.skipped);
-        println!("errors:     {}", self.errors);
+        println!("candidates:   {}", self.total);
+        println!("confirmed:    {}", self.confirmed);
+        println!("likely:       {}", self.likely);
+        println!("rejected:     {}", self.rejected);
+        println!("inconclusive: {}", self.inconclusive);
+        println!("skipped:      {}", self.skipped);
+        println!("errors:       {}", self.errors);
     }
 }
 
@@ -664,6 +687,14 @@ fn matching_hypothesis_key(hypotheses: &[HypothesisRecord], entry: &LedgerEntry)
 
 pub(crate) async fn verify_config(config: &EngagementConfig) -> Result<VerifyStats, HarnessError> {
     let ledger = Ledger::open(&config.ledger.path).await?;
+    let policy = Scope::new(config.scope.targets.clone())
+        .with_exclude(config.scope.exclude.clone())
+        .with_authorization(config.scope.authorization().map_err(HarnessError::Config)?);
+    if let Some(violation) = policy.time_violation(chrono::Utc::now()) {
+        return Err(HarnessError::Config(format!(
+            "engagement authorization policy: {violation}"
+        )));
+    }
 
     let hypotheses = Arc::new(ledger.hypotheses().await?);
     let candidates = ledger.candidates().await?;
@@ -671,7 +702,9 @@ pub(crate) async fn verify_config(config: &EngagementConfig) -> Result<VerifySta
     let mut stats = VerifyStats {
         total,
         confirmed: 0,
-        discarded: 0,
+        likely: 0,
+        rejected: 0,
+        inconclusive: 0,
         skipped: 0,
         errors: 0,
     };
@@ -694,14 +727,21 @@ pub(crate) async fn verify_config(config: &EngagementConfig) -> Result<VerifySta
     ));
 
     enum Outcome {
-        Confirmed(String, String),
-        Discarded(String, String),
+        Verdict(AttemptResult, String, String),
         Skipped(String, VulnClass),
         Error(String, String),
     }
 
     let mut tasks = tokio::task::JoinSet::new();
     for entry in candidates {
+        if let Some(violation) = policy.policy_violation(entry.hypothesis, chrono::Utc::now()) {
+            stats.errors += 1;
+            eprintln!(
+                "blocked {} [{}]: engagement authorization policy {violation}",
+                entry.endpoint_or_target, entry.hypothesis
+            );
+            continue;
+        }
         let engine = Arc::clone(&engine);
         let ledger = Arc::clone(&ledger);
         let permits = Arc::clone(&permits);
@@ -721,43 +761,53 @@ pub(crate) async fn verify_config(config: &EngagementConfig) -> Result<VerifySta
             };
             match engine.verify(&candidate).await {
                 Ok(Some(Verdict::Confirmed(artifact))) => {
+                    let kind = Some(artifact.kind.as_str().to_string());
                     let mut proof = ProofRecord::new(
                         entry.id,
                         AttemptResult::Confirmed,
-                        Some(artifact.kind.as_str().to_string()),
+                        kind.clone(),
                         artifact.evidence.clone(),
                         artifact.reproducible_steps.clone(),
                     );
                     if let Some(curl) = artifact.curl.clone() {
                         proof = proof.with_curl(curl);
                     }
+                    let evidence = artifact.evidence.clone();
+                    let outcome = AttemptResult::Confirmed;
                     if let Err(err) = ledger.record_proof(&proof).await {
                         return Outcome::Error(location, err.to_string());
                     }
-                    if let Err(err) = ledger.set_result(entry.id, AttemptResult::Confirmed).await {
+                    if let Err(err) = ledger.set_result(entry.id, outcome).await {
                         return Outcome::Error(location, err.to_string());
                     }
                     if let Some(key) = &dedupe_key {
                         let verdict = VerdictRecord {
                             dedupe_key: key.clone(),
                             ledger_id: Some(entry.id),
-                            outcome: AttemptResult::Confirmed.as_str().to_string(),
-                            kind: Some(artifact.kind.as_str().to_string()),
-                            evidence: artifact.evidence.clone(),
+                            outcome: outcome.as_str().to_string(),
+                            kind,
+                            evidence: evidence.clone(),
                         };
                         if let Err(err) = ledger.record_verdict(&verdict).await {
                             return Outcome::Error(location, err.to_string());
                         }
-                        if let Err(err) = ledger.set_hypothesis_status(key, "confirmed").await {
+                        if let Err(err) = ledger.set_hypothesis_status(key, outcome.as_str()).await
+                        {
                             return Outcome::Error(location, err.to_string());
                         }
                     }
-                    Outcome::Confirmed(location, artifact.evidence)
+                    Outcome::Verdict(outcome, location, evidence)
                 }
-                Ok(Some(Verdict::Discarded { reason })) => {
+                Ok(Some(other)) => {
+                    let (outcome, reason) = match other {
+                        Verdict::Likely { reason } => (AttemptResult::Likely, reason),
+                        Verdict::Rejected { reason } => (AttemptResult::Rejected, reason),
+                        Verdict::Inconclusive { reason } => (AttemptResult::Inconclusive, reason),
+                        Verdict::Confirmed(_) => unreachable!(),
+                    };
                     let proof = ProofRecord::new(
                         entry.id,
-                        AttemptResult::Discarded,
+                        outcome,
                         None,
                         reason.clone(),
                         vec!["Independent replay produced no proof artifact".to_string()],
@@ -765,25 +815,26 @@ pub(crate) async fn verify_config(config: &EngagementConfig) -> Result<VerifySta
                     if let Err(err) = ledger.record_proof(&proof).await {
                         return Outcome::Error(location, err.to_string());
                     }
-                    if let Err(err) = ledger.set_result(entry.id, AttemptResult::Discarded).await {
+                    if let Err(err) = ledger.set_result(entry.id, outcome).await {
                         return Outcome::Error(location, err.to_string());
                     }
                     if let Some(key) = &dedupe_key {
                         let verdict = VerdictRecord {
                             dedupe_key: key.clone(),
                             ledger_id: Some(entry.id),
-                            outcome: AttemptResult::Discarded.as_str().to_string(),
+                            outcome: outcome.as_str().to_string(),
                             kind: None,
                             evidence: reason.clone(),
                         };
                         if let Err(err) = ledger.record_verdict(&verdict).await {
                             return Outcome::Error(location, err.to_string());
                         }
-                        if let Err(err) = ledger.set_hypothesis_status(key, "discarded").await {
+                        if let Err(err) = ledger.set_hypothesis_status(key, outcome.as_str()).await
+                        {
                             return Outcome::Error(location, err.to_string());
                         }
                     }
-                    Outcome::Discarded(location, reason)
+                    Outcome::Verdict(outcome, location, reason)
                 }
                 Ok(None) => Outcome::Skipped(location, entry.hypothesis),
                 Err(err) => Outcome::Error(location, err.to_string()),
@@ -793,13 +844,14 @@ pub(crate) async fn verify_config(config: &EngagementConfig) -> Result<VerifySta
 
     while let Some(joined) = tasks.join_next().await {
         match joined {
-            Ok(Outcome::Confirmed(location, evidence)) => {
-                stats.confirmed += 1;
-                println!("confirmed: {location} -- {evidence}");
-            }
-            Ok(Outcome::Discarded(location, reason)) => {
-                stats.discarded += 1;
-                println!("discarded: {location} -- {reason}");
+            Ok(Outcome::Verdict(outcome, location, evidence)) => {
+                match outcome {
+                    AttemptResult::Confirmed => stats.confirmed += 1,
+                    AttemptResult::Likely => stats.likely += 1,
+                    AttemptResult::Rejected => stats.rejected += 1,
+                    _ => stats.inconclusive += 1,
+                }
+                println!("{}: {location} -- {evidence}", outcome.as_str());
             }
             Ok(Outcome::Skipped(location, class)) => {
                 stats.skipped += 1;

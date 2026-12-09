@@ -52,7 +52,8 @@ async fn confirms_cross_account_basket_and_discards_public_catalog() {
             assert!(proof.evidence.contains("own-object control"));
             assert!(proof.reproducible_steps.len() >= 5);
         }
-        Verdict::Discarded { reason } => panic!("expected confirmation, discarded: {reason}"),
+        Verdict::Rejected { reason } => panic!("expected confirmation, discarded: {reason}"),
+        other => panic!("unexpected verdict: {other:?}"),
     }
 
     let negative = candidate(
@@ -66,7 +67,7 @@ async fn confirms_cross_account_basket_and_discards_public_catalog() {
         .expect("idor is supported");
 
     assert!(
-        matches!(verdict, Verdict::Discarded { .. }),
+        matches!(verdict, Verdict::Rejected { .. }),
         "public catalog must be discarded, got {verdict:?}"
     );
 

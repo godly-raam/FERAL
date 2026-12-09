@@ -135,7 +135,7 @@ async fn code_vuln_verifier_confirms_only_what_a_reproduction_proves() {
                 .await
                 .expect("verify")
             {
-                Some(Verdict::Discarded { reason }) => {
+                Some(Verdict::Rejected { reason }) => {
                     assert!(reason.contains("did not trigger"), "reason: {reason}");
                 }
                 other => panic!("expected discard for the false positive, got {other:?}"),

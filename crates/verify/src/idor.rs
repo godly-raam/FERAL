@@ -100,7 +100,7 @@ impl Verifier for IdorVerifier {
         let attack_path = attack_template.path.clone();
         let b_identifiers = attributable(&b, &attack_path);
         if b_identifiers.is_empty() {
-            return Ok(Some(Verdict::discarded(
+            return Ok(Some(Verdict::rejected(
                 "the second role has no captured identifiers, so cross-account data cannot be attributed"
                     .to_string(),
             )));
@@ -116,13 +116,13 @@ impl Verifier for IdorVerifier {
         )
         .await?;
         if anon.is_success() {
-            return Ok(Some(Verdict::discarded(format!(
+            return Ok(Some(Verdict::rejected(format!(
                 "no authentication boundary: {} {} answered HTTP {} without a session",
                 attack_template.method, attack_path, anon.status
             ))));
         }
         if !anon.is_denied() {
-            return Ok(Some(Verdict::discarded(format!(
+            return Ok(Some(Verdict::rejected(format!(
                 "anonymous control returned HTTP {} instead of 401/403 or a login redirect",
                 anon.status
             ))));
@@ -130,7 +130,7 @@ impl Verifier for IdorVerifier {
 
         let b_view = send_as(self, auth, base, &attack_template, &b, "owner control").await?;
         if !b_view.is_success() || identity_hits(&b_view.body, &b_identifiers).is_empty() {
-            return Ok(Some(Verdict::discarded(format!(
+            return Ok(Some(Verdict::rejected(format!(
                 "owner control failed: {} {} as {} returned HTTP {} without the owner's identifiers",
                 attack_template.method, attack_path, b.name, b_view.status
             ))));
@@ -138,14 +138,14 @@ impl Verifier for IdorVerifier {
 
         let attack = send_as(self, auth, base, &attack_template, &a, "cross-account").await?;
         if !attack.is_success() {
-            return Ok(Some(Verdict::discarded(format!(
+            return Ok(Some(Verdict::rejected(format!(
                 "cross-account read denied: {} {} as {} returned HTTP {}",
                 attack_template.method, attack_path, a.name, attack.status
             ))));
         }
         let leaked = identity_hits(&attack.body, &b_identifiers);
         if leaked.is_empty() {
-            return Ok(Some(Verdict::discarded(format!(
+            return Ok(Some(Verdict::rejected(format!(
                 "{} {} returned HTTP {} to {} but exposed none of {}'s identifiers",
                 attack_template.method, attack_path, attack.status, a.name, b.name
             ))));
@@ -153,14 +153,14 @@ impl Verifier for IdorVerifier {
         let own_identifiers = attributable(&a, &attack_path);
         let leaked_own = identity_hits(&attack.body, &own_identifiers);
         if !own_identifiers.is_empty() && !leaked_own.is_empty() && leaked == leaked_own {
-            return Ok(Some(Verdict::discarded(
+            return Ok(Some(Verdict::rejected(
                 "the response only carries the requesting account's identifiers".to_string(),
             )));
         }
 
         let own_template = template.render(&a.values);
         let Some(own_path) = select_own_path(&own_template, &a, &b, &attack_path) else {
-            return Ok(Some(Verdict::discarded(
+            return Ok(Some(Verdict::rejected(
                 "no own-object control: the route has no identifier to swap and role A has no numeric identity"
                     .to_string(),
             )));
@@ -171,19 +171,19 @@ impl Verifier for IdorVerifier {
         };
         let own = send_as(self, auth, base, &own_template, &a, "own-object control").await?;
         if !own.is_success() {
-            return Ok(Some(Verdict::discarded(format!(
+            return Ok(Some(Verdict::rejected(format!(
                 "own-object control failed: {} returned HTTP {} to its owner",
                 own_path, own.status
             ))));
         }
         if diff_json(&attack.body, &own.body).equal {
-            return Ok(Some(Verdict::discarded(format!(
+            return Ok(Some(Verdict::rejected(format!(
                 "shared resource: {own_path} as {} and {attack_path} as {} return the same document, so there is no per-account ownership boundary",
                 a.name, a.name
             ))));
         }
         if !own_identifiers.is_empty() && identity_hits(&own.body, &own_identifiers).is_empty() {
-            return Ok(Some(Verdict::discarded(format!(
+            return Ok(Some(Verdict::rejected(format!(
                 "own-object control at {own_path} did not return {}'s identifiers",
                 a.name
             ))));
@@ -213,7 +213,7 @@ impl Verifier for IdorVerifier {
                     && !missing.is_empty()
                     && (repeated || diff_json(&missing.body, &attack.body).equal)
                 {
-                    return Ok(Some(Verdict::discarded(format!(
+                    return Ok(Some(Verdict::rejected(format!(
                         "missing-object control at {path} returned HTTP {} with the attacked object's data",
                         missing.status
                     ))));
@@ -464,7 +464,8 @@ mod tests {
                 assert!(proof.curl.is_some());
                 assert!(!proof.evidence.contains("u2@example.test"));
             }
-            Verdict::Discarded { reason } => panic!("expected confirmation: {reason}"),
+            Verdict::Rejected { reason } => panic!("expected confirmation: {reason}"),
+            other => panic!("unexpected verdict: {other:?}"),
         }
     }
 
@@ -483,7 +484,7 @@ mod tests {
             .expect("verify")
             .expect("idor recipe");
         assert!(
-            matches!(verdict, Verdict::Discarded { .. }),
+            matches!(verdict, Verdict::Rejected { .. }),
             "protected endpoint must be discarded, got {verdict:?}"
         );
     }
@@ -519,7 +520,7 @@ mod tests {
         candidate.location = "/catalog/2".to_string();
 
         match verifier.verify(&context, &candidate).await.expect("verify") {
-            Some(Verdict::Discarded { reason }) => assert!(
+            Some(Verdict::Rejected { reason }) => assert!(
                 reason.contains("shared resource"),
                 "expected the shared-resource reason, got: {reason}"
             ),

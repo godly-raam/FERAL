@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use chrono::Utc;
 use harness_core::config::EngagementConfig;
-use harness_core::ledger::{AttemptResult, LedgerEntry, ProofRecord};
+use harness_core::ledger::{tokens_per_confirmed, AttemptResult, LedgerEntry, ProofRecord};
 use harness_core::tool::VulnClass;
 
 pub fn render(
@@ -17,9 +17,17 @@ pub fn render(
         .iter()
         .filter(|entry| entry.result == AttemptResult::Confirmed)
         .collect();
-    let discarded: Vec<&LedgerEntry> = entries
+    let likely: Vec<&LedgerEntry> = entries
         .iter()
-        .filter(|entry| entry.result == AttemptResult::Discarded)
+        .filter(|entry| entry.result == AttemptResult::Likely)
+        .collect();
+    let rejected: Vec<&LedgerEntry> = entries
+        .iter()
+        .filter(|entry| entry.result == AttemptResult::Rejected)
+        .collect();
+    let inconclusive: Vec<&LedgerEntry> = entries
+        .iter()
+        .filter(|entry| entry.result == AttemptResult::Inconclusive)
         .collect();
     let pending: Vec<&LedgerEntry> = entries
         .iter()
@@ -27,9 +35,10 @@ pub fn render(
         .collect();
     let tokens: u64 = entries.iter().map(|entry| entry.cost_tokens).sum();
     let tool_ms: u64 = entries.iter().map(|entry| entry.duration_ms).sum();
-    let verified = confirmed.len() + discarded.len();
+    let per_confirmed = tokens_per_confirmed(tokens, confirmed.len());
+    let verified = confirmed.len() + likely.len() + rejected.len();
     let candidate_rejection_rate =
-        (verified > 0).then(|| discarded.len() as f64 * 100.0 / verified as f64);
+        (verified > 0).then(|| rejected.len() as f64 * 100.0 / verified as f64);
 
     let wall = wall_clock.or_else(|| {
         entries.first().zip(entries.last()).map(|(first, last)| {
@@ -84,7 +93,13 @@ pub fn render(
     let _ = writeln!(out, "| attempts | {} |", entries.len());
     let _ = writeln!(out, "| candidates awaiting replay | {} |", pending.len());
     let _ = writeln!(out, "| confirmed findings | {} |", confirmed.len());
-    let _ = writeln!(out, "| discarded candidates | {} |", discarded.len());
+    let _ = writeln!(out, "| likely findings | {} |", likely.len());
+    let _ = writeln!(out, "| rejected candidates | {} |", rejected.len());
+    let _ = writeln!(
+        out,
+        "| inconclusive verifications | {} |",
+        inconclusive.len()
+    );
     let _ = writeln!(out, "| attack chains | {} |", chains.len());
     let _ = writeln!(
         out,
@@ -98,11 +113,13 @@ pub fn render(
         "| tool-minutes per confirmed finding | {} |",
         per_unit(tool_ms as f64 / 60_000.0, confirmed.len())
     );
-    let _ = writeln!(out, "| tokens | {tokens} |");
+    let _ = writeln!(out, "| total tokens | {tokens} |");
     let _ = writeln!(
         out,
         "| tokens per confirmed finding | {} |",
-        per_unit(tokens as f64, confirmed.len())
+        per_confirmed
+            .map(|value| value.to_string())
+            .unwrap_or_else(|| "n/a".to_string())
     );
     let _ = writeln!(
         out,
@@ -206,11 +223,49 @@ pub fn render(
         }
     }
 
-    let _ = writeln!(out, "## Discarded candidates\n");
-    if discarded.is_empty() {
+    let _ = writeln!(out, "## Likely findings\n");
+    if likely.is_empty() {
+        let _ = writeln!(out, "None. No candidate produced an unconfirmed signal.\n");
+    }
+    let _ = writeln!(
+        out,
+        "These items have a signal but no proof artifact. Treat them as leads, not findings.\n"
+    );
+    for entry in &likely {
+        let reason = proof_for(proofs, entry)
+            .map(|proof| proof.evidence.clone())
+            .unwrap_or_else(|| "no reason recorded".to_string());
+        let _ = writeln!(
+            out,
+            "- `{}` ({}, {}): {reason}",
+            escape(&entry.endpoint_or_target),
+            entry.hypothesis.as_str(),
+            escape(&entry.technique)
+        );
+    }
+
+    let _ = writeln!(out, "\n## Inconclusive verifications\n");
+    if inconclusive.is_empty() {
+        let _ = writeln!(out, "None. Verification completed for every candidate.\n");
+    }
+    for entry in &inconclusive {
+        let reason = proof_for(proofs, entry)
+            .map(|proof| proof.evidence.clone())
+            .unwrap_or_else(|| "no reason recorded".to_string());
+        let _ = writeln!(
+            out,
+            "- `{}` ({}, {}): {reason}",
+            escape(&entry.endpoint_or_target),
+            entry.hypothesis.as_str(),
+            escape(&entry.technique)
+        );
+    }
+
+    let _ = writeln!(out, "\n## Rejected candidates\n");
+    if rejected.is_empty() {
         let _ = writeln!(out, "None. No candidate was replayed and rejected.\n");
     }
-    for entry in &discarded {
+    for entry in &rejected {
         let reason = proof_for(proofs, entry)
             .map(|proof| proof.evidence.clone())
             .unwrap_or_else(|| "no reason recorded".to_string());
@@ -286,7 +341,10 @@ fn chains_of(entries: &[LedgerEntry]) -> BTreeMap<String, Vec<&LedgerEntry>> {
         };
         if matches!(
             entry.result,
-            AttemptResult::Confirmed | AttemptResult::Discarded | AttemptResult::FoundCandidate
+            AttemptResult::Confirmed
+                | AttemptResult::Likely
+                | AttemptResult::Rejected
+                | AttemptResult::FoundCandidate
         ) {
             chains.entry(chain.clone()).or_default().push(entry);
         }
@@ -327,10 +385,19 @@ pub fn render_json(
         .iter()
         .filter(|entry| entry.result == AttemptResult::Confirmed)
         .collect();
-    let discarded: Vec<&LedgerEntry> = entries
+    let likely: Vec<&LedgerEntry> = entries
         .iter()
-        .filter(|entry| entry.result == AttemptResult::Discarded)
+        .filter(|entry| entry.result == AttemptResult::Likely)
         .collect();
+    let rejected: Vec<&LedgerEntry> = entries
+        .iter()
+        .filter(|entry| entry.result == AttemptResult::Rejected)
+        .collect();
+    let inconclusive: Vec<&LedgerEntry> = entries
+        .iter()
+        .filter(|entry| entry.result == AttemptResult::Inconclusive)
+        .collect();
+    let total_tokens: u64 = entries.iter().map(|entry| entry.cost_tokens).sum();
 
     let findings: Vec<serde_json::Value> = confirmed
         .iter()
@@ -356,7 +423,7 @@ pub fn render_json(
         })
         .collect();
 
-    let discarded_rows: Vec<serde_json::Value> = discarded
+    let rejected_rows: Vec<serde_json::Value> = rejected
         .iter()
         .map(|entry| {
             serde_json::json!({
@@ -376,13 +443,18 @@ pub fn render_json(
         "summary": {
             "attempts": entries.len(),
             "confirmed": confirmed.len(),
-            "discarded": discarded.len(),
-            "candidate_rejection_rate": (confirmed.len() + discarded.len() > 0).then(|| {
-                discarded.len() as f64 * 100.0 / (confirmed.len() + discarded.len()) as f64
+            "likely": likely.len(),
+            "rejected": rejected.len(),
+            "inconclusive": inconclusive.len(),
+            "total_tokens": total_tokens,
+            "tokens_per_confirmed_finding": tokens_per_confirmed(total_tokens, confirmed.len()),
+            "candidate_rejection_rate": (confirmed.len() + likely.len() + rejected.len() > 0).then(|| {
+                rejected.len() as f64 * 100.0
+                    / (confirmed.len() + likely.len() + rejected.len()) as f64
             }),
         },
         "findings": findings,
-        "discarded_candidates": discarded_rows,
+        "rejected_candidates": rejected_rows,
     }))
 }
 
@@ -554,7 +626,7 @@ mod tests {
     fn json_report_exposes_summary_and_candidate_rejection_rate() {
         let entries = vec![
             entry(AttemptResult::Confirmed, VulnClass::Idor),
-            entry(AttemptResult::Discarded, VulnClass::Idor),
+            entry(AttemptResult::Rejected, VulnClass::Idor),
         ];
         let rendered = render_json(&config(), &entries, &[]).expect("json");
         let document: serde_json::Value = serde_json::from_str(&rendered).expect("parse");
@@ -562,17 +634,50 @@ mod tests {
         assert_eq!(document["engagement"], "test-engagement");
         assert_eq!(document["summary"]["attempts"], 2);
         assert_eq!(document["summary"]["confirmed"], 1);
-        assert_eq!(document["summary"]["discarded"], 1);
+        assert_eq!(document["summary"]["likely"], 0);
+        assert_eq!(document["summary"]["rejected"], 1);
+        assert_eq!(document["summary"]["inconclusive"], 0);
         assert_eq!(document["summary"]["candidate_rejection_rate"], 50.0);
+        assert_eq!(document["summary"]["total_tokens"], 0);
+        assert_eq!(document["summary"]["tokens_per_confirmed_finding"], 0);
         assert_eq!(document["findings"][0]["vuln_class"], "idor");
         assert!(document["findings"][0]["severity"].is_string());
+    }
+
+    #[test]
+    fn markdown_report_lists_all_four_verdict_states_separately() {
+        let entries = vec![
+            entry(AttemptResult::Confirmed, VulnClass::Idor),
+            entry(AttemptResult::Likely, VulnClass::Rce),
+            entry(AttemptResult::Rejected, VulnClass::Xss),
+            entry(AttemptResult::Inconclusive, VulnClass::Ssrf),
+        ];
+        let rendered = render(&config(), &entries, &[], None);
+        assert!(rendered.contains("| confirmed findings | 1 |"));
+        assert!(rendered.contains("| likely findings | 1 |"));
+        assert!(rendered.contains("| rejected candidates | 1 |"));
+        assert!(rendered.contains("| inconclusive verifications | 1 |"));
+        assert!(rendered.contains("## Confirmed findings"));
+        assert!(rendered.contains("## Likely findings"));
+        assert!(rendered.contains("## Inconclusive verifications"));
+        assert!(rendered.contains("## Rejected candidates"));
+        assert!(rendered.contains("Treat them as leads, not findings"));
+        assert!(rendered.contains("| tokens per confirmed finding | 0 |"));
+
+        let no_confirmed = render(
+            &config(),
+            &[entry(AttemptResult::Rejected, VulnClass::Xss)],
+            &[],
+            None,
+        );
+        assert!(no_confirmed.contains("| tokens per confirmed finding | n/a |"));
     }
 
     #[test]
     fn sarif_report_wraps_confirmed_findings_in_a_single_run() {
         let entries = vec![
             entry(AttemptResult::Confirmed, VulnClass::Idor),
-            entry(AttemptResult::Discarded, VulnClass::Idor),
+            entry(AttemptResult::Rejected, VulnClass::Idor),
         ];
         let rendered = render_sarif(&config(), &entries, &[]).expect("sarif");
         let document: serde_json::Value = serde_json::from_str(&rendered).expect("parse");
