@@ -20,6 +20,85 @@ pub use import::{
     SarifFinding,
 };
 
+#[derive(Debug, Clone)]
+pub struct WebImportTool {
+    name: String,
+    endpoints: Vec<ImportedEndpoint>,
+}
+
+impl WebImportTool {
+    pub fn new(name: impl Into<String>, endpoints: Vec<ImportedEndpoint>) -> Self {
+        Self {
+            name: name.into(),
+            endpoints,
+        }
+    }
+
+    pub fn from_files(
+        name: impl Into<String>,
+        files: &[std::path::PathBuf],
+    ) -> Result<Self, String> {
+        let mut endpoints = Vec::new();
+        for file in files {
+            endpoints.extend(import::import_file(file)?);
+        }
+        Ok(Self::new(name, endpoints))
+    }
+
+    pub fn endpoints(&self) -> &[ImportedEndpoint] {
+        &self.endpoints
+    }
+
+    pub fn findings(&self) -> Vec<Finding> {
+        self.endpoints
+            .iter()
+            .map(|endpoint| {
+                let suffix = endpoint
+                    .parameter
+                    .as_deref()
+                    .map(|parameter| format!("?{parameter}="))
+                    .unwrap_or_default();
+                let label = endpoint
+                    .summary
+                    .as_deref()
+                    .map(|summary| format!(": {summary}"))
+                    .unwrap_or_default();
+                Finding::new(
+                    VulnClass::Recon,
+                    format!("{}{suffix}", endpoint.route),
+                    format!(
+                        "{} {} discovered by {}{label}",
+                        endpoint.method, endpoint.route, endpoint.source
+                    ),
+                    0.4,
+                )
+            })
+            .collect()
+    }
+}
+
+#[async_trait]
+impl SecurityTool for WebImportTool {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn capabilities(&self) -> ToolCapabilities {
+        ToolCapabilities {
+            categories: vec![VulnClass::Recon],
+            mode: ToolMode::Passive,
+        }
+    }
+
+    async fn invoke(&self, task: ToolTask) -> Result<ToolOutput, ToolError> {
+        Ok(ToolOutput::new(
+            self.name.clone(),
+            task.target,
+            self.findings(),
+        ))
+    }
+}
+
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_BODY: usize = 4096;
 

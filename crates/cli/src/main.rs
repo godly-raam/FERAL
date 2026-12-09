@@ -16,7 +16,7 @@ use harness_adapters_mock::MockTool;
 use harness_adapters_nuclei::NucleiTool;
 use harness_adapters_sarif::SarifAdapter;
 use harness_adapters_semgrep::SemgrepTool;
-use harness_adapters_web::{import, HttpTool};
+use harness_adapters_web::{import, HttpTool, WebImportTool};
 use harness_auth::{AuthContext, RequestTemplate};
 use harness_core::chain::{ChainReasoner, LlmChainReasoner, RuleChainReasoner};
 use harness_core::config::{self, EngagementConfig, PlannerKind, ProviderKind};
@@ -31,7 +31,7 @@ use harness_core::planner::{
     AnthropicProvider, LlmPlanner, LlmProvider, OpenAiCompatibleProvider, ReplayProvider,
     DEFAULT_CLAUDE_MODEL, DEFAULT_OPENAI_MODEL,
 };
-use harness_core::scope::Scope;
+use harness_core::scope::{guard_in, Scope};
 use harness_core::skills::SkillSet;
 use harness_core::tool::{Finding, SecurityTool, ToolTask, VulnClass};
 use harness_core::HarnessError;
@@ -587,10 +587,13 @@ fn skills_for(config: &EngagementConfig) -> SkillSet {
 }
 
 async fn ingest_config(config: &EngagementConfig, ledger: &Ledger) -> Result<(), HarnessError> {
+    let scope = Scope::new(config.scope.targets.clone()).with_exclude(config.scope.exclude.clone());
     let mut files: Vec<PathBuf> = Vec::new();
     files.extend(config.ingest.openapi.iter().cloned());
     files.extend(config.ingest.har.iter().cloned());
     files.extend(config.ingest.burp_xml.iter().cloned());
+    let mut recorded = 0usize;
+    let mut skipped = 0usize;
     for file in files {
         for endpoint in import::import_file(&file)
             .map_err(|err| HarnessError::Config(format!("ingest {err}")))?
@@ -600,6 +603,10 @@ async fn ingest_config(config: &EngagementConfig, ledger: &Ledger) -> Result<(),
                 .clone()
                 .or_else(|| config.scope.targets.first().cloned())
                 .unwrap_or_default();
+            if target.is_empty() || guard_in(&target, &scope).is_err() {
+                skipped += 1;
+                continue;
+            }
             ledger
                 .record_endpoint(&Endpoint {
                     target,
@@ -610,7 +617,11 @@ async fn ingest_config(config: &EngagementConfig, ledger: &Ledger) -> Result<(),
                     source: endpoint.source,
                 })
                 .await?;
+            recorded += 1;
         }
+    }
+    if recorded + skipped > 0 {
+        println!("ingested endpoints: {recorded} in scope, {skipped} skipped (out of scope)");
     }
     Ok(())
 }
@@ -929,6 +940,7 @@ async fn code_scan(
 
 async fn ingest(config_path: &Path, files: &[PathBuf]) -> Result<(), HarnessError> {
     let config = EngagementConfig::load(config_path)?;
+    let scope = Scope::new(config.scope.targets.clone()).with_exclude(config.scope.exclude.clone());
     let ledger = Ledger::open(&config.ledger.path).await?;
     let mut total = 0usize;
     for file in files {
@@ -940,6 +952,13 @@ async fn ingest(config_path: &Path, files: &[PathBuf]) -> Result<(), HarnessErro
                 .clone()
                 .or_else(|| config.scope.targets.first().cloned())
                 .unwrap_or_default();
+            if target.is_empty() || guard_in(&target, &scope).is_err() {
+                println!(
+                    "skipped {} {}: out of scope",
+                    endpoint.method, endpoint.route
+                );
+                continue;
+            }
             ledger
                 .record_endpoint(&Endpoint {
                     target,
@@ -1107,6 +1126,16 @@ fn build_registry(config: &EngagementConfig) -> Result<ToolRegistry, HarnessErro
             "burp" => registry.register(Arc::new(BurpTool::new())),
             "semgrep" => registry.register(Arc::new(SemgrepTool::new())),
             "sarif" => registry.register(Arc::new(SarifAdapter::new(config.ingest.sarif.clone()))),
+            "openapi" | "har" => {
+                let files = if name == "openapi" {
+                    &config.ingest.openapi
+                } else {
+                    &config.ingest.har
+                };
+                registry.register(Arc::new(
+                    WebImportTool::from_files(name.clone(), files).map_err(HarnessError::Config)?,
+                ));
+            }
             "http" => {
                 let rate = config
                     .scope
@@ -1144,7 +1173,7 @@ fn build_registry(config: &EngagementConfig) -> Result<ToolRegistry, HarnessErro
                     continue;
                 }
                 return Err(HarnessError::Config(format!(
-                    "tool adapter '{other}' is not registered (available: mock, nuclei, burp, semgrep, sarif, http, and any mcp.servers[].name)"
+                    "tool adapter '{other}' is not registered (available: mock, nuclei, burp, semgrep, sarif, openapi, har, http, and any mcp.servers[].name)"
                 )));
             }
         }

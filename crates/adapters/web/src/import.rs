@@ -6,6 +6,10 @@ use serde_json::Value;
 
 use harness_core::tool::VulnClass;
 
+const STATIC_EXTENSIONS: [&str; 11] = [
+    "css", "js", "png", "jpg", "jpeg", "gif", "svg", "ico", "woff", "woff2", "map",
+];
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImportedEndpoint {
     pub method: String,
@@ -13,6 +17,7 @@ pub struct ImportedEndpoint {
     pub parameter: Option<String>,
     pub target: Option<String>,
     pub source: String,
+    pub summary: Option<String>,
 }
 
 impl ImportedEndpoint {
@@ -22,6 +27,7 @@ impl ImportedEndpoint {
         parameter: Option<String>,
         target: Option<String>,
         source: &str,
+        summary: Option<String>,
     ) -> Self {
         let parameter = parameter.filter(|value| !value.trim().is_empty());
         Self {
@@ -30,8 +36,47 @@ impl ImportedEndpoint {
             parameter,
             target,
             source: source.to_string(),
+            summary,
         }
     }
+}
+
+fn server_base(url: &str) -> (Option<String>, String) {
+    let Ok(parsed) = url::Url::parse(url) else {
+        let prefix = url.trim_end_matches('/');
+        return (
+            None,
+            if prefix.starts_with('/') {
+                prefix.to_string()
+            } else {
+                String::new()
+            },
+        );
+    };
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+        return (None, String::new());
+    }
+    let port = parsed
+        .port()
+        .map(|port| format!(":{port}"))
+        .unwrap_or_default();
+    (
+        Some(format!(
+            "{}://{}{port}",
+            parsed.scheme(),
+            parsed.host_str().unwrap_or_default()
+        )),
+        parsed.path().trim_end_matches('/').to_string(),
+    )
+}
+
+fn is_static_asset(url: &str) -> bool {
+    let path = url::Url::parse(url)
+        .map(|parsed| parsed.path().to_string())
+        .unwrap_or_else(|_| url.split(['?', '#']).next().unwrap_or(url).to_string());
+    path.rsplit_once('.')
+        .map(|(_, extension)| STATIC_EXTENSIONS.contains(&extension.to_ascii_lowercase().as_str()))
+        .unwrap_or(false)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -80,20 +125,14 @@ pub fn import_file(path: &Path) -> Result<Vec<ImportedEndpoint>, String> {
 
 pub fn parse_openapi(document: &Value) -> Vec<ImportedEndpoint> {
     let mut endpoints = Vec::new();
-    let servers = document
+    let (target, prefix) = document
         .get("servers")
         .and_then(Value::as_array)
-        .map(|entries| {
-            entries
-                .iter()
-                .filter_map(|entry| entry.get("url").and_then(Value::as_str))
-                .map(str::to_string)
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
-    let target = servers
-        .first()
-        .map(|url| url.trim_end_matches('/').to_string());
+        .and_then(|entries| entries.first())
+        .and_then(|entry| entry.get("url"))
+        .and_then(Value::as_str)
+        .map(server_base)
+        .unwrap_or((None, String::new()));
 
     let Some(paths) = document.get("paths").and_then(Value::as_object) else {
         return endpoints;
@@ -121,13 +160,20 @@ pub fn parse_openapi(document: &Value) -> Vec<ImportedEndpoint> {
                 .iter()
                 .find(|(location, _)| location == "path")
                 .map(|(_, name)| name.clone());
+            let summary = operation
+                .get("operationId")
+                .and_then(Value::as_str)
+                .or_else(|| operation.get("summary").and_then(Value::as_str))
+                .map(str::to_string);
+            let route = format!("{prefix}{route}");
 
             endpoints.push(ImportedEndpoint::new(
                 method,
-                route,
+                &route,
                 query_parameter.clone().or_else(|| path_parameter.clone()),
                 target.clone(),
                 "openapi",
+                summary.clone(),
             ));
 
             if path_parameter.is_none() {
@@ -135,10 +181,11 @@ pub fn parse_openapi(document: &Value) -> Vec<ImportedEndpoint> {
                     if location == "query" && Some(name) != query_parameter.as_ref() {
                         endpoints.push(ImportedEndpoint::new(
                             method,
-                            route,
+                            &route,
                             Some(name.clone()),
                             target.clone(),
                             "openapi",
+                            summary.clone(),
                         ));
                     }
                 }
@@ -192,6 +239,9 @@ pub fn parse_har(document: &Value) -> Vec<ImportedEndpoint> {
                 .unwrap_or_default();
             Some(format!("{}://{host}{port}", parsed.scheme()))
         });
+        if is_static_asset(url) {
+            continue;
+        }
         let query = request
             .get("queryString")
             .and_then(Value::as_array)
@@ -200,7 +250,9 @@ pub fn parse_har(document: &Value) -> Vec<ImportedEndpoint> {
             .and_then(Value::as_str)
             .map(str::to_string);
 
-        endpoints.push(ImportedEndpoint::new(method, url, query, target, "har"));
+        endpoints.push(ImportedEndpoint::new(
+            method, url, query, target, "har", None,
+        ));
     }
     endpoints
 }
@@ -242,7 +294,7 @@ pub fn parse_burp_xml(xml: &str) -> Vec<ImportedEndpoint> {
             Some(format!("{}://{host}{port}", parsed.scheme()))
         });
         endpoints.push(ImportedEndpoint::new(
-            &method, &url, None, target, "burp-xml",
+            &method, &url, None, target, "burp-xml", None,
         ));
     }
     endpoints
