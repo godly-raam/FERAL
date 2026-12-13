@@ -30,3 +30,12 @@ jobs:
           docker pull python:3.12-slim
       - name: Run test suite
         run: cargo test --workspace
+
+  msrv:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.89.0
+      - uses: Swatinem/rust-cache@v2
+      - name: Check on MSRV
+        run: cargo check --workspace --all-targets --locked

@@ -119,6 +119,14 @@ pub fn route_template(location: &str) -> String {
     format!("/{}", segments.join("/"))
 }
 
+fn normalize_hypothesis(mut hypothesis: Hypothesis) -> Hypothesis {
+    if hypothesis.class == VulnClass::InfoDisclosure && hypothesis.route.starts_with('/') {
+        hypothesis.technique = format!("auth_bypass differential: {}", hypothesis.technique);
+        hypothesis.class = VulnClass::AuthBypass;
+    }
+    hypothesis
+}
+
 #[async_trait]
 pub trait Planner: Send + Sync {
     async fn decompose(&self, scope: &Scope) -> Result<Vec<Hypothesis>, HarnessError>;
@@ -500,7 +508,7 @@ impl Orchestrator {
             summary.iterations = iteration + 1;
 
             let mut queue: Vec<Hypothesis> = Vec::new();
-            for hypothesis in hypotheses {
+            for hypothesis in hypotheses.into_iter().map(normalize_hypothesis) {
                 let key = hypothesis.dedupe_key();
                 let known =
                     !claimed.insert(key.clone()) || self.ledger.hypothesis_seen(&key).await?;
@@ -1405,5 +1413,94 @@ mod tests {
         let hypotheses = ledger.hypotheses().await.expect("hypotheses");
         assert_eq!(hypotheses.len(), 1);
         assert_eq!(hypotheses[0].status, "error");
+    }
+
+    struct ExposurePlanner;
+
+    #[async_trait]
+    impl Planner for ExposurePlanner {
+        async fn decompose(&self, _scope: &Scope) -> Result<Vec<Hypothesis>, HarnessError> {
+            Ok(vec![Hypothesis::new(
+                "http://127.0.0.1:3000",
+                VulnClass::InfoDisclosure,
+                "profile endpoint exposes other users",
+                0.9,
+                "",
+            )
+            .with_request("GET", "/api/users/2", None, "anon")])
+        }
+    }
+
+    struct ExposureTool;
+
+    #[async_trait]
+    impl SecurityTool for ExposureTool {
+        fn name(&self) -> &str {
+            "exposure"
+        }
+
+        fn capabilities(&self) -> ToolCapabilities {
+            ToolCapabilities {
+                categories: vec![VulnClass::AuthBypass],
+                mode: ToolMode::Passive,
+            }
+        }
+
+        async fn invoke(&self, task: ToolTask) -> Result<ToolOutput, crate::tool::ToolError> {
+            Ok(ToolOutput::new(
+                "exposure",
+                task.target,
+                vec![Finding::new(
+                    VulnClass::AuthBypass,
+                    "/api/users/2",
+                    "endpoint answers without a session",
+                    0.5,
+                )],
+            ))
+        }
+    }
+
+    struct ClassVerifier {
+        seen: Arc<std::sync::Mutex<Vec<VulnClass>>>,
+    }
+
+    #[async_trait]
+    impl CandidateVerifier for ClassVerifier {
+        async fn verify(
+            &self,
+            hypothesis: &Hypothesis,
+        ) -> Result<Option<VerifiedProof>, HarnessError> {
+            self.seen.lock().expect("lock").push(hypothesis.class);
+            Ok(Some(VerifiedProof {
+                verdict: AttemptResult::Confirmed,
+                kind: Some("differential".to_string()),
+                evidence: "anon and user_a differ".to_string(),
+                steps: Vec::new(),
+                curl: None,
+            }))
+        }
+    }
+
+    #[tokio::test]
+    async fn info_disclosure_hypothesis_dispatches_through_auth_bypass() {
+        let ledger = Ledger::in_memory().await.expect("ledger");
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(ExposureTool));
+        let orchestrator = Orchestrator::new(registry, ledger.clone(), "agent-1").with_verifier(
+            Arc::new(ClassVerifier {
+                seen: Arc::clone(&seen),
+            }),
+        );
+
+        let summary = orchestrator
+            .run(&ExposurePlanner, &scope(), &["exposure".to_string()])
+            .await
+            .expect("run");
+
+        assert_eq!(*seen.lock().expect("lock"), vec![VulnClass::AuthBypass]);
+        assert_eq!(summary.confirmed, 1);
+        let hypotheses = ledger.hypotheses().await.expect("hypotheses");
+        assert_eq!(hypotheses[0].vuln_class, VulnClass::AuthBypass);
     }
 }

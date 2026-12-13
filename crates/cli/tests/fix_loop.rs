@@ -1,7 +1,5 @@
-use std::net::{TcpListener, TcpStream};
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
-use std::time::Duration;
+use std::process::Command;
 
 use axum::extract::State;
 use axum::routing::post;
@@ -58,6 +56,32 @@ const PATCH: &str = r#"--- a/handler.py
  
 "#;
 
+const RESTART: &str = r#"set -u
+dir=$(cd "$(dirname "$0")" && pwd)
+pidfile="$2"
+if [ -f "$pidfile" ]; then
+  pid=$(cat "$pidfile")
+  kill "$pid" 2>/dev/null || true
+  i=0
+  while kill -0 "$pid" 2>/dev/null; do
+    i=$((i + 1))
+    if [ "$i" -ge 100 ]; then break; fi
+    sleep 0.05
+  done
+fi
+{python} "$dir/handler.py" "$1" >/dev/null 2>&1 &
+echo $! > "$pidfile"
+i=0
+while [ "$i" -lt 200 ]; do
+  if {python} -c 'import socket,sys; socket.create_connection(("127.0.0.1", int(sys.argv[1])), 0.2).close()' "$1" 2>/dev/null; then
+    exit 0
+  fi
+  i=$((i + 1))
+  sleep 0.05
+done
+exit 1
+"#;
+
 async fn completions(State(body): State<Value>) -> Json<Value> {
     Json(body)
 }
@@ -85,35 +109,38 @@ async fn stub_llm() -> String {
     addr.to_string()
 }
 
+fn python() -> Option<&'static str> {
+    ["python3", "python"]
+        .into_iter()
+        .find(|name| Command::new(name).arg("--version").output().is_ok())
+}
+
 fn free_port() -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     listener.local_addr().unwrap().port()
 }
 
-fn start_server(dir: &Path, port: u16) -> Child {
-    Command::new("python3")
-        .arg(dir.join("handler.py"))
+fn fixture(repo: &Path, python: &str) {
+    std::fs::write(repo.join("handler.py"), HANDLER).unwrap();
+    std::fs::write(repo.join("restart.sh"), RESTART.replace("{python}", python)).unwrap();
+}
+
+fn start(repo: &Path, port: u16, pidfile: &Path) {
+    let status = Command::new("sh")
+        .arg("restart.sh")
         .arg(port.to_string())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("python3 must be available for the fix loop test")
+        .arg(pidfile)
+        .current_dir(repo)
+        .status()
+        .expect("start fixture server");
+    assert!(status.success(), "fixture server did not start");
 }
 
-fn wait_ready(port: u16) {
-    for _ in 0..100 {
-        if TcpStream::connect(("127.0.0.1", port)).is_ok() {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    panic!("fixture server did not start on port {port}");
-}
-
-fn stop_server(port: u16) {
-    let _ = Command::new("pkill")
-        .args(["-f", &format!("handler.py {port}$")])
-        .status();
+fn stop(pidfile: &Path) {
+    let Ok(pid) = std::fs::read_to_string(pidfile) else {
+        return;
+    };
+    let _ = Command::new("kill").arg(pid.trim()).status();
 }
 
 fn config_toml(port: u16, llm: &str, ledger: &Path) -> String {
@@ -172,18 +199,18 @@ async fn seed_proof(ledger_path: &Path, port: u16) -> ProofRecord {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn fix_writes_patch_only_after_retest_reports_remediated() {
-    if Command::new("python3").arg("--version").output().is_err() {
-        eprintln!("skipping fix loop test: python3 is not available");
+    let Some(python) = python() else {
+        eprintln!("skipping fix loop test: python is not available");
         return;
-    }
+    };
     let root = std::env::temp_dir().join(format!("feral-fix-test-{}", uuid::Uuid::new_v4()));
     let repo = root.join("repo");
     std::fs::create_dir_all(&repo).unwrap();
-    std::fs::write(repo.join("handler.py"), HANDLER).unwrap();
+    fixture(&repo, python);
 
     let port = free_port();
-    let mut server = start_server(&repo, port);
-    wait_ready(port);
+    let pidfile = root.join("server.pid");
+    start(&repo, port, &pidfile);
 
     let llm = stub_llm().await;
     let ledger_path = root.join("ledger.sqlite");
@@ -192,9 +219,7 @@ async fn fix_writes_patch_only_after_retest_reports_remediated() {
     std::fs::write(&config_path, config_toml(port, &llm, &ledger_path)).unwrap();
     let patch_path = root.join("verified.patch");
 
-    let rebuild = format!(
-        "pkill -f 'handler.py {port}$' || true; sleep 0.3; python3 handler.py {port} >/dev/null 2>&1 & sleep 0.8"
-    );
+    let rebuild = format!("sh restart.sh {port} {}", pidfile.display());
     let output = Command::new(env!("CARGO_BIN_EXE_harness"))
         .args(["fix", "--config"])
         .arg(&config_path)
@@ -225,9 +250,7 @@ async fn fix_writes_patch_only_after_retest_reports_remediated() {
     assert_eq!(source, HANDLER);
     assert!(source.contains("return True"));
 
-    stop_server(port);
-    let _ = server.kill();
-    let _ = server.wait();
+    stop(&pidfile);
     let _ = std::fs::remove_dir_all(&root);
 }
 

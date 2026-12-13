@@ -500,6 +500,7 @@ Rules:\n\
 - Use only the targets listed by the operator, verbatim. Never invent hosts or URLs.\n\
 - One hypothesis per (method, route, parameter, vuln_class, actor_role) tuple; never repeat a tuple.\n\
 - Prefer the least intrusive test that can produce machine-checkable evidence first.\n\
+- Active verifiable classes: `idor`, `auth_bypass`, `ssrf`, `rce`. Map a hypothesis about missing authentication, an exposed sensitive endpoint or another account's data to `auth_bypass` or `idor`. Use `recon` or `info_disclosure` only when no differential request can prove the issue.\n\
 - `priority` is 0.0-1.0, higher meaning test sooner.\n\
 - Call the `{TOOL_NAME}` tool exactly once with at most {max_hypotheses} hypotheses, highest priority first. \
 Always answer with the tool call, never with prose. "
@@ -551,6 +552,7 @@ fn hypothesis_schema(max_hypotheses: usize) -> Value {
                         },
                         "vuln_class": {
                             "type": "string",
+                            "description": "Prefer idor, auth_bypass, ssrf or rce. Missing authentication or another account's data is auth_bypass or idor, not recon or info_disclosure.",
                             "enum": VulnClass::ALL.iter().map(|class| class.as_str()).collect::<Vec<_>>()
                         },
                         "technique": {

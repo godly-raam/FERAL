@@ -45,7 +45,20 @@ harness serve   --config configs/lab.toml          # loopback dashboard
 harness report  --config configs/lab.toml --format sarif --out out.sarif
 harness auth import --role user_a --playwright state.json --out secrets/role.toml
 harness mcp     --config configs/lab.toml --state .feral
+harness fix     --config configs/lab.toml --repo ./src --proof <uuid> \
+                --rebuild-cmd "make" --out fix.patch
 ```
+
+### Verified patches (`harness fix`)
+
+`harness fix` turns one confirmed proof into a minimal source patch. It reads
+the vulnerable source around the finding, asks the planner model for a unified
+diff, applies it to an isolated temp copy of `--repo`, runs `--rebuild-cmd` in
+that copy, then retests the proof. It writes the `.patch` only when the
+baseline retest is `still_vulnerable` and the patched retest is `remediated`.
+Otherwise it exits with an error and writes nothing. Your working repository is
+never modified. Without `--out`, the patch goes to
+`<ledger dir>/fixes/<proof id>.patch`.
 
 ### MCP server (Claude Code / Cursor)
 
