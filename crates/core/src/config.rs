@@ -299,6 +299,7 @@ pub struct IngestConfig {
     pub openapi: Vec<PathBuf>,
     pub har: Vec<PathBuf>,
     pub burp_xml: Vec<PathBuf>,
+    pub graphql: Vec<PathBuf>,
     pub sarif: Vec<PathBuf>,
 }
 

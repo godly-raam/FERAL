@@ -44,7 +44,35 @@ harness code    --config configs/lab.toml --target ./src --rules auto
 harness serve   --config configs/lab.toml          # loopback dashboard
 harness report  --config configs/lab.toml --format sarif --out out.sarif
 harness auth import --role user_a --playwright state.json --out secrets/role.toml
+harness mcp     --config configs/lab.toml --state .feral
 ```
+
+### MCP server (Claude Code / Cursor)
+
+`harness mcp` serves verification, retest, SARIF ingestion and coverage over
+stdio. Logs go to stderr; stdout carries only JSON-RPC.
+
+Add it to a client's `mcpServers` block:
+
+```json
+{
+  "mcpServers": {
+    "feral": {
+      "command": "/absolute/path/to/harness",
+      "args": [
+        "mcp",
+        "--config", "/absolute/path/to/configs/lab.toml",
+        "--state", "/absolute/path/to/.feral"
+      ]
+    }
+  }
+}
+```
+
+Tools: `feral_verify_candidate`, `feral_retest_proof`,
+`feral_endpoint_coverage` and `feral_ingest_sarif`. Each call re-checks the
+engagement scope, authorization window and allowed classes; an out-of-scope
+target returns a tool error, not a protocol error.
 
 The scope guard refuses active tools on hosts the engagement does not name.
 Loopback and Docker-internal names are always allowed; a public host runs only
@@ -112,6 +140,29 @@ curl -i -sS -X GET 'http://127.0.0.1:3000/rest/basket/7' -H 'Authorization: $AUT
 
 Full report and the raw differential capture:
 [`benchmarks/reports/juice-shop-demo.md`](benchmarks/reports/juice-shop-demo.md).
+
+### Measured Live Run
+
+A live local model can drive the same pipeline. Measured on 2026-12-11 with
+`llama3.2:3b` on Ollama against a local Juice Shop container
+(`benchmarks/juice-shop-live.yaml`, 2 planner calls, temperature 0):
+
+| metric | value |
+|---|---|
+| discovered / probed / confirmed endpoints | 6 / 3 / 2 |
+| confirmed findings | 2 |
+| likely findings | 0 |
+| rejected candidates | 1 |
+| inconclusive verifications | 0 |
+| wall clock | 100 s |
+| total tokens (planner) | 2590 |
+| tokens per confirmed finding | 1295 |
+
+Its planning hypotheses were `recon` / `info_disclosure` probes, which the
+`http` adapter cannot verify, so the two confirmations come from the seeded lab
+cases. Read this as a check of the live LLM wiring and the verifier, not as
+model-driven bug discovery. Full run:
+[`benchmarks/reports/juice-shop-live.md`](benchmarks/reports/juice-shop-live.md).
 
 ## engagement.toml: roles and request templates
 
@@ -331,7 +382,7 @@ Design rules:
 | `crates/auth` | auth contexts, request templates, HTTP replay probes, session importers |
 | `crates/verify` | JSON diffing, verifiers, sandbox |
 | `crates/adapters` | `web` (native HTTP + OpenAPI/HAR/Burp/SARIF import), `burp`, `nuclei`, `semgrep`, `mcp`, `mock` |
-| `crates/cli` | `harness` binary, reporting (Markdown/JSON/SARIF), benchmark runner |
+| `crates/cli` | `harness` binary, MCP stdio server, reporting (Markdown/JSON/SARIF), benchmark runner |
 | `crates/api` | read-only ledger dashboard |
 | `methodology` | example progressive skill playbook |
 | `benchmarks` | local lab cases with known results |

@@ -230,6 +230,7 @@ impl LlmProvider for OpenAiCompatibleProvider {
         let body = json!({
             "model": self.model,
             "max_tokens": request.max_tokens,
+            "temperature": 0,
             "messages": [
                 { "role": "system", "content": request.system },
                 { "role": "user", "content": request.user }
@@ -310,7 +311,10 @@ impl LlmProvider for OpenAiCompatibleProvider {
         }
 
         Ok(LlmCompletion {
-            tool_input: None,
+            tool_input: decode_tool_call(
+                message.get("content").and_then(Value::as_str).unwrap_or(""),
+                request.tool_name.as_str(),
+            ),
             text: message
                 .get("content")
                 .and_then(Value::as_str)
@@ -318,6 +322,84 @@ impl LlmProvider for OpenAiCompatibleProvider {
             tokens: used,
         })
     }
+}
+
+fn decode_tool_call(text: &str, tool_name: &str) -> Option<Value> {
+    let body = &text[text.find('{')?..];
+    let raw = &body[..balanced_end(body)?];
+    let value: Value = serde_json::from_str(raw)
+        .or_else(|_| serde_json::from_str(&repair_backslashes(raw)))
+        .ok()?;
+    let decoded = if let Some(name) = value.get("name").and_then(Value::as_str) {
+        if name != tool_name {
+            return None;
+        }
+        let arguments = value
+            .get("arguments")
+            .or_else(|| value.get("input"))
+            .or_else(|| value.get("parameters"))?;
+        match arguments {
+            Value::String(raw) => serde_json::from_str(raw).ok()?,
+            other => other.clone(),
+        }
+    } else {
+        value
+    };
+    with_hypotheses_array(decoded, raw)
+}
+
+fn with_hypotheses_array(value: Value, raw: &str) -> Option<Value> {
+    if value.get("hypotheses").map(Value::is_array) == Some(true) {
+        return Some(value);
+    }
+    let key = raw.find("\"hypotheses\"")?;
+    let start = raw[key..].find('[')? + key;
+    let end = start + balanced_end(&raw[start..])?;
+    let parsed: Value = serde_json::from_str(&raw[start..end])
+        .or_else(|_| serde_json::from_str(&repair_backslashes(&raw[start..end])))
+        .ok()?;
+    parsed.as_array().map(|_| json!({ "hypotheses": parsed }))
+}
+
+fn balanced_end(text: &str) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    for (index, character) in text.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match character {
+            '\\' if in_string => escaped = true,
+            '"' => in_string = !in_string,
+            '{' | '[' if !in_string => depth += 1,
+            '}' | ']' if !in_string => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(index + 1);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn repair_backslashes(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 8);
+    let mut chars = text.chars().peekable();
+    while let Some(character) = chars.next() {
+        if character != '\\' {
+            out.push(character);
+            continue;
+        }
+        match chars.peek().copied() {
+            Some('"' | '\\' | '/' | 'b' | 'f' | 'n' | 'r' | 't' | 'u') => out.push(character),
+            _ => out.push_str("\\\\"),
+        }
+    }
+    out
 }
 
 pub struct ReplayProvider {
@@ -593,10 +675,9 @@ fn retain_in_scope(hypotheses: Vec<Hypothesis>, scope: &Scope) -> Vec<Hypothesis
     hypotheses
         .into_iter()
         .filter(|hypothesis| {
-            let in_scope = scope
-                .targets
-                .iter()
-                .any(|target| target == &hypothesis.target);
+            let in_scope = scope.targets.iter().any(|target| {
+                target.trim_end_matches('/') == hypothesis.target.trim_end_matches('/')
+            });
             if !in_scope {
                 tracing::warn!(
                     target = %hypothesis.target,
@@ -747,6 +828,57 @@ mod tests {
 
         let second = planner.decompose(&scope()).await;
         assert!(second.is_err(), "exhausted cassette must fail loudly");
+    }
+
+    #[test]
+    fn scope_check_ignores_a_trailing_slash() {
+        let kept = retain_in_scope(
+            vec![Hypothesis::new(
+                "http://127.0.0.1:3000/",
+                VulnClass::Recon,
+                "home page",
+                0.5,
+                "",
+            )],
+            &scope(),
+        );
+        assert_eq!(kept.len(), 1);
+
+        let dropped = retain_in_scope(
+            vec![Hypothesis::new(
+                "https://other.test",
+                VulnClass::Recon,
+                "home page",
+                0.5,
+                "",
+            )],
+            &scope(),
+        );
+        assert!(dropped.is_empty());
+    }
+
+    #[test]
+    fn decodes_tool_calls_emitted_as_message_text() {
+        let wrapped = "I will call the tool now.\n{\"name\": \"submit_hypotheses\", \"arguments\": {\"hypotheses\": [{\"target\": \"http://127.0.0.1:3000\", \"vuln_class\": \"idor\", \"technique\": \"read another basket\", \"priority\": 0.9, \"rationale\": \"ids are sequential\"}]}}";
+        let decoded = decode_tool_call(wrapped, TOOL_NAME).expect("wrapped tool call");
+        assert_eq!(decoded["hypotheses"][0]["vuln_class"], "idor");
+
+        let bare = "{\"hypotheses\": [{\"target\": \"http://127.0.0.1:3000\", \"vuln_class\": \"recon\"}]}";
+        assert!(decode_tool_call(bare, TOOL_NAME).is_some());
+
+        let escaped =
+            "{\"name\": \"submit_hypotheses\", \"arguments\": \"{\\\"hypotheses\\\": []}\"}";
+        assert!(decode_tool_call(escaped, TOOL_NAME).is_some());
+
+        let parameters = "{\"name\": \"submit_hypotheses\", \"parameters\": {\"hypotheses\": [{\"target\": \"http://127.0.0.1:3000\", \"vuln_class\": \"recon\"}]}, \"hypotheses\": 1}";
+        let decoded = decode_tool_call(parameters, TOOL_NAME).expect("parameters tool call");
+        assert_eq!(decoded["hypotheses"].as_array().map(Vec::len), Some(1));
+
+        let regex_route = "{\"name\": \"submit_hypotheses\", \"parameters\": {\"hypotheses\": [{\"target\": \"http://127.0.0.1:3000\", \"route\": \"/\\w+\", \"vuln_class\": \"recon\"}]}}";
+        assert!(decode_tool_call(regex_route, TOOL_NAME).is_some());
+
+        assert!(decode_tool_call("{\"name\": \"other\", \"arguments\": {}}", TOOL_NAME).is_none());
+        assert!(decode_tool_call("no json here", TOOL_NAME).is_none());
     }
 
     #[test]

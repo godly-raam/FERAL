@@ -1,6 +1,8 @@
+use std::collections::BTreeMap;
 use std::str::FromStr;
 
 use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use uuid::Uuid;
 
@@ -13,6 +15,17 @@ const TOOL_NAME: &str = "submit_chain_steps";
 const TOOL_DESCRIPTION: &str = "Submit the next chain steps. Call exactly once.";
 const MAX_TOKENS: u32 = 1024;
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChainSetup {
+    pub role: String,
+    pub method: String,
+    pub location: String,
+    #[serde(default)]
+    pub body: Option<String>,
+    #[serde(default)]
+    pub extract: BTreeMap<String, String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChainStep {
     pub target: String,
@@ -21,6 +34,7 @@ pub struct ChainStep {
     pub technique: String,
     pub rationale: String,
     pub depends_on: Vec<Uuid>,
+    pub setup: Option<ChainSetup>,
 }
 
 #[async_trait]
@@ -59,6 +73,7 @@ impl ChainReasoner for RuleChainReasoner {
                                 parent.hypothesis.as_str()
                             ),
                             depends_on: vec![parent.id],
+                            setup: None,
                         });
                     }
                 }
@@ -72,6 +87,7 @@ impl ChainReasoner for RuleChainReasoner {
                         parent.hypothesis.as_str()
                     ),
                     depends_on: vec![parent.id],
+                    setup: None,
                 }),
                 _ => {}
             }
@@ -85,7 +101,9 @@ fn system_prompt() -> String {
     Each listed finding was already confirmed by an independent verifier. Propose next steps that \
     were NOT reachable before those confirmations, and that combine them into an attack path. \
     Use only the listed targets and locations; never invent hosts. Never propose destructive actions. \
-    Call submit_chain_steps exactly once."
+    When a step needs a value that only exists after a create or fetch call, put that call in setup as \
+    the owning role, extract the value with a spec such as json:data.id, and write {{name}} where the \
+    second request needs it. Call submit_chain_steps exactly once."
         .to_string()
 }
 
@@ -124,6 +142,22 @@ fn tool_schema() -> Value {
                         "depends_on": {
                             "type": "array",
                             "items": { "type": "integer", "minimum": 0 }
+                        },
+                        "setup": {
+                            "type": "object",
+                            "description": "Optional step 1 that seeds the resource the step 2 request depends on.",
+                            "properties": {
+                                "role": { "type": "string", "description": "Role that runs the setup request, e.g. user_a." },
+                                "method": { "type": "string" },
+                                "location": { "type": "string" },
+                                "body": { "type": "object" },
+                                "extract": {
+                                    "type": "object",
+                                    "description": "Variable name to extractor spec, e.g. note_id -> json:data.id.",
+                                    "additionalProperties": { "type": "string" }
+                                }
+                            },
+                            "required": ["role", "method", "location"]
                         }
                     },
                     "required": ["target", "vuln_class", "location", "technique", "rationale", "depends_on"]
@@ -188,9 +222,48 @@ fn parse_steps(input: &Value, confirmed: &[LedgerEntry]) -> Result<Vec<ChainStep
                 .unwrap_or_default()
                 .to_string(),
             depends_on,
+            setup: parse_setup(item.get("setup")),
         });
     }
     Ok(steps)
+}
+
+fn parse_setup(value: Option<&Value>) -> Option<ChainSetup> {
+    let value = value?;
+    let role = value.get("role").and_then(Value::as_str)?.trim();
+    let location = value
+        .get("location")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|location| !location.is_empty())?;
+    if role.is_empty() {
+        return None;
+    }
+    let extract = value
+        .get("extract")
+        .and_then(Value::as_object)
+        .map(|map| {
+            map.iter()
+                .filter_map(|(name, spec)| {
+                    spec.as_str()
+                        .map(|spec| (name.clone(), spec.trim().to_string()))
+                })
+                .filter(|(name, spec)| !name.is_empty() && !spec.is_empty())
+                .collect::<BTreeMap<_, _>>()
+        })
+        .unwrap_or_default();
+    Some(ChainSetup {
+        role: role.to_string(),
+        method: value
+            .get("method")
+            .and_then(Value::as_str)
+            .map(|method| method.trim().to_ascii_uppercase())
+            .filter(|method| !method.is_empty())
+            .unwrap_or_else(|| "GET".to_string()),
+        location: location.to_string(),
+        body: value.get("body").map(Value::to_string),
+        extract,
+    })
 }
 
 pub struct LlmChainReasoner {
@@ -263,6 +336,37 @@ mod tests {
             .await
             .expect("propose");
         assert!(steps.is_empty());
+    }
+
+    #[test]
+    fn parses_a_setup_step_with_extractors() {
+        let parent = confirmed(VulnClass::AuthBypass, "http://127.0.0.1:3000/api/Users");
+        let input = json!({
+            "steps": [{
+                "target": "http://127.0.0.1:3000",
+                "vuln_class": "idor",
+                "location": "GET /api/notes/{{note_id}}",
+                "technique": "read the note created in step 1",
+                "rationale": "the note id is dynamic",
+                "depends_on": [0],
+                "setup": {
+                    "role": "user_a",
+                    "method": "POST",
+                    "location": "/api/notes",
+                    "body": { "body": "secret" },
+                    "extract": { "note_id": "json:data.id", "trace": "header:X-Trace" }
+                }
+            }]
+        });
+
+        let steps = parse_steps(&input, std::slice::from_ref(&parent)).expect("parse");
+        let setup = steps[0].setup.as_ref().expect("setup");
+        assert_eq!(setup.role, "user_a");
+        assert_eq!(setup.method, "POST");
+        assert_eq!(setup.location, "/api/notes");
+        assert_eq!(setup.extract["note_id"], "json:data.id");
+        assert_eq!(setup.extract["trace"], "header:X-Trace");
+        assert!(setup.body.as_deref().unwrap().contains("secret"));
     }
 
     #[test]

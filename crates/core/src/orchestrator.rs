@@ -315,6 +315,7 @@ impl TokenLedger {
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct EngagementSummary {
     pub hypotheses: usize,
+    pub tokens: u64,
     pub attempted: usize,
     pub candidates: usize,
     pub confirmed: usize,
@@ -546,6 +547,7 @@ impl Orchestrator {
             }
         }
 
+        summary.tokens = planner.tokens_used();
         Ok(summary)
     }
 

@@ -8,7 +8,7 @@ use tokio::sync::RwLock;
 use uuid::Uuid;
 
 use harness_core::config::{AuthConfig, RoleConfig};
-use harness_core::scope::HostRateLimiter;
+use harness_core::scope::{guard_in, HostRateLimiter, Scope};
 
 use crate::error::AuthError;
 use crate::http::{self, Probe};
@@ -208,20 +208,29 @@ fn substitute(text: &str, values: &BTreeMap<String, String>) -> String {
     while let Some(start) = rest.find('{') {
         out.push_str(&rest[..start]);
         let after = &rest[start + 1..];
-        let Some(end) = after.find('}') else {
+        let double = after.starts_with('{');
+        let body = if double { &after[1..] } else { after };
+        let close = if double { "}}" } else { "}" };
+        let Some(end) = body.find(close) else {
             out.push_str(&rest[start..]);
             return out;
         };
-        let key = &after[..end];
+        let key = &body[..end];
         match values.get(key) {
             Some(value) => out.push_str(value),
             None => {
                 out.push('{');
+                if double {
+                    out.push('{');
+                }
                 out.push_str(key);
                 out.push('}');
+                if double {
+                    out.push('}');
+                }
             }
         }
-        rest = &after[end + 1..];
+        rest = &body[end + close.len()..];
     }
     out.push_str(rest);
     out
@@ -507,6 +516,29 @@ impl AuthContext {
             })?
         };
         self.send(client, base_url, template, &role, timeout).await
+    }
+
+    pub async fn send_chain_step(
+        &self,
+        client: &reqwest::Client,
+        base_url: &str,
+        template: &RequestTemplate,
+        role_name: &str,
+        scope: Option<&Scope>,
+        timeout: Duration,
+    ) -> Result<Probe, AuthError> {
+        let url = if template.path.starts_with("http://") || template.path.starts_with("https://") {
+            template.path.clone()
+        } else {
+            format!("{}{}", base_url.trim_end_matches('/'), template.path)
+        };
+        if let Some(scope) = scope {
+            guard_in(&url, scope).map_err(|err| {
+                AuthError::Response(format!("chain step blocked by scope: {err}"))
+            })?;
+        }
+        self.send_named(client, base_url, template, role_name, timeout)
+            .await
     }
 
     pub async fn send(
@@ -850,6 +882,29 @@ mod tests {
             RequestTemplate::from_location("https://h:3000/rest/basket/7?x=1").expect("url");
         assert_eq!(absolute.method, "GET");
         assert_eq!(absolute.path, "/rest/basket/7?x=1");
+    }
+
+    #[test]
+    fn renders_double_brace_placeholders_in_path_query_headers_and_body() {
+        let template = RequestTemplate {
+            method: "POST".to_string(),
+            path: "/api/notes/{{note_id}}?owner={{uid}}".to_string(),
+            headers: [("X-Trace".to_string(), "note-{{note_id}}".to_string())]
+                .into_iter()
+                .collect(),
+            body: Some(serde_json::json!({ "note": "{{note_id}}", "owner": "{uid}" })),
+        };
+        let values = [
+            ("note_id".to_string(), "n-1".to_string()),
+            ("uid".to_string(), "22".to_string()),
+        ]
+        .into_iter()
+        .collect();
+
+        let rendered = template.render(&values);
+        assert_eq!(rendered.path, "/api/notes/n-1?owner=22");
+        assert_eq!(rendered.headers["X-Trace"], "note-n-1");
+        assert_eq!(rendered.body.unwrap()["note"], "n-1");
     }
 
     #[test]

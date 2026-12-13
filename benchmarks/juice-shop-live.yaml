@@ -1,0 +1,86 @@
+name: juice-shop-live
+description: Live LLM planning against a local Juice Shop instance, plus replay of known lab cases.
+image: bkimminich/juice-shop:v17.1.1
+scope:
+  - http://127.0.0.1:3000
+planner: llm
+provider: openai_compatible
+base_url: http://127.0.0.1:11434/v1
+model: llama3.2:3b
+max_hypotheses: 3
+max_concurrency: 2
+task_timeout_secs: 420
+tools:
+  - http
+auth:
+  roles:
+    - name: user_a
+      email_template: "feral-user-a-{nonce}@example.test"
+      password: "Harness-Passw0rd!"
+      headers:
+        Authorization: "Bearer {token}"
+      login:
+        - method: POST
+          path: /api/Users
+          body:
+            email: "{email}"
+            password: "{password}"
+            passwordRepeat: "{password}"
+            securityQuestion:
+              id: 1
+            securityAnswer: feral
+          capture_name: uid
+          capture_pointer: /data/id
+        - method: POST
+          path: /rest/user/login
+          body:
+            email: "{email}"
+            password: "{password}"
+      capture:
+        - name: token
+          pointer: /authentication/token
+        - name: basket
+          pointer: /authentication/bid
+        - name: email
+          pointer: /authentication/umail
+    - name: user_b
+      email_template: "feral-user-b-{nonce}@example.test"
+      password: "Harness-Passw0rd!"
+      headers:
+        Authorization: "Bearer {token}"
+      login:
+        - method: POST
+          path: /api/Users
+          body:
+            email: "{email}"
+            password: "{password}"
+            passwordRepeat: "{password}"
+            securityQuestion:
+              id: 1
+            securityAnswer: feral
+          capture_name: uid
+          capture_pointer: /data/id
+        - method: POST
+          path: /rest/user/login
+          body:
+            email: "{email}"
+            password: "{password}"
+      capture:
+        - name: token
+          pointer: /authentication/token
+        - name: basket
+          pointer: /authentication/bid
+        - name: email
+          pointer: /authentication/umail
+
+candidates:
+  - location: /rest/basket/7
+    vuln_class: idor
+  - location: /api/Users
+    vuln_class: auth_bypass
+  - location: /api/Products/1
+    vuln_class: idor
+budget:
+  max_tokens: 250000
+  max_tool_invocations: 20
+ledger: benchmarks/.state/juice-shop-live.db

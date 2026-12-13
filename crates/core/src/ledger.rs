@@ -25,6 +25,7 @@ const SCHEMA: &[&str] = &[
         cost_tokens INTEGER NOT NULL,
         duration_ms INTEGER NOT NULL DEFAULT 0,
         chain_id    TEXT,
+        setup       TEXT,
         ts          TEXT NOT NULL
     )",
     "CREATE INDEX IF NOT EXISTS idx_ledger_target_class ON ledger (target, vuln_class)",
@@ -161,6 +162,7 @@ pub struct LedgerEntry {
     pub cost_tokens: u64,
     pub duration_ms: u64,
     pub chain_id: Option<String>,
+    pub setup: Option<String>,
     pub timestamp: DateTime<Utc>,
 }
 
@@ -183,6 +185,7 @@ impl LedgerEntry {
             cost_tokens,
             duration_ms: 0,
             chain_id: None,
+            setup: None,
             timestamp: Utc::now(),
         }
     }
@@ -194,6 +197,11 @@ impl LedgerEntry {
 
     pub fn with_chain(mut self, chain_id: impl Into<String>) -> Self {
         self.chain_id = Some(chain_id.into());
+        self
+    }
+
+    pub fn with_setup(mut self, setup: impl Into<String>) -> Self {
+        self.setup = Some(setup.into());
         self
     }
 }
@@ -299,6 +307,16 @@ impl Ledger {
                 .execute(&self.pool)
                 .await?;
         }
+        let has_setup: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM pragma_table_info('ledger') WHERE name = 'setup'",
+        )
+        .fetch_one(&self.pool)
+        .await?;
+        if has_setup == 0 {
+            sqlx::query("ALTER TABLE ledger ADD COLUMN setup TEXT")
+                .execute(&self.pool)
+                .await?;
+        }
         let has_curl: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM pragma_table_info('proofs') WHERE name = 'curl'",
         )
@@ -327,8 +345,8 @@ impl Ledger {
 
     pub async fn record(&self, entry: &LedgerEntry) -> Result<(), HarnessError> {
         sqlx::query(
-            "INSERT INTO ledger (id, target, vuln_class, technique, agent_id, result, cost_tokens, duration_ms, chain_id, ts)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO ledger (id, target, vuln_class, technique, agent_id, result, cost_tokens, duration_ms, chain_id, setup, ts)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(entry.id.to_string())
         .bind(&entry.endpoint_or_target)
@@ -339,6 +357,7 @@ impl Ledger {
         .bind(entry.cost_tokens as i64)
         .bind(entry.duration_ms as i64)
         .bind(entry.chain_id.as_deref())
+        .bind(entry.setup.as_deref())
         .bind(entry.timestamp.to_rfc3339())
         .execute(&self.pool)
         .await?;
@@ -347,7 +366,7 @@ impl Ledger {
 
     pub async fn entries(&self) -> Result<Vec<LedgerEntry>, HarnessError> {
         let rows = sqlx::query(
-            "SELECT id, target, vuln_class, technique, agent_id, result, cost_tokens, duration_ms, chain_id, ts
+            "SELECT id, target, vuln_class, technique, agent_id, result, cost_tokens, duration_ms, chain_id, setup, ts
              FROM ledger ORDER BY ts ASC, rowid ASC",
         )
         .fetch_all(&self.pool)
@@ -357,7 +376,7 @@ impl Ledger {
 
     pub async fn candidates(&self) -> Result<Vec<LedgerEntry>, HarnessError> {
         let rows = sqlx::query(
-            "SELECT id, target, vuln_class, technique, agent_id, result, cost_tokens, duration_ms, chain_id, ts
+            "SELECT id, target, vuln_class, technique, agent_id, result, cost_tokens, duration_ms, chain_id, setup, ts
              FROM ledger WHERE result = ? ORDER BY ts ASC, rowid ASC",
         )
         .bind(AttemptResult::FoundCandidate.as_str())
@@ -383,7 +402,7 @@ impl Ledger {
 
     pub async fn confirmed(&self) -> Result<Vec<LedgerEntry>, HarnessError> {
         let rows = sqlx::query(
-            "SELECT id, target, vuln_class, technique, agent_id, result, cost_tokens, duration_ms, chain_id, ts
+            "SELECT id, target, vuln_class, technique, agent_id, result, cost_tokens, duration_ms, chain_id, setup, ts
              FROM ledger WHERE result = ? ORDER BY ts ASC, rowid ASC",
         )
         .bind(AttemptResult::Confirmed.as_str())
@@ -476,7 +495,7 @@ impl Ledger {
 
     pub async fn entry(&self, id: Uuid) -> Result<Option<LedgerEntry>, HarnessError> {
         let row = sqlx::query(
-            "SELECT id, target, vuln_class, technique, agent_id, result, cost_tokens, duration_ms, chain_id, ts
+            "SELECT id, target, vuln_class, technique, agent_id, result, cost_tokens, duration_ms, chain_id, setup, ts
              FROM ledger WHERE id = ?",
         )
         .bind(id.to_string())
@@ -1234,6 +1253,7 @@ fn map_entry(row: &SqliteRow) -> Result<LedgerEntry, HarnessError> {
         cost_tokens: row.try_get::<i64, _>("cost_tokens")? as u64,
         duration_ms: row.try_get::<i64, _>("duration_ms")? as u64,
         chain_id: row.try_get("chain_id")?,
+        setup: row.try_get("setup")?,
         timestamp: DateTime::parse_from_rfc3339(&ts)
             .map_err(|err| HarnessError::CorruptRow(format!("ts '{ts}': {err}")))?
             .with_timezone(&Utc),
