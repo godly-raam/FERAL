@@ -14,6 +14,7 @@ fn candidate(location: &str, technique: &str) -> Candidate {
         class: VulnClass::AuthBypass,
         technique: technique.to_string(),
         request: None,
+        setup: None,
     }
 }
 

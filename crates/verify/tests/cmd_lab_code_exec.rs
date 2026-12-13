@@ -13,6 +13,7 @@ fn candidate(location: &str, technique: &str) -> Candidate {
         class: VulnClass::Rce,
         technique: technique.to_string(),
         request: None,
+        setup: None,
     }
 }
 

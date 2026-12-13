@@ -13,6 +13,16 @@ pub fn render(
     proofs: &[ProofRecord],
     wall_clock: Option<Duration>,
 ) -> String {
+    render_with_tokens(config, entries, proofs, wall_clock, 0)
+}
+
+pub fn render_with_tokens(
+    config: &EngagementConfig,
+    entries: &[LedgerEntry],
+    proofs: &[ProofRecord],
+    wall_clock: Option<Duration>,
+    planner_tokens: u64,
+) -> String {
     let confirmed: Vec<&LedgerEntry> = entries
         .iter()
         .filter(|entry| entry.result == AttemptResult::Confirmed)
@@ -33,7 +43,7 @@ pub fn render(
         .iter()
         .filter(|entry| entry.result == AttemptResult::FoundCandidate)
         .collect();
-    let tokens: u64 = entries.iter().map(|entry| entry.cost_tokens).sum();
+    let tokens: u64 = entries.iter().map(|entry| entry.cost_tokens).sum::<u64>() + planner_tokens;
     let tool_ms: u64 = entries.iter().map(|entry| entry.duration_ms).sum();
     let per_confirmed = tokens_per_confirmed(tokens, confirmed.len());
     let verified = confirmed.len() + likely.len() + rejected.len();

@@ -203,6 +203,7 @@ mod tests {
             class: VulnClass::Rce,
             technique: "append a shell command to the ping parameter".to_string(),
             request: None,
+            setup: None,
         }
     }
 

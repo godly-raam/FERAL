@@ -147,6 +147,7 @@ pub(crate) async fn retest_proof(
         class: item.finding.hypothesis,
         technique: item.finding.technique.clone(),
         request: None,
+        setup: None,
     };
     let context = TargetContext::new(base, None).with_auth(auth.clone());
     let context = match context.authenticate().await {

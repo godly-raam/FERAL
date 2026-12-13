@@ -1,5 +1,6 @@
 use async_trait::async_trait;
 
+use harness_core::chain::ChainSetup;
 use harness_core::tool::VulnClass;
 
 use crate::auth::{AuthContext, RequestTemplate};
@@ -58,6 +59,7 @@ pub struct Candidate {
     pub class: VulnClass,
     pub technique: String,
     pub request: Option<RequestTemplate>,
+    pub setup: Option<ChainSetup>,
 }
 
 impl Candidate {

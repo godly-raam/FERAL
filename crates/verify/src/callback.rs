@@ -1137,6 +1137,7 @@ mod tests {
                 class: VulnClass::Ssrf,
                 technique: technique.to_string(),
                 request: None,
+                setup: None,
             };
             let verdict = verifier.verify(&target, &candidate).await.expect("verify");
             assert!(matches!(verdict, Some(Verdict::Rejected { .. })));
