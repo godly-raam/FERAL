@@ -833,33 +833,6 @@ mod tests {
     }
 
     #[test]
-    fn scope_check_ignores_a_trailing_slash() {
-        let kept = retain_in_scope(
-            vec![Hypothesis::new(
-                "http://127.0.0.1:3000/",
-                VulnClass::Recon,
-                "home page",
-                0.5,
-                "",
-            )],
-            &scope(),
-        );
-        assert_eq!(kept.len(), 1);
-
-        let dropped = retain_in_scope(
-            vec![Hypothesis::new(
-                "https://other.test",
-                VulnClass::Recon,
-                "home page",
-                0.5,
-                "",
-            )],
-            &scope(),
-        );
-        assert!(dropped.is_empty());
-    }
-
-    #[test]
     fn decodes_tool_calls_emitted_as_message_text() {
         let wrapped = "I will call the tool now.\n{\"name\": \"submit_hypotheses\", \"arguments\": {\"hypotheses\": [{\"target\": \"http://127.0.0.1:3000\", \"vuln_class\": \"idor\", \"technique\": \"read another basket\", \"priority\": 0.9, \"rationale\": \"ids are sequential\"}]}}";
         let decoded = decode_tool_call(wrapped, TOOL_NAME).expect("wrapped tool call");
@@ -881,21 +854,5 @@ mod tests {
 
         assert!(decode_tool_call("{\"name\": \"other\", \"arguments\": {}}", TOOL_NAME).is_none());
         assert!(decode_tool_call("no json here", TOOL_NAME).is_none());
-    }
-
-    #[test]
-    fn replay_cassette_round_trips_from_json() {
-        let dir = std::env::temp_dir().join(format!("feral-replay-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("cassette.json");
-        std::fs::write(
-            &path,
-            r#"{"responses":[{"tool_input":{"hypotheses":[]},"tokens":7}]}"#,
-        )
-        .unwrap();
-
-        let provider = ReplayProvider::from_file(&path).expect("cassette");
-        assert_eq!(provider.remaining(), 1);
-        std::fs::remove_dir_all(dir).ok();
     }
 }

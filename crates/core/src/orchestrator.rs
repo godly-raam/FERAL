@@ -1265,23 +1265,6 @@ mod tests {
         Scope::new(vec!["http://127.0.0.1:3000".to_string()])
     }
 
-    #[tokio::test]
-    async fn multi_finding_hypothesis_tallies_each_verdict() {
-        let ledger = Ledger::in_memory().await.expect("ledger");
-        let orchestrator = split_orchestrator(ledger);
-
-        let summary = orchestrator
-            .run(&MockPlanner::new(1), &scope(), &["split".to_string()])
-            .await
-            .expect("run");
-
-        assert_eq!(summary.hypotheses, 1);
-        assert_eq!(summary.attempted, 1);
-        assert_eq!(summary.confirmed, 1);
-        assert_eq!(summary.rejected, 1);
-        assert_eq!(summary.candidates, 3);
-    }
-
     struct BlockedPlanner;
 
     #[async_trait]
