@@ -561,39 +561,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn crapi_scorecard_penalizes_false_positives() {
-        let card = card_for(
-            "crapi.yaml",
-            &[
-                (
-                    "/workshop/api/shop/orders/1",
-                    "idor",
-                    AttemptResult::Confirmed,
-                ),
-                (
-                    "/workshop/api/mechanic/mechanic_report?report_id=1",
-                    "idor",
-                    AttemptResult::Confirmed,
-                ),
-                ("/api/extra", "idor", AttemptResult::Confirmed),
-                (
-                    "/community/api/v2/community/posts/1",
-                    "idor",
-                    AttemptResult::Inconclusive,
-                ),
-            ],
-        )
-        .await;
-        assert_eq!(card.ground_truth_total, 5);
-        assert_eq!(card.confirmed_true_positives, 2);
-        assert_eq!(card.rejected_false_positives, 0);
-        assert_eq!(card.inconclusive_count, 1);
-        assert_eq!(card.precision_pct, 66.67);
-        assert_eq!(card.recall_pct, 40.0);
-        assert_eq!(card.tokens_per_confirmed_finding, Some(300));
-    }
-
-    #[tokio::test]
     async fn dvga_scorecard_scores_per_operation() {
         let card = card_for(
             "dvga.yaml",

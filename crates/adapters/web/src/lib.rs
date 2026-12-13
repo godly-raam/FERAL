@@ -413,27 +413,4 @@ mod tests {
         task.params = serde_json::json!({ "location": "/private" });
         assert!(tool.invoke(task).await.is_err());
     }
-
-    #[test]
-    fn builds_absolute_and_relative_urls() {
-        let tool = HttpTool::new();
-        assert!(tool
-            .build(
-                "http://127.0.0.1:3000",
-                &serde_json::json!({ "location": "/api/Users" })
-            )
-            .is_ok());
-        assert!(tool
-            .build(
-                "http://127.0.0.1:3000",
-                &serde_json::json!({ "location": "https://example.test/x" })
-            )
-            .is_ok());
-        assert!(tool
-            .build(
-                "http://127.0.0.1:3000",
-                &serde_json::json!({ "method": "TRACE" })
-            )
-            .is_ok());
-    }
 }

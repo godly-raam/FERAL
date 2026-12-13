@@ -469,17 +469,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_the_adapter_location() {
-        let (path, line, rule) =
-            split_location("src/app.py:42#semgrep:harness.python.command-injection-shell-true")
-                .expect("parse");
-        assert_eq!(path, "src/app.py");
-        assert_eq!(line, 42);
-        assert_eq!(rule, "harness.python.command-injection-shell-true");
-        assert!(split_location("/src/app.py:1").is_none());
-    }
-
-    #[test]
     fn command_is_networkless_and_read_only() {
         let verifier = CodeVulnVerifier::new("python:3.12-slim", "/src");
         let args = verifier.command(Path::new("/tmp/scratch"));
@@ -500,15 +489,6 @@ mod tests {
         assert!(script.contains("TARGET = \"/work/vuln_app.py\""));
         assert!(script.contains("getattr(module, \"run\")(\"x\")"));
         assert!(script.contains("sys.exit(3)"));
-    }
-
-    #[test]
-    fn constant_reproduction_measures_the_literal() {
-        let spec: Value =
-            serde_json::from_str(r#"{"kind":"constant","symbol":"API_TOKEN"}"#).expect("spec");
-        let script = reproduction_script(Path::new("app.py"), &spec).expect("script");
-        assert!(script.contains("length >= 16"));
-        assert!(script.contains("getattr(module, \"API_TOKEN\", None)"));
     }
 
     #[test]

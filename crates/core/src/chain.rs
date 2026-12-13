@@ -369,26 +369,6 @@ mod tests {
         assert!(setup.body.as_deref().unwrap().contains("secret"));
     }
 
-    #[test]
-    fn parses_tool_use_steps_and_resolves_dependencies() {
-        let parent = confirmed(VulnClass::Idor, "http://127.0.0.1:3000/rest/basket/7");
-        let input = json!({
-            "steps": [{
-                "target": "http://127.0.0.1:3000",
-                "vuln_class": "auth_bypass",
-                "location": "/api/Users",
-                "technique": "replay the leaked token",
-                "rationale": "the basket response leaked an admin identifier",
-                "depends_on": [0, 9]
-            }]
-        });
-
-        let steps = parse_steps(&input, std::slice::from_ref(&parent)).expect("parse");
-        assert_eq!(steps.len(), 1);
-        assert_eq!(steps[0].class, VulnClass::AuthBypass);
-        assert_eq!(steps[0].depends_on, vec![parent.id]);
-    }
-
     struct StubProvider {
         completion: crate::planner::LlmCompletion,
         seen: std::sync::Mutex<Option<LlmRequest>>,

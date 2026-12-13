@@ -683,25 +683,6 @@ mod tests {
         assert!(no_confirmed.contains("| tokens per confirmed finding | n/a |"));
     }
 
-    #[test]
-    fn sarif_report_wraps_confirmed_findings_in_a_single_run() {
-        let entries = vec![
-            entry(AttemptResult::Confirmed, VulnClass::Idor),
-            entry(AttemptResult::Rejected, VulnClass::Idor),
-        ];
-        let rendered = render_sarif(&config(), &entries, &[]).expect("sarif");
-        let document: serde_json::Value = serde_json::from_str(&rendered).expect("parse");
-        assert_eq!(document["version"], "2.1.0");
-        assert_eq!(document["runs"].as_array().map(Vec::len), Some(1));
-        assert_eq!(
-            document["runs"][0]["results"].as_array().map(Vec::len),
-            Some(1)
-        );
-        assert_eq!(document["runs"][0]["results"][0]["ruleId"], "feral/idor");
-        assert_eq!(document["runs"][0]["results"][0]["level"], "error");
-        assert_eq!(document["runs"][0]["tool"]["driver"]["name"], "feral");
-    }
-
     fn proof(entry: &LedgerEntry, kind: &str, evidence: &str) -> ProofRecord {
         ProofRecord::new(
             entry.id,

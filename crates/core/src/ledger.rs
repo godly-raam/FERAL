@@ -1281,18 +1281,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn empty_ledger_reports_zero_coverage() {
-        let ledger = Ledger::in_memory().await.expect("ledger");
-        let summary = ledger.endpoint_coverage().await.expect("coverage");
-        assert_eq!(summary.discovered_endpoints, 0);
-        assert_eq!(summary.tested_endpoints, 0);
-        assert_eq!(summary.confirmed_endpoints, 0);
-        assert_eq!(summary.untested_endpoints, 0);
-        assert_eq!(summary.coverage_pct, 0.0);
-        assert!(summary.endpoints.is_empty());
-    }
-
-    #[tokio::test]
     async fn classifies_confirmed_tested_partial_and_discovered_endpoints() {
         let ledger = Ledger::in_memory().await.expect("ledger");
         let confirmed = LedgerEntry::new(

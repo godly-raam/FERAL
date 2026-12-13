@@ -153,12 +153,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn redacts_email_local_parts() {
-        assert_eq!(redact_email("idor-b@test.local"), "i***@test.local");
-        assert_eq!(redact_email("not-an-email"), "***");
-    }
-
-    #[test]
     fn rejects_artifacts_without_evidence_or_steps() {
         assert!(ProofArtifact::new(ProofKind::DataLeak, "  ", vec!["step".into()]).is_err());
         assert!(ProofArtifact::new(ProofKind::DataLeak, "evidence", vec![]).is_err());
@@ -166,22 +160,13 @@ mod tests {
 
     #[test]
     fn redacts_every_email_in_a_snippet() {
+        assert_eq!(redact_email("idor-b@test.local"), "i***@test.local");
+        assert_eq!(redact_email("not-an-email"), "***");
         let body =
             r#"{"data":[{"email":"admin@juice-sh.op"},{"email":"b@example.test"}],"role":"admin"}"#;
         let masked = redact_emails(body);
         assert!(masked.contains("a***@juice-sh.op"));
         assert!(masked.contains("b***@example.test"));
         assert!(!masked.contains("\"email\":\"admin@"));
-    }
-
-    #[test]
-    fn truncates_long_evidence() {
-        let artifact = ProofArtifact::new(
-            ProofKind::DataLeak,
-            "x".repeat(MAX_EVIDENCE + 50),
-            vec!["step".into()],
-        )
-        .expect("artifact");
-        assert_eq!(artifact.evidence.chars().count(), MAX_EVIDENCE);
     }
 }

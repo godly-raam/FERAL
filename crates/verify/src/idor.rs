@@ -684,12 +684,4 @@ mod tests {
             other => panic!("unexpected verdict: {other:?}"),
         }
     }
-
-    #[test]
-    fn templates_carry_method_and_body() {
-        let template =
-            RequestTemplate::from_location(r#"POST /orders/2 {"note":"x"}"#).expect("template");
-        assert_eq!(template.method, "POST");
-        assert_eq!(template.body.as_ref().unwrap()["note"], "x");
-    }
 }

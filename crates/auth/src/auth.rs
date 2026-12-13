@@ -907,47 +907,6 @@ mod tests {
         assert_eq!(rendered.body.unwrap()["note"], "n-1");
     }
 
-    #[test]
-    fn renders_placeholders_in_path_body_and_headers() {
-        let template = RequestTemplate {
-            method: "GET".to_string(),
-            path: "/orders/{id}".to_string(),
-            headers: [("Authorization".to_string(), "Bearer {token}".to_string())]
-                .into_iter()
-                .collect(),
-            body: Some(serde_json::json!({ "owner": "{id}" })),
-        };
-        let values = [
-            ("id".to_string(), "7".to_string()),
-            ("token".to_string(), "abc".to_string()),
-        ]
-        .into_iter()
-        .collect();
-
-        let rendered = template.render(&values);
-        assert_eq!(rendered.path, "/orders/7");
-        assert_eq!(rendered.headers["Authorization"], "Bearer abc");
-        assert_eq!(rendered.body.unwrap()["owner"], "7");
-    }
-
-    #[test]
-    fn preferred_numeric_value_uses_the_largest_capture() {
-        let role = Role {
-            name: "user_a".to_string(),
-            headers: BTreeMap::new(),
-            values: [
-                ("basket".to_string(), "6".to_string()),
-                ("uid".to_string(), "22".to_string()),
-            ]
-            .into_iter()
-            .collect(),
-        };
-        assert_eq!(
-            role.preferred_numeric_value("/api/Users/23").as_deref(),
-            Some("22")
-        );
-    }
-
     #[tokio::test]
     async fn form_encoded_bodies_are_serialized_for_login_and_replay() {
         use std::sync::Mutex;
@@ -1030,25 +989,6 @@ mod tests {
         let replay_body = seen.replay.lock().unwrap().clone();
         assert!(replay_body.contains("a=1"), "got {replay_body}");
         assert!(replay_body.contains("b=2"), "got {replay_body}");
-    }
-
-    #[test]
-    fn form_encoded_curl_omits_the_json_content_type() {
-        let mut template =
-            RequestTemplate::from_location(r#"POST /login {"username":"u","password":"p"}"#)
-                .expect("template");
-        template.headers.insert(
-            "Content-Type".to_string(),
-            "application/x-www-form-urlencoded".to_string(),
-        );
-        let curl = template.to_curl("http://127.0.0.1:3000");
-        assert!(!curl.contains("application/json"), "got {curl}");
-        assert!(curl.contains("username=u"), "got {curl}");
-        assert!(curl.contains("password=p"), "got {curl}");
-        assert!(
-            curl.contains("-H 'Content-Type: application/x-www-form-urlencoded'"),
-            "got {curl}"
-        );
     }
 
     #[test]

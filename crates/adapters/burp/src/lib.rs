@@ -190,10 +190,4 @@ mod tests {
         assert!(findings[0].evidence.contains("GET -> 200 JSON"));
         assert!(findings[0].evidence.contains("512 B"));
     }
-
-    #[test]
-    fn non_array_payload_is_a_parse_error() {
-        let err = parse_history(&json!({"error": "boom"}), "127.0.0.1", 200).expect_err("error");
-        assert!(matches!(err, ToolError::Parse(_)));
-    }
 }

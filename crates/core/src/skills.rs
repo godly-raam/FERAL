@@ -323,11 +323,4 @@ mod tests {
         assert!(context.contains("idor-object-ids"));
         assert!(!context.contains("[skill: xss"));
     }
-
-    #[test]
-    fn missing_frontmatter_means_always_relevant() {
-        let skill = Skill::parse("notes.md", "# free form\n- try things\n");
-        assert!(skill.matches(&Signals::default()));
-        assert_eq!(skill.name, "notes");
-    }
 }

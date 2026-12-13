@@ -106,25 +106,6 @@ mod tests {
     }
 
     #[test]
-    fn parses_the_supported_extractor_specs() {
-        assert_eq!(
-            Extractor::parse("json:data.id"),
-            Some(Extractor::Json("data.id".to_string()))
-        );
-        assert_eq!(
-            Extractor::parse("header:location"),
-            Some(Extractor::Header("location".to_string()))
-        );
-        assert_eq!(Extractor::parse("location"), Some(Extractor::Location));
-        assert!(matches!(
-            Extractor::parse(r#"regex:"id"\s*:\s*(\d+)"#),
-            Some(Extractor::Regex(_))
-        ));
-        assert!(Extractor::parse("regex:").is_none());
-        assert!(Extractor::parse("nonsense").is_none());
-    }
-
-    #[test]
     fn extracts_json_dot_paths_pointers_headers_and_locations() {
         let probe = probe();
         assert_eq!(

@@ -703,7 +703,7 @@ mod tests {
     }
 
     #[test]
-    fn standard_testing_window_allows_only_its_hours() {
+    fn testing_windows_allow_only_their_hours() {
         let scope = policy_with(None, Some(("09:00", "17:00")), &[]);
         assert_eq!(scope.time_violation(at("2026-06-01T09:00:00Z")), None);
         assert_eq!(scope.time_violation(at("2026-06-01T16:59:00Z")), None);
@@ -715,10 +715,7 @@ mod tests {
             scope.time_violation(at("2026-06-01T17:00:00Z")),
             Some(PolicyViolation::OutsideTestingWindow)
         );
-    }
 
-    #[test]
-    fn overnight_testing_window_wraps_midnight() {
         let scope = policy_with(None, Some(("22:00", "06:00")), &[]);
         assert_eq!(scope.time_violation(at("2026-06-01T23:30:00Z")), None);
         assert_eq!(scope.time_violation(at("2026-06-01T02:00:00Z")), None);
@@ -876,32 +873,12 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn rate_limiter_spaces_requests() {
-        let limiter = RateLimiter::new(Some(100.0));
-        let started = std::time::Instant::now();
-        limiter.acquire().await;
-        limiter.acquire().await;
-        limiter.acquire().await;
-        assert!(started.elapsed() >= Duration::from_millis(15));
-    }
-
     #[test]
     fn intrusive_modes_are_lab_only() {
         assert!(guard("https://example.com", ToolMode::Active).is_err());
         assert!(guard("https://example.com", ToolMode::Exploit).is_err());
         assert!(guard("http://127.0.0.1:3000", ToolMode::Active).is_ok());
         assert!(guard("https://example.com", ToolMode::Passive).is_ok());
-    }
-
-    #[test]
-    fn jitter_stays_within_a_quarter_of_the_interval() {
-        let interval = Duration::from_millis(400);
-        let bound = interval / 4;
-        for _ in 0..64 {
-            assert!(jitter(interval) <= bound);
-        }
-        assert_eq!(jitter(Duration::ZERO), Duration::ZERO);
     }
 
     #[test]

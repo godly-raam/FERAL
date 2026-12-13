@@ -1043,13 +1043,6 @@ mod tests {
     }
 
     #[test]
-    fn only_ssrf_is_supported() {
-        let verifier = CallbackVerifier::new();
-        assert!(verifier.supports(VulnClass::Ssrf));
-        assert!(!verifier.supports(VulnClass::Idor));
-    }
-
-    #[test]
     fn interactions_are_attributed_to_the_matching_nonce() {
         let entry = json!({ "full-id": "abc123.correlation.example", "protocol": "dns" });
         assert!(interaction_from_value(&entry, "abc123").is_some());

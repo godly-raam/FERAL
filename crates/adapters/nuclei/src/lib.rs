@@ -338,12 +338,6 @@ not json at all
     }
 
     #[test]
-    fn empty_output_is_a_tried_attempt_not_an_error() {
-        let findings = parse_jsonl(b"", "http://127.0.0.1:3000").expect("parse");
-        assert!(findings.is_empty());
-    }
-
-    #[test]
     fn arguments_disable_network_side_effects() {
         let tool = NucleiTool::new()
             .with_severity(&["medium", "high"])

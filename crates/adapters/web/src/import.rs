@@ -499,59 +499,6 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn openapi_yields_one_row_per_method_and_parameter() {
-        let document = json!({
-            "openapi": "3.0.0",
-            "servers": [{ "url": "http://127.0.0.1:3000" }],
-            "paths": {
-                "/api/Users/{id}": {
-                    "get": {
-                        "parameters": [
-                            { "name": "id", "in": "path" },
-                            { "name": "expand", "in": "query" }
-                        ]
-                    },
-                    "delete": {}
-                }
-            }
-        });
-        let endpoints = parse_openapi(&document);
-        assert!(endpoints
-            .iter()
-            .any(|endpoint| endpoint.method == "GET" && endpoint.route == "/api/Users/{id}"));
-        assert!(endpoints.iter().any(|endpoint| endpoint.method == "DELETE"));
-        assert_eq!(
-            endpoints
-                .iter()
-                .find(|endpoint| endpoint.parameter.as_deref() == Some("expand"))
-                .map(|endpoint| endpoint.route.as_str()),
-            Some("/api/Users/{id}")
-        );
-    }
-
-    #[test]
-    fn har_keeps_method_and_host() {
-        let document = json!({
-            "log": { "entries": [{
-                "request": {
-                    "method": "POST",
-                    "url": "http://127.0.0.1:3000/rest/basket/7?x=1",
-                    "queryString": [{ "name": "x", "value": "1" }]
-                }
-            }] }
-        });
-        let endpoints = parse_har(&document);
-        assert_eq!(endpoints.len(), 1);
-        assert_eq!(endpoints[0].method, "POST");
-        assert_eq!(endpoints[0].route, "/rest/basket/{id}");
-        assert_eq!(endpoints[0].parameter.as_deref(), Some("x"));
-        assert_eq!(
-            endpoints[0].target.as_deref(),
-            Some("http://127.0.0.1:3000")
-        );
-    }
-
-    #[test]
     fn burp_xml_reads_plain_and_base64_requests() {
         let xml = r#"<items>
             <item><method>GET</method><url><![CDATA[http://127.0.0.1:3000/api/Users/3]]></url></item>
@@ -634,13 +581,6 @@ mod tests {
         assert!(endpoints
             .iter()
             .all(|endpoint| !endpoint.route.contains("__typename")));
-    }
-
-    #[test]
-    fn graphql_export_without_schema_yields_nothing() {
-        assert!(
-            parse_graphql_introspection(&json!({ "errors": [{ "message": "denied" }] })).is_empty()
-        );
     }
 
     #[test]

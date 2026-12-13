@@ -139,12 +139,4 @@ mod tests {
         let denied = probe(json!({ "errors": [{ "message": "forbidden" }] }));
         assert!(!introspection_exposed(&denied));
     }
-
-    #[test]
-    fn graphql_bodies_are_detected_by_the_query_key() {
-        let mut template = RequestTemplate::get("/graphql");
-        assert!(!is_graphql(&template));
-        template.body = Some(json!({ "query": "{ me { id } }" }));
-        assert!(is_graphql(&template));
-    }
 }

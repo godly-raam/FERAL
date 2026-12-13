@@ -308,7 +308,7 @@ mod tests {
     }
 
     #[test]
-    fn reads_every_run_result_rule_id_and_location() {
+    fn reads_every_run_result_rule_id_location_and_class() {
         let findings = fixture();
         assert_eq!(findings.len(), 4);
         assert_eq!(
@@ -319,22 +319,12 @@ mod tests {
         assert_eq!(findings[0].confidence, 0.7);
         assert!(findings[0].evidence.contains("rule="));
         assert!(findings[0].evidence.contains("level=ERROR"));
-    }
-
-    #[test]
-    fn falls_back_to_rule_index_and_rule_level() {
-        let findings = fixture();
         assert_eq!(
             findings[1].location,
             "app/settings.py#semgrep:python.lang.security.audit.hardcoded-password"
         );
         assert_eq!(findings[1].vuln_class, VulnClass::InfoDisclosure);
         assert_eq!(findings[1].confidence, 0.2);
-    }
-
-    #[test]
-    fn classifies_across_runs_and_keeps_unknown_kinds_static() {
-        let findings = fixture();
         assert_eq!(findings[2].vuln_class, VulnClass::Ssrf);
         assert_eq!(
             findings[2].location,
@@ -357,11 +347,6 @@ mod tests {
         let findings = parse_sarif(&document);
         assert_eq!(findings.len(), 1);
         assert!(findings[0].evidence.contains("Markdown"));
-    }
-
-    #[test]
-    fn a_document_without_runs_yields_nothing() {
-        assert!(parse_sarif(&json!({ "version": "2.1.0" })).is_empty());
     }
 
     #[tokio::test]

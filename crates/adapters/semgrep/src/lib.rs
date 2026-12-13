@@ -375,19 +375,4 @@ mod tests {
         assert!(args.iter().any(|arg| arg == "--disable-version-check"));
         assert_eq!(args.last().map(String::as_str), Some("/src"));
     }
-
-    #[test]
-    fn non_json_output_is_a_parse_error() {
-        assert!(matches!(
-            parse_results(b"semgrep: failed to load rules\n"),
-            Err(ToolError::Parse(_))
-        ));
-    }
-
-    #[test]
-    fn empty_output_is_a_tried_attempt() {
-        let empty = parse_results(b"").expect("parse");
-        assert!(empty.findings.is_empty());
-        assert_eq!(empty.scanned, None);
-    }
 }

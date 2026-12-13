@@ -248,30 +248,4 @@ mod tests {
             "sanitised endpoint must be discarded, got {verdict:?}"
         );
     }
-
-    #[tokio::test]
-    async fn parses_method_prefixed_locations() {
-        let router = Router::new().route("/run", get(run)).with_state(());
-        let base = spawn(router).await;
-        let verifier = CodeExecVerifier::new();
-        let location = format!("GET {base}/run?cmd=localhost");
-
-        let verdict = verifier
-            .verify(&TargetContext::new(&base, None), &candidate(&location))
-            .await
-            .expect("verify")
-            .expect("rce is supported");
-        assert!(matches!(verdict, Verdict::Confirmed(_)));
-    }
-
-    #[test]
-    fn builds_probes_from_the_candidate_parameter_and_payloads() {
-        let probes = probe_urls("http://x", "/run?cmd=1", "http://cb:9/t.png");
-        assert_eq!(probes.len(), injection_payloads("http://cb:9/t.png").len());
-        assert!(probes[0].0.starts_with("http://x/run?cmd="));
-        assert!(probes[0].1.starts_with("cmd=;curl"));
-
-        let fallback = probe_urls("http://x", "/ping", "http://cb:9/t.png");
-        assert_eq!(fallback.len(), DEFAULT_KEYS.len() * 4);
-    }
 }

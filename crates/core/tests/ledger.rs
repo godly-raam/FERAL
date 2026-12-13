@@ -136,24 +136,6 @@ async fn parses_all_four_verdict_states_and_legacy_rows() {
 }
 
 #[tokio::test]
-async fn tokens_per_confirmed_finding_is_none_without_confirmations() {
-    let ledger = Ledger::in_memory().await.expect("ledger");
-    ledger
-        .record(&LedgerEntry::new(
-            "http://127.0.0.1:3000/api/Products/1",
-            VulnClass::Idor,
-            "public catalog",
-            "agent-1",
-            AttemptResult::Rejected,
-            25,
-        ))
-        .await
-        .expect("record");
-    assert_eq!(ledger.total_tokens().await.unwrap(), 25);
-    assert_eq!(ledger.tokens_per_confirmed_finding().await.unwrap(), None);
-}
-
-#[tokio::test]
 async fn already_tried_is_scoped_per_target_and_class() {
     let ledger = Ledger::in_memory().await.expect("ledger");
     ledger

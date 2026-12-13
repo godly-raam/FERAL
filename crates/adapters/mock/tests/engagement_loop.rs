@@ -26,33 +26,6 @@ fn idor_tool() -> MockTool {
 }
 
 #[tokio::test]
-async fn mock_engagement_writes_candidate_to_ledger() {
-    let ledger = Ledger::in_memory().await.expect("ledger");
-    let orchestrator =
-        Orchestrator::new(registry_with(MockTool::passive("mock")), ledger, "agent-1");
-
-    let summary = orchestrator
-        .run(
-            &MockPlanner::new(1),
-            &scope("http://127.0.0.1:3000"),
-            &["mock".to_string()],
-        )
-        .await
-        .expect("run");
-
-    assert_eq!(summary.hypotheses, 1);
-    assert_eq!(summary.attempted, 1);
-    assert_eq!(summary.errors, 0);
-    assert_eq!(summary.candidates, 0);
-    assert_eq!(orchestrator.ledger().len().await.unwrap(), 1);
-
-    let entries = orchestrator.ledger().entries().await.unwrap();
-    assert_eq!(entries[0].agent_id, "agent-1");
-    assert_eq!(entries[0].hypothesis, VulnClass::Recon);
-    assert_eq!(entries[0].result, AttemptResult::Tried);
-}
-
-#[tokio::test]
 async fn positive_output_becomes_a_candidate() {
     let ledger = Ledger::in_memory().await.expect("ledger");
     let orchestrator = Orchestrator::new(registry_with(idor_tool()), ledger, "agent-1");

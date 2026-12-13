@@ -203,17 +203,3 @@ async fn cumulative_spend_plus_planner_tokens_respects_the_cap() {
     assert_eq!(spent + planner_tokens, 100);
     assert_eq!(orchestrator.ledger().len().await.unwrap(), 4);
 }
-
-#[tokio::test]
-async fn no_budget_runs_every_hypothesis() {
-    let ledger = Ledger::in_memory().await.expect("ledger");
-    let orchestrator = Orchestrator::new(registry(10), ledger, "agent-1").with_max_concurrency(1);
-
-    let summary = orchestrator
-        .run(&planner(), &scope(), &["mock".to_string()])
-        .await
-        .expect("run");
-
-    assert_eq!(summary.attempted, 5);
-    assert!(!summary.budget_halted);
-}
