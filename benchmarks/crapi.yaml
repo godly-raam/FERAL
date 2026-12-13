@@ -1,0 +1,72 @@
+name: crapi
+description: OWASP crAPI multi-step REST benchmark with seeded BOLA and broken-auth cases.
+scope:
+  - http://127.0.0.1:8888
+planner: mock
+max_hypotheses: 3
+max_concurrency: 2
+task_timeout_secs: 420
+tools:
+  - http
+auth:
+  roles:
+    - name: user_a
+      email_template: "feral-a-{nonce}@example.test"
+      password: "Harness-Passw0rd!"
+      headers:
+        Authorization: "Bearer {token}"
+      login:
+        - method: POST
+          path: /identity/api/auth/signup
+          body:
+            name: feral-a
+            email: "{email}"
+            number: "+15550000001"
+            password: "{password}"
+        - method: POST
+          path: /identity/api/auth/login
+          body:
+            email: "{email}"
+            password: "{password}"
+      capture:
+        - name: token
+          pointer: /token
+    - name: user_b
+      email_template: "feral-b-{nonce}@example.test"
+      password: "Harness-Passw0rd!"
+      headers:
+        Authorization: "Bearer {token}"
+      login:
+        - method: POST
+          path: /identity/api/auth/signup
+          body:
+            name: feral-b
+            email: "{email}"
+            number: "+15550000002"
+            password: "{password}"
+        - method: POST
+          path: /identity/api/auth/login
+          body:
+            email: "{email}"
+            password: "{password}"
+      capture:
+        - name: token
+          pointer: /token
+
+# crAPI needs a running docker-compose stack; bring it up first, then point
+# the scope at the gateway. Ground truth comes from the published challenge.
+candidates:
+  - location: /workshop/api/shop/orders/1
+    vuln_class: idor
+  - location: /workshop/api/mechanic/mechanic_report?report_id=1
+    vuln_class: idor
+  - location: /community/api/v2/community/posts/1
+    vuln_class: idor
+  - location: /identity/api/v2/user/dashboard
+    vuln_class: auth_bypass
+  - location: /workshop/api/shop/products
+    vuln_class: auth_bypass
+budget:
+  max_tokens: 250000
+  max_tool_invocations: 20
+ledger: state/benchmark-crapi.db

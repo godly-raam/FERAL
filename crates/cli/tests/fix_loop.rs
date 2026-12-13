@@ -1,0 +1,270 @@
+use std::net::{TcpListener, TcpStream};
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
+use std::time::Duration;
+
+use axum::extract::State;
+use axum::routing::post;
+use axum::{Json, Router};
+use harness_core::ledger::{AttemptResult, Ledger, LedgerEntry, ProofRecord};
+use harness_core::tool::VulnClass;
+use serde_json::{json, Value};
+
+const HANDLER: &str = r#"import json
+import sys
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+USERS = [
+    {"id": 1, "email": "u1@example.test"},
+    {"id": 2, "email": "u2@example.test"},
+]
+
+
+def allowed(user):
+    return True
+
+
+class Handler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path != "/admin/users":
+            self.send_response(404)
+            self.end_headers()
+            return
+        user = self.headers.get("X-User")
+        if user is None:
+            self.send_response(401)
+            self.end_headers()
+            return
+        if not allowed(user):
+            self.send_response(403)
+            self.end_headers()
+            return
+        body = json.dumps({"data": USERS}).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        self.wfile.write(body)
+
+
+HTTPServer(("127.0.0.1", int(sys.argv[1])), Handler).serve_forever()
+"#;
+
+const PATCH: &str = r#"--- a/handler.py
++++ b/handler.py
+@@ -11,3 +11,3 @@
+ def allowed(user):
+-    return True
++    return user == "admin"
+ 
+"#;
+
+async fn completions(State(body): State<Value>) -> Json<Value> {
+    Json(body)
+}
+
+async fn stub_llm() -> String {
+    let arguments = serde_json::to_string(&json!({ "diff": PATCH })).unwrap();
+    let body = json!({
+        "choices": [{
+            "message": {
+                "tool_calls": [{
+                    "function": { "name": "submit_patch", "arguments": arguments }
+                }]
+            }
+        }],
+        "usage": { "total_tokens": 12 }
+    });
+    let router = Router::new()
+        .route("/v1/chat/completions", post(completions))
+        .with_state(body);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+    addr.to_string()
+}
+
+fn free_port() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.local_addr().unwrap().port()
+}
+
+fn start_server(dir: &Path, port: u16) -> Child {
+    Command::new("python3")
+        .arg(dir.join("handler.py"))
+        .arg(port.to_string())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("python3 must be available for the fix loop test")
+}
+
+fn wait_ready(port: u16) {
+    for _ in 0..100 {
+        if TcpStream::connect(("127.0.0.1", port)).is_ok() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    panic!("fixture server did not start on port {port}");
+}
+
+fn stop_server(port: u16) {
+    let _ = Command::new("pkill")
+        .args(["-f", &format!("handler.py {port}$")])
+        .status();
+}
+
+fn config_toml(port: u16, llm: &str, ledger: &Path) -> String {
+    format!(
+        r#"name = "fix-loop"
+[scope]
+targets = ["http://127.0.0.1:{port}"]
+[planner]
+backend = "llm"
+provider = "openai_compatible"
+base_url = "http://{llm}/v1"
+model = "stub"
+max_hypotheses = 1
+[ledger]
+path = "{}"
+[tools]
+enabled = ["mock"]
+
+[[verify.auth.roles]]
+name = "user_a"
+email_template = "u1@example.test"
+[verify.auth.roles.headers]
+X-User = "1"
+
+[[verify.auth.roles]]
+name = "user_b"
+email_template = "u2@example.test"
+[verify.auth.roles.headers]
+X-User = "2"
+"#,
+        ledger.display()
+    )
+}
+
+async fn seed_proof(ledger_path: &Path, port: u16) -> ProofRecord {
+    let ledger = Ledger::open(ledger_path).await.unwrap();
+    let entry = LedgerEntry::new(
+        format!("http://127.0.0.1:{port}/admin/users"),
+        VulnClass::AuthBypass,
+        "fixture: admin list without a role check",
+        "agent-1",
+        AttemptResult::Confirmed,
+        0,
+    );
+    ledger.record(&entry).await.unwrap();
+    let proof = ProofRecord::new(
+        entry.id,
+        AttemptResult::Confirmed,
+        Some("auth_bypass".to_string()),
+        "GET /admin/users as user_a returned HTTP 200 with u2@example.test",
+        vec!["replay".to_string()],
+    );
+    ledger.record_proof(&proof).await.unwrap();
+    proof
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fix_writes_patch_only_after_retest_reports_remediated() {
+    if Command::new("python3").arg("--version").output().is_err() {
+        eprintln!("skipping fix loop test: python3 is not available");
+        return;
+    }
+    let root = std::env::temp_dir().join(format!("feral-fix-test-{}", uuid::Uuid::new_v4()));
+    let repo = root.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::write(repo.join("handler.py"), HANDLER).unwrap();
+
+    let port = free_port();
+    let mut server = start_server(&repo, port);
+    wait_ready(port);
+
+    let llm = stub_llm().await;
+    let ledger_path = root.join("ledger.sqlite");
+    let proof = seed_proof(&ledger_path, port).await;
+    let config_path = root.join("engagement.toml");
+    std::fs::write(&config_path, config_toml(port, &llm, &ledger_path)).unwrap();
+    let patch_path = root.join("verified.patch");
+
+    let rebuild = format!(
+        "pkill -f 'handler.py {port}$' || true; sleep 0.3; python3 handler.py {port} >/dev/null 2>&1 & sleep 0.8"
+    );
+    let output = Command::new(env!("CARGO_BIN_EXE_harness"))
+        .args(["fix", "--config"])
+        .arg(&config_path)
+        .arg("--repo")
+        .arg(&repo)
+        .arg("--proof")
+        .arg(proof.id.to_string())
+        .arg("--rebuild-cmd")
+        .arg(&rebuild)
+        .arg("--out")
+        .arg(&patch_path)
+        .output()
+        .unwrap();
+
+    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+    assert!(
+        output.status.success(),
+        "fix failed\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(stdout.contains("baseline: still_vulnerable"), "{stdout}");
+    assert!(stdout.contains("patched:  remediated"), "{stdout}");
+
+    let patch = std::fs::read_to_string(&patch_path).expect("verified patch");
+    assert!(patch.contains("+    return user == \"admin\""), "{patch}");
+
+    let source = std::fs::read_to_string(repo.join("handler.py")).unwrap();
+    assert_eq!(source, HANDLER);
+    assert!(source.contains("return True"));
+
+    stop_server(port);
+    let _ = server.kill();
+    let _ = server.wait();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fix_refuses_when_the_baseline_does_not_reproduce() {
+    let root = std::env::temp_dir().join(format!("feral-fix-empty-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&root).unwrap();
+    let repo = root.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::write(
+        repo.join("handler.py"),
+        HANDLER.replace("return True", "return user == \"admin\""),
+    )
+    .unwrap();
+    let port = free_port();
+    let llm = stub_llm().await;
+    let ledger_path = root.join("ledger.sqlite");
+    let proof = seed_proof(&ledger_path, port).await;
+    let config_path = root.join("engagement.toml");
+    std::fs::write(&config_path, config_toml(port, &llm, &ledger_path)).unwrap();
+    let patch_path = root.join("verified.patch");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_harness"))
+        .args(["fix", "--config"])
+        .arg(&config_path)
+        .arg("--repo")
+        .arg(&repo)
+        .arg("--proof")
+        .arg(proof.id.to_string())
+        .arg("--rebuild-cmd")
+        .arg("true")
+        .arg("--out")
+        .arg(&patch_path)
+        .output()
+        .unwrap();
+
+    assert!(!output.status.success());
+    assert!(!patch_path.exists());
+    let _ = std::fs::remove_dir_all(&root);
+}

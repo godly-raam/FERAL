@@ -1,0 +1,43 @@
+name: dvga
+description: Damn Vulnerable GraphQL Application benchmark with seeded per-operation cases.
+image: dolevf/dvga:latest
+scope:
+  - http://127.0.0.1:5013
+planner: mock
+max_hypotheses: 3
+max_concurrency: 1
+task_timeout_secs: 420
+tools:
+  - http
+auth:
+  roles:
+    - name: user_a
+      email_template: "feral-a-{nonce}@example.test"
+      password: "Harness-Passw0rd!"
+      headers:
+        Authorization: "Bearer {token}"
+      login:
+        - method: POST
+          path: /graphql
+          body:
+            query: "mutation { register(username: \"{email}\", password: \"{password}\") { token } }"
+      capture:
+        - name: token
+          pointer: /data/register/token
+
+# One candidate per GraphQL operation; the fragment carries the operation name.
+candidates:
+  - location: /graphql#users
+    vuln_class: auth_bypass
+  - location: /graphql#user
+    vuln_class: idor
+  - location: /graphql#auditLog
+    vuln_class: auth_bypass
+  - location: /graphql#systemDiagnostics
+    vuln_class: auth_bypass
+  - location: /graphql#paste
+    vuln_class: idor
+budget:
+  max_tokens: 250000
+  max_tool_invocations: 15
+ledger: state/benchmark-dvga.db

@@ -1,4 +1,6 @@
 mod benchmark;
+mod fix;
+mod mcp_server;
 mod report;
 mod retest;
 
@@ -36,8 +38,8 @@ use harness_core::skills::SkillSet;
 use harness_core::tool::{Finding, SecurityTool, ToolTask, VulnClass};
 use harness_core::HarnessError;
 use harness_verify::{
-    AuthBypassVerifier, CallbackVerifier, Candidate, CodeExecVerifier, CodeVulnVerifier,
-    IdorVerifier, Sandbox, Verdict, VerificationEngine,
+    AuthBypassVerifier, CallbackVerifier, Candidate, ChainVerifier, CodeExecVerifier,
+    CodeVulnVerifier, IdorVerifier, Sandbox, Verdict, VerificationEngine,
 };
 use tracing_subscriber::EnvFilter;
 
@@ -140,6 +142,28 @@ enum Command {
         benchmark: PathBuf,
         #[arg(long)]
         out: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+        #[arg(long)]
+        markdown: bool,
+    },
+    Mcp {
+        #[arg(long, default_value = "configs/engagement.example.toml")]
+        config: PathBuf,
+        #[arg(long)]
+        state: PathBuf,
+    },
+    Fix {
+        #[arg(long, default_value = "configs/engagement.example.toml")]
+        config: PathBuf,
+        #[arg(long)]
+        repo: PathBuf,
+        #[arg(long)]
+        proof: String,
+        #[arg(long)]
+        out: Option<PathBuf>,
+        #[arg(long = "rebuild-cmd")]
+        rebuild_cmd: String,
     },
 }
 
@@ -177,13 +201,15 @@ struct EngageOverrides {
 #[tokio::main]
 async fn main() -> ExitCode {
     dotenvy::dotenv().ok();
+    let cli = Cli::parse();
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
         )
+        .with_writer(std::io::stderr)
         .init();
 
-    match run().await {
+    match run(cli).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("error: {err}");
@@ -192,8 +218,7 @@ async fn main() -> ExitCode {
     }
 }
 
-async fn run() -> Result<(), HarnessError> {
-    let cli = Cli::parse();
+async fn run(cli: Cli) -> Result<(), HarnessError> {
     match cli.command {
         Command::Engage {
             config,
@@ -269,7 +294,24 @@ async fn run() -> Result<(), HarnessError> {
                 ))
             }
         }
-        Command::Benchmark { benchmark, out } => benchmark::run(&benchmark, out.as_deref()).await,
+        Command::Benchmark {
+            benchmark,
+            out,
+            json,
+            markdown,
+        } => benchmark::run(&benchmark, out.as_deref(), json, markdown).await,
+        Command::Mcp { config, state } => {
+            let config = EngagementConfig::load(&config)?;
+            let server = mcp_server::FeralServer::new(config, &state).await?;
+            mcp_server::serve(server).await
+        }
+        Command::Fix {
+            config,
+            repo,
+            proof,
+            out,
+            rebuild_cmd,
+        } => fix::run(&config, &repo, &proof, out.as_deref(), &rebuild_cmd).await,
     }
 }
 
@@ -448,6 +490,7 @@ impl CandidateVerifier for EngineVerifier {
             class: hypothesis.class,
             technique: hypothesis.technique.clone(),
             request: Some(template),
+            setup: None,
         };
 
         match self.engine.verify(&candidate).await {
@@ -490,7 +533,7 @@ impl CandidateVerifier for EngineVerifier {
 }
 
 /// Build the verification engine (code verifier first, then web verifiers).
-fn build_engine(
+pub(crate) fn build_engine(
     config: &EngagementConfig,
     sandbox: Sandbox,
 ) -> Result<VerificationEngine, HarnessError> {
@@ -503,6 +546,9 @@ fn build_engine(
     let auth = AuthContext::from_config(&config.verify.auth)
         .map_err(|err| HarnessError::Config(format!("auth roles: {err}")))?
         .with_rate_limit(rate);
+    let chain = ChainVerifier::new().with_scope(
+        Scope::new(config.scope.targets.clone()).with_exclude(config.scope.exclude.clone()),
+    );
     let engine = match &config.verify.code_image {
         Some(image) => {
             let root = config
@@ -523,6 +569,7 @@ fn build_engine(
         callback = callback.with_oast(config.verify.oast.clone());
     }
     Ok(engine
+        .with_verifier(Box::new(chain))
         .with_verifier(Box::new(callback))
         .with_verifier(Box::new(AuthBypassVerifier::new()))
         .with_verifier(Box::new(CodeExecVerifier::new()))
@@ -611,6 +658,7 @@ async fn ingest_config(config: &EngagementConfig, ledger: &Ledger) -> Result<(),
     files.extend(config.ingest.openapi.iter().cloned());
     files.extend(config.ingest.har.iter().cloned());
     files.extend(config.ingest.burp_xml.iter().cloned());
+    files.extend(config.ingest.graphql.iter().cloned());
     let mut recorded = 0usize;
     let mut skipped = 0usize;
     for file in files {
@@ -685,6 +733,57 @@ fn matching_hypothesis_key(hypotheses: &[HypothesisRecord], entry: &LedgerEntry)
         .map(|hypothesis| hypothesis.dedupe_key.clone())
 }
 
+async fn record_graphql_introspection(
+    config: &EngagementConfig,
+    ledger: &Ledger,
+    policy: &Scope,
+) -> Result<(), HarnessError> {
+    let technique = harness_verify::graphql::INTROSPECTION_TECHNIQUE;
+    if ledger
+        .entries()
+        .await?
+        .iter()
+        .any(|entry| entry.technique == technique)
+    {
+        return Ok(());
+    }
+    let Some(base) = config.scope.targets.first() else {
+        return Ok(());
+    };
+    if guard_in(base, policy).is_err() {
+        return Ok(());
+    }
+    match harness_verify::graphql::probe_introspection(&config.verify.auth, base).await {
+        Ok(Some(evidence)) => {
+            let entry = LedgerEntry::new(
+                format!("{}/graphql", base.trim_end_matches('/')),
+                VulnClass::InfoDisclosure,
+                technique,
+                "graphql",
+                AttemptResult::Likely,
+                0,
+            );
+            ledger.record(&entry).await?;
+            let proof = ProofRecord::new(
+                entry.id,
+                AttemptResult::Likely,
+                Some("config".to_string()),
+                evidence.clone(),
+                vec![format!(
+                    "POST {}/graphql with {} as an anonymous session",
+                    base.trim_end_matches('/'),
+                    harness_verify::graphql::INTROSPECTION_QUERY
+                )],
+            );
+            ledger.record_proof(&proof).await?;
+            println!("config: {evidence}");
+        }
+        Ok(None) => {}
+        Err(err) => eprintln!("graphql introspection probe failed: {err}"),
+    }
+    Ok(())
+}
+
 pub(crate) async fn verify_config(config: &EngagementConfig) -> Result<VerifyStats, HarnessError> {
     let ledger = Ledger::open(&config.ledger.path).await?;
     let policy = Scope::new(config.scope.targets.clone())
@@ -722,6 +821,13 @@ pub(crate) async fn verify_config(config: &EngagementConfig) -> Result<VerifySta
     .map_err(|err| HarnessError::Config(format!("verification sandbox unavailable: {err}")))?;
     let engine = Arc::new(build_engine(config, sandbox)?);
     let ledger = Arc::new(ledger);
+    let has_graphql = !config.ingest.graphql.is_empty()
+        || candidates
+            .iter()
+            .any(|entry| entry.endpoint_or_target.contains('#'));
+    if has_graphql {
+        record_graphql_introspection(config, &ledger, &policy).await?;
+    }
     let permits = Arc::new(tokio::sync::Semaphore::new(
         config.agents.max_concurrency.max(1),
     ));
@@ -758,6 +864,10 @@ pub(crate) async fn verify_config(config: &EngagementConfig) -> Result<VerifySta
                 class: entry.hypothesis,
                 technique: entry.technique.clone(),
                 request: None,
+                setup: entry
+                    .setup
+                    .as_deref()
+                    .and_then(|raw| serde_json::from_str(raw).ok()),
             };
             match engine.verify(&candidate).await {
                 Ok(Some(Verdict::Confirmed(artifact))) => {
@@ -1086,19 +1196,21 @@ async fn chain_pass(config_path: &Path) -> Result<(), HarnessError> {
         for parent_id in &step.depends_on {
             ledger.set_chain(*parent_id, &chain_id).await?;
         }
-        ledger
-            .record(
-                &LedgerEntry::new(
-                    step.location.clone(),
-                    step.class,
-                    step.technique.clone(),
-                    "chain-reasoner",
-                    AttemptResult::FoundCandidate,
-                    0,
-                )
-                .with_chain(&chain_id),
-            )
-            .await?;
+        let mut entry = LedgerEntry::new(
+            step.location.clone(),
+            step.class,
+            step.technique.clone(),
+            "chain-reasoner",
+            AttemptResult::FoundCandidate,
+            0,
+        )
+        .with_chain(&chain_id);
+        if let Some(setup) = &step.setup {
+            let raw = serde_json::to_string(setup)
+                .map_err(|err| HarnessError::Config(format!("chain setup serialization: {err}")))?;
+            entry = entry.with_setup(raw);
+        }
+        ledger.record(&entry).await?;
         queued += 1;
         println!(
             "queued [{chain_id}] {} {} -- {}",
@@ -1178,11 +1290,11 @@ fn build_registry(config: &EngagementConfig) -> Result<ToolRegistry, HarnessErro
             "burp" => registry.register(Arc::new(BurpTool::new())),
             "semgrep" => registry.register(Arc::new(SemgrepTool::new())),
             "sarif" => registry.register(Arc::new(SarifAdapter::new(config.ingest.sarif.clone()))),
-            "openapi" | "har" => {
-                let files = if name == "openapi" {
-                    &config.ingest.openapi
-                } else {
-                    &config.ingest.har
+            "openapi" | "har" | "graphql" => {
+                let files = match name.as_str() {
+                    "openapi" => &config.ingest.openapi,
+                    "har" => &config.ingest.har,
+                    _ => &config.ingest.graphql,
                 };
                 registry.register(Arc::new(
                     WebImportTool::from_files(name.clone(), files).map_err(HarnessError::Config)?,
@@ -1233,7 +1345,9 @@ fn build_registry(config: &EngagementConfig) -> Result<ToolRegistry, HarnessErro
     Ok(registry)
 }
 
-fn build_provider(config: &EngagementConfig) -> Result<Arc<dyn LlmProvider>, HarnessError> {
+pub(crate) fn build_provider(
+    config: &EngagementConfig,
+) -> Result<Arc<dyn LlmProvider>, HarnessError> {
     Ok(match config.planner.provider {
         ProviderKind::Anthropic => {
             let env_var = config
