@@ -101,9 +101,18 @@ pub fn import_file(path: &Path) -> Result<Vec<ImportedEndpoint>, String> {
     if extension == "xml" {
         return Ok(parse_burp_xml(&raw));
     }
+    if matches!(extension.as_str(), "graphql" | "gql") {
+        return Err(format!(
+            "{} is GraphQL SDL; export the __schema introspection JSON instead",
+            path.display()
+        ));
+    }
 
     let json: Value = serde_json::from_str(&raw)
         .map_err(|err| format!("{} is not JSON: {err}", path.display()))?;
+    if json.pointer("/data/__schema").is_some() || json.get("__schema").is_some() {
+        return Ok(parse_graphql_introspection(&json));
+    }
     if json.get("openapi").is_some() || json.get("swagger").is_some() {
         return Ok(parse_openapi(&json));
     }
@@ -193,6 +202,72 @@ pub fn parse_openapi(document: &Value) -> Vec<ImportedEndpoint> {
         }
     }
     endpoints
+}
+
+pub fn parse_graphql_introspection(document: &Value) -> Vec<ImportedEndpoint> {
+    let Some(schema) = document
+        .pointer("/data/__schema")
+        .or_else(|| document.get("__schema"))
+    else {
+        return Vec::new();
+    };
+
+    let types = schema.get("types").and_then(Value::as_array);
+    let mut endpoints = Vec::new();
+    for (root_key, kind) in [("queryType", "query"), ("mutationType", "mutation")] {
+        let Some(root) = schema.get(root_key).filter(|value| !value.is_null()) else {
+            continue;
+        };
+        let fields = root.get("fields").and_then(Value::as_array).or_else(|| {
+            let name = root.get("name").and_then(Value::as_str)?;
+            types?
+                .iter()
+                .find(|entry| entry.get("name").and_then(Value::as_str) == Some(name))?
+                .get("fields")?
+                .as_array()
+        });
+        let Some(fields) = fields else {
+            continue;
+        };
+        for field in fields {
+            let Some(name) = field.get("name").and_then(Value::as_str) else {
+                continue;
+            };
+            if name.starts_with("__") {
+                continue;
+            }
+            let parameter = field
+                .get("args")
+                .and_then(Value::as_array)
+                .and_then(|args| {
+                    args.iter()
+                        .filter_map(|arg| arg.get("name").and_then(Value::as_str))
+                        .find(|name| is_identifier_name(name))
+                        .map(str::to_string)
+                });
+            let route = format!("/graphql#{name}");
+            let summary = match &parameter {
+                Some(argument) => {
+                    format!("graphql {kind} {name} (high-priority identifier argument: {argument})")
+                }
+                None => format!("graphql {kind} {name}"),
+            };
+            endpoints.push(ImportedEndpoint {
+                method: "POST".to_string(),
+                route,
+                parameter,
+                target: None,
+                source: "graphql".to_string(),
+                summary: Some(summary),
+            });
+        }
+    }
+    endpoints
+}
+
+fn is_identifier_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower == "id" || lower.ends_with("id") || lower.contains("uuid") || lower.ends_with("_id")
 }
 
 fn operation_parameters(operation: &Value) -> Vec<(String, String)> {
@@ -515,6 +590,57 @@ mod tests {
         assert_eq!(findings[0].line, 12);
         assert_eq!(findings[0].vuln_class, VulnClass::Rce);
         assert!(findings[0].message.contains("shell=True"));
+    }
+
+    #[test]
+    fn graphql_introspection_lists_root_fields_with_identifier_arguments() {
+        let document = json!({
+            "data": { "__schema": {
+                "queryType": { "name": "Query" },
+                "mutationType": { "name": "Mutation" },
+                "types": [
+                    { "name": "Query", "fields": [
+                        { "name": "secretOrder", "args": [{ "name": "orderId" }] },
+                        { "name": "me", "args": [] },
+                        { "name": "__typename", "args": [] }
+                    ] },
+                    { "name": "Mutation", "fields": [
+                        { "name": "deleteUser", "args": [{ "name": "uuid" }] }
+                    ] }
+                ]
+            } }
+        });
+        let endpoints = parse_graphql_introspection(&document);
+        assert_eq!(endpoints.len(), 3);
+        assert!(endpoints
+            .iter()
+            .all(|endpoint| endpoint.method == "POST" && endpoint.source == "graphql"));
+        let order = endpoints
+            .iter()
+            .find(|endpoint| endpoint.route == "/graphql#secretOrder")
+            .expect("query field");
+        assert_eq!(order.parameter.as_deref(), Some("orderId"));
+        assert!(order
+            .summary
+            .as_deref()
+            .unwrap_or_default()
+            .contains("high-priority"));
+        assert!(endpoints
+            .iter()
+            .any(|endpoint| endpoint.route == "/graphql#me" && endpoint.parameter.is_none()));
+        assert!(endpoints
+            .iter()
+            .any(|endpoint| endpoint.route == "/graphql#deleteUser"));
+        assert!(endpoints
+            .iter()
+            .all(|endpoint| !endpoint.route.contains("__typename")));
+    }
+
+    #[test]
+    fn graphql_export_without_schema_yields_nothing() {
+        assert!(
+            parse_graphql_introspection(&json!({ "errors": [{ "message": "denied" }] })).is_empty()
+        );
     }
 
     #[test]

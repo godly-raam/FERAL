@@ -95,6 +95,7 @@ impl Verifier for IdorVerifier {
         let base = target.base_url();
         let auth = target.auth();
         let template = candidate.template()?;
+        let graphql = crate::graphql::is_graphql(&template);
 
         let attack_template = template.render(&b.values);
         let attack_path = attack_template.path.clone();
@@ -115,13 +116,13 @@ impl Verifier for IdorVerifier {
             "anonymous control",
         )
         .await?;
-        if anon.is_success() {
+        if crate::graphql::success(&anon, graphql) {
             return Ok(Some(Verdict::rejected(format!(
                 "no authentication boundary: {} {} answered HTTP {} without a session",
                 attack_template.method, attack_path, anon.status
             ))));
         }
-        if !anon.is_denied() {
+        if !crate::graphql::denied(&anon, graphql) {
             return Ok(Some(Verdict::rejected(format!(
                 "anonymous control returned HTTP {} instead of 401/403 or a login redirect",
                 anon.status
@@ -129,7 +130,9 @@ impl Verifier for IdorVerifier {
         }
 
         let b_view = send_as(self, auth, base, &attack_template, &b, "owner control").await?;
-        if !b_view.is_success() || identity_hits(&b_view.body, &b_identifiers).is_empty() {
+        if !crate::graphql::success(&b_view, graphql)
+            || identity_hits(crate::graphql::payload(&b_view, graphql), &b_identifiers).is_empty()
+        {
             return Ok(Some(Verdict::rejected(format!(
                 "owner control failed: {} {} as {} returned HTTP {} without the owner's identifiers",
                 attack_template.method, attack_path, b.name, b_view.status
@@ -137,13 +140,14 @@ impl Verifier for IdorVerifier {
         }
 
         let attack = send_as(self, auth, base, &attack_template, &a, "cross-account").await?;
-        if !attack.is_success() {
+        if !crate::graphql::success(&attack, graphql) {
             return Ok(Some(Verdict::rejected(format!(
                 "cross-account read denied: {} {} as {} returned HTTP {}",
                 attack_template.method, attack_path, a.name, attack.status
             ))));
         }
-        let leaked = identity_hits(&attack.body, &b_identifiers);
+        let attack_payload = crate::graphql::payload(&attack, graphql);
+        let leaked = identity_hits(attack_payload, &b_identifiers);
         if leaked.is_empty() {
             return Ok(Some(Verdict::rejected(format!(
                 "{} {} returned HTTP {} to {} but exposed none of {}'s identifiers",
@@ -151,7 +155,7 @@ impl Verifier for IdorVerifier {
             ))));
         }
         let own_identifiers = attributable(&a, &attack_path);
-        let leaked_own = identity_hits(&attack.body, &own_identifiers);
+        let leaked_own = identity_hits(attack_payload, &own_identifiers);
         if !own_identifiers.is_empty() && !leaked_own.is_empty() && leaked == leaked_own {
             return Ok(Some(Verdict::rejected(
                 "the response only carries the requesting account's identifiers".to_string(),
@@ -159,7 +163,12 @@ impl Verifier for IdorVerifier {
         }
 
         let own_template = template.render(&a.values);
-        let Some(own_path) = select_own_path(&own_template, &a, &b, &attack_path) else {
+        let own_path = if own_template.body != attack_template.body {
+            Some(own_template.path.clone())
+        } else {
+            select_own_path(&own_template, &a, &b, &attack_path)
+        };
+        let Some(own_path) = own_path else {
             return Ok(Some(Verdict::rejected(
                 "no own-object control: the route has no identifier to swap and role A has no numeric identity"
                     .to_string(),
@@ -170,19 +179,21 @@ impl Verifier for IdorVerifier {
             ..own_template
         };
         let own = send_as(self, auth, base, &own_template, &a, "own-object control").await?;
-        if !own.is_success() {
+        if !crate::graphql::success(&own, graphql) {
             return Ok(Some(Verdict::rejected(format!(
                 "own-object control failed: {} returned HTTP {} to its owner",
                 own_path, own.status
             ))));
         }
-        if diff_json(&attack.body, &own.body).equal {
+        if diff_json(attack_payload, crate::graphql::payload(&own, graphql)).equal {
             return Ok(Some(Verdict::rejected(format!(
                 "shared resource: {own_path} as {} and {attack_path} as {} return the same document, so there is no per-account ownership boundary",
                 a.name, a.name
             ))));
         }
-        if !own_identifiers.is_empty() && identity_hits(&own.body, &own_identifiers).is_empty() {
+        if !own_identifiers.is_empty()
+            && identity_hits(crate::graphql::payload(&own, graphql), &own_identifiers).is_empty()
+        {
             return Ok(Some(Verdict::rejected(format!(
                 "own-object control at {own_path} did not return {}'s identifiers",
                 a.name
@@ -205,13 +216,14 @@ impl Verifier for IdorVerifier {
                 };
                 let missing =
                     send_as(self, auth, base, &template, &a, "missing-object control").await?;
-                let repeated = missing.is_success()
-                    && identity_hits(&missing.body, &b_identifiers)
+                let missing_payload = crate::graphql::payload(&missing, graphql);
+                let repeated = crate::graphql::success(&missing, graphql)
+                    && identity_hits(missing_payload, &b_identifiers)
                         .into_iter()
                         .any(|value| leaked.contains(&value));
-                if missing.is_success()
+                if crate::graphql::success(&missing, graphql)
                     && !missing.is_empty()
-                    && (repeated || diff_json(&missing.body, &attack.body).equal)
+                    && (repeated || diff_json(missing_payload, attack_payload).equal)
                 {
                     return Ok(Some(Verdict::rejected(format!(
                         "missing-object control at {path} returned HTTP {} with the attacked object's data",
@@ -326,7 +338,7 @@ mod tests {
 
     use axum::extract::{Path, State};
     use axum::http::{HeaderMap, StatusCode};
-    use axum::routing::get;
+    use axum::routing::{get, post};
     use axum::{Json, Router};
     use serde_json::{json, Value};
 
@@ -389,10 +401,28 @@ mod tests {
         )
     }
 
+    async fn graphql(headers: HeaderMap, body: String) -> Json<Value> {
+        if user(&headers).is_none() {
+            return Json(json!({ "errors": [{ "message": "forbidden" }] }));
+        }
+        let request: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+        let Some(id) = request
+            .pointer("/variables/id")
+            .and_then(Value::as_str)
+            .and_then(|value| value.parse::<u64>().ok())
+        else {
+            return Json(json!({ "errors": [{ "message": "bad request" }] }));
+        };
+        Json(json!({ "data": { "secretOrder": {
+            "id": id, "owner": id, "email": format!("u{id}@example.test")
+        } } }))
+    }
+
     async fn spawn(state: MockState) -> String {
         let router = Router::new()
             .route("/orders/{id}", get(order))
             .route("/catalog/{id}", get(catalog))
+            .route("/graphql", post(graphql))
             .with_state(state);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr: SocketAddr = listener.local_addr().unwrap();
@@ -437,6 +467,7 @@ mod tests {
             class: VulnClass::Idor,
             technique: "read another account's order".to_string(),
             request: None,
+            setup: None,
         }
     }
 
@@ -613,6 +644,45 @@ mod tests {
             select_own_path(&own_template, &a, &b, &attack_path).as_deref(),
             Some("/users/99")
         );
+    }
+
+    #[tokio::test]
+    async fn confirms_a_graphql_bola_that_returns_http_200_with_data() {
+        let base = spawn(MockState {
+            mode: Mode::Protected,
+            orders: Arc::new(vec![(1, 10), (2, 42)]),
+        })
+        .await;
+        let context = TargetContext::new(&base, None).with_auth(auth());
+        let template = RequestTemplate {
+            method: "POST".to_string(),
+            path: "/graphql".to_string(),
+            headers: [("Content-Type".to_string(), "application/json".to_string())]
+                .into_iter()
+                .collect(),
+            body: Some(json!({
+                "query": "query($id: ID!){ secretOrder(id: $id){ id owner email } }",
+                "variables": { "id": "{{uid}}" }
+            })),
+        };
+        let mut candidate = candidate();
+        candidate.location = "/graphql".to_string();
+        candidate.request = Some(template);
+
+        match IdorVerifier::new()
+            .verify(&context, &candidate)
+            .await
+            .expect("verify")
+            .expect("idor recipe")
+        {
+            Verdict::Confirmed(proof) => {
+                assert!(proof.evidence.contains("cross-account read"));
+                assert!(proof.evidence.contains("anonymous request -> HTTP 200"));
+                assert!(proof.curl.is_some());
+            }
+            Verdict::Rejected { reason } => panic!("expected confirmation: {reason}"),
+            other => panic!("unexpected verdict: {other:?}"),
+        }
     }
 
     #[test]

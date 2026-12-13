@@ -16,8 +16,8 @@ use harness_core::tool::{
 };
 
 pub use import::{
-    import_file, parse_burp_xml, parse_har, parse_openapi, parse_sarif, ImportedEndpoint,
-    SarifFinding,
+    import_file, parse_burp_xml, parse_graphql_introspection, parse_har, parse_openapi,
+    parse_sarif, ImportedEndpoint, SarifFinding,
 };
 
 #[derive(Debug, Clone)]

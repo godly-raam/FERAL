@@ -79,16 +79,17 @@ impl Verifier for AuthBypassVerifier {
         };
         let base = target.base_url();
         let template = candidate.template()?;
+        let graphql = crate::graphql::is_graphql(&template);
 
         let auth = target.auth();
         let anon = self.probe(auth, base, &template, &Role::anon()).await?;
-        if anon.is_success() {
+        if crate::graphql::success(&anon, graphql) {
             return Ok(Some(Verdict::rejected(format!(
                 "no authentication boundary: {} {} answered HTTP {} without a session",
                 template.method, template.path, anon.status
             ))));
         }
-        if !anon.is_denied() {
+        if !crate::graphql::denied(&anon, graphql) {
             return Ok(Some(Verdict::rejected(format!(
                 "unauthenticated control returned HTTP {} instead of 401/403 or a login redirect",
                 anon.status
@@ -102,16 +103,24 @@ impl Verifier for AuthBypassVerifier {
                 let own_template = template.render(&accounts.low.values);
                 if attack_template.path != own_template.path
                     || attack_template.path != template.path
+                    || attack_template.body != own_template.body
                 {
                     let attack = self
                         .probe(auth, base, &attack_template, &accounts.low)
                         .await?;
                     let owner = self.probe(auth, base, &attack_template, other).await?;
-                    if attack.is_success()
-                        && owner.is_success()
-                        && !identity_hits(&attack.body, &other_identifiers).is_empty()
+                    if crate::graphql::success(&attack, graphql)
+                        && crate::graphql::success(&owner, graphql)
+                        && !identity_hits(
+                            crate::graphql::payload(&attack, graphql),
+                            &other_identifiers,
+                        )
+                        .is_empty()
                     {
-                        let diff = diff_json(&attack.body, &owner.body);
+                        let diff = diff_json(
+                            crate::graphql::payload(&attack, graphql),
+                            crate::graphql::payload(&owner, graphql),
+                        );
                         let eval = format!(
                             "horizontal privilege bypass: {} {} as {} returned HTTP {} with {}'s identifiers; \
 the owner {} receives HTTP {}; anonymous request -> HTTP {}; structural diff: {}",
@@ -164,7 +173,7 @@ the owner {} receives HTTP {}; anonymous request -> HTTP {}; structural diff: {}
         }
 
         let user = self.probe(auth, base, &template, &accounts.low).await?;
-        if !user.is_success() {
+        if !crate::graphql::success(&user, graphql) {
             return Ok(Some(Verdict::rejected(format!(
                 "correctly protected: {} {} returned HTTP {} to {} after HTTP {} anonymously",
                 template.method, template.path, user.status, accounts.low.name, anon.status
@@ -172,14 +181,15 @@ the owner {} receives HTTP {}; anonymous request -> HTTP {}; structural diff: {}
         }
 
         let mut privileged: Vec<(String, Vec<String>)> = Vec::new();
+        let user_payload = crate::graphql::payload(&user, graphql);
         if let Some(other) = &accounts.other {
-            let hits = identity_hits(&user.body, &other.identity_values());
+            let hits = identity_hits(user_payload, &other.identity_values());
             if !hits.is_empty() {
                 privileged.push((other.name.clone(), hits));
             }
         }
         if let Some(admin) = &accounts.admin {
-            let hits = identity_hits(&user.body, &admin.identity_values());
+            let hits = identity_hits(user_payload, &admin.identity_values());
             if !hits.is_empty() {
                 privileged.push((admin.name.clone(), hits));
             }
@@ -241,7 +251,7 @@ mod tests {
 
     use axum::extract::{Path, State};
     use axum::http::{HeaderMap, StatusCode};
-    use axum::routing::get;
+    use axum::routing::{get, post};
     use axum::{Json, Router};
     use serde_json::{json, Value};
 
@@ -302,10 +312,15 @@ mod tests {
         (StatusCode::FORBIDDEN, Json(json!({ "error": "forbidden" })))
     }
 
+    async fn guarded() -> Json<Value> {
+        Json(json!({ "errors": [{ "message": "forbidden" }] }))
+    }
+
     async fn spawn(mode: Mode) -> String {
         let router = Router::new()
             .route("/directory", get(directory))
             .route("/orders/{id}", get(order))
+            .route("/graphql", post(guarded))
             .with_state(mode);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr: SocketAddr = listener.local_addr().unwrap();
@@ -345,6 +360,7 @@ mod tests {
             class: VulnClass::AuthBypass,
             technique: "call an admin-only endpoint with a low-privilege session".to_string(),
             request: None,
+            setup: None,
         }
     }
 
@@ -382,6 +398,34 @@ mod tests {
             .expect("verify")
             .expect("auth_bypass recipe");
         assert!(matches!(verdict, Verdict::Rejected { .. }));
+    }
+
+    #[tokio::test]
+    async fn discards_a_graphql_resolver_that_answers_http_200_with_errors() {
+        let base = spawn(Mode::Protected).await;
+        let context = TargetContext::new(&base, None).with_auth(auth());
+        let mut candidate = candidate("/graphql");
+        candidate.request = Some(RequestTemplate {
+            method: "POST".to_string(),
+            path: "/graphql".to_string(),
+            headers: [("Content-Type".to_string(), "application/json".to_string())]
+                .into_iter()
+                .collect(),
+            body: Some(json!({ "query": "{ adminUsers { email } }" })),
+        });
+
+        match AuthBypassVerifier::new()
+            .verify(&context, &candidate)
+            .await
+            .expect("verify")
+            .expect("auth_bypass recipe")
+        {
+            Verdict::Rejected { reason } => assert!(
+                reason.contains("correctly protected"),
+                "expected the protected reason, got: {reason}"
+            ),
+            other => panic!("a GraphQL errors payload must be discarded, got {other:?}"),
+        }
     }
 
     #[tokio::test]
