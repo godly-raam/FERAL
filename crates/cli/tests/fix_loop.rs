@@ -56,6 +56,16 @@ const PATCH: &str = r#"--- a/handler.py
  
 "#;
 
+const BROKEN_PATCH: &str = r#"--- a/handler.py
++++ b/handler.py
+@@ -11,3 +11,4 @@
+ def allowed(user):
+-    return True
++    return user == "admin" and (
++        True
+ 
+"#;
+
 const RESTART: &str = r#"set -u
 dir=$(cd "$(dirname "$0")" && pwd)
 pidfile="$2"
@@ -82,13 +92,14 @@ done
 exit 1
 "#;
 
-async fn completions(State(body): State<Value>) -> Json<Value> {
-    Json(body)
-}
-
-async fn stub_llm() -> String {
-    let arguments = serde_json::to_string(&json!({ "diff": PATCH })).unwrap();
-    let body = json!({
+async fn completions(State(patches): State<Value>, Json(body): Json<Value>) -> Json<Value> {
+    let model = body["model"].as_str().unwrap_or("stub");
+    let diff = patches
+        .get(model)
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let arguments = serde_json::to_string(&json!({ "diff": diff })).unwrap();
+    Json(json!({
         "choices": [{
             "message": {
                 "tool_calls": [{
@@ -97,16 +108,24 @@ async fn stub_llm() -> String {
             }
         }],
         "usage": { "total_tokens": 12 }
-    });
+    }))
+}
+
+async fn stub_llm_with(primary: &str, secondary: &str) -> String {
+    let patches = json!({ "stub": primary, "stub-b": secondary });
     let router = Router::new()
         .route("/v1/chat/completions", post(completions))
-        .with_state(body);
+        .with_state(patches);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
         axum::serve(listener, router).await.unwrap();
     });
     addr.to_string()
+}
+
+async fn stub_llm() -> String {
+    stub_llm_with(PATCH, PATCH).await
 }
 
 fn python() -> Option<&'static str> {
@@ -195,6 +214,72 @@ async fn seed_proof(ledger_path: &Path, port: u16) -> ProofRecord {
     );
     ledger.record_proof(&proof).await.unwrap();
     proof
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fix_selects_the_smallest_candidate_that_passes_tests_and_retest() {
+    let Some(python) = python() else {
+        eprintln!("skipping fix arena test: python is not available");
+        return;
+    };
+    let root = std::env::temp_dir().join(format!("feral-fix-arena-{}", uuid::Uuid::new_v4()));
+    let repo = root.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    fixture(&repo, python);
+
+    let port = free_port();
+    let pidfile = root.join("server.pid");
+    start(&repo, port, &pidfile);
+
+    let llm = stub_llm_with(BROKEN_PATCH, PATCH).await;
+    let ledger_path = root.join("ledger.sqlite");
+    let proof = seed_proof(&ledger_path, port).await;
+    let config_path = root.join("engagement.toml");
+    std::fs::write(&config_path, config_toml(port, &llm, &ledger_path)).unwrap();
+    let patch_path = root.join("arena.patch");
+    let rebuild = format!("sh restart.sh {port} {}", pidfile.display());
+    let test_cmd = format!(
+        "{python} -c \"import ast,pathlib; ast.parse(pathlib.Path('handler.py').read_text())\""
+    );
+
+    let output = Command::new(env!("CARGO_BIN_EXE_harness"))
+        .args(["fix", "--config"])
+        .arg(&config_path)
+        .arg("--repo")
+        .arg(&repo)
+        .arg("--proof")
+        .arg(proof.id.to_string())
+        .arg("--rebuild-cmd")
+        .arg(&rebuild)
+        .arg("--secondary-provider")
+        .arg("openai_compatible")
+        .arg("--secondary-model")
+        .arg("stub-b")
+        .arg("--test-cmd")
+        .arg(&test_cmd)
+        .arg("--out")
+        .arg(&patch_path)
+        .output()
+        .unwrap();
+
+    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+    assert!(
+        output.status.success(),
+        "fix arena failed\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(stdout.contains("candidate primary: rejected"), "{stdout}");
+    assert!(stdout.contains("selected: secondary"), "{stdout}");
+
+    let patch = std::fs::read_to_string(&patch_path).expect("selected patch");
+    assert_eq!(patch.trim_end(), PATCH.trim_end());
+    assert!(!patch.contains("and ("));
+
+    let source = std::fs::read_to_string(repo.join("handler.py")).unwrap();
+    assert_eq!(source, HANDLER);
+
+    stop(&pidfile);
+    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

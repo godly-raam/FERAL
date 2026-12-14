@@ -4,6 +4,7 @@ use std::process::{Command, Stdio};
 
 use harness_auth::AuthContext;
 use harness_core::config::EngagementConfig;
+use harness_core::fsutil::copy_tree;
 use harness_core::ledger::{ConfirmedProof, Ledger, RetestOutcome, RetestRecord};
 use harness_core::planner::{LlmCompletion, LlmProvider, LlmRequest};
 use harness_core::scope::{HostRateLimiter, Scope};
@@ -37,6 +38,8 @@ pub async fn run(
     proof_id: &str,
     out: Option<&Path>,
     rebuild_cmd: &str,
+    secondary_provider: Option<&dyn LlmProvider>,
+    test_cmd: Option<&str>,
 ) -> Result<(), HarnessError> {
     if !repo.is_dir() {
         return Err(HarnessError::Config(format!(
@@ -61,8 +64,38 @@ pub async fn run(
     println!("source:   {}:{}", source.relative.display(), source.line);
 
     let provider = crate::build_provider(&config)?;
-    let diff = propose(provider.as_ref(), &item, &source, &window).await?;
-    validate_diff(&diff)?;
+    let (primary, secondary) = match secondary_provider {
+        Some(second) => {
+            let (primary, secondary) = tokio::join!(
+                propose(provider.as_ref(), &item, &source, &window),
+                propose(second, &item, &source, &window)
+            );
+            (primary, Some(secondary))
+        }
+        None => (
+            propose(provider.as_ref(), &item, &source, &window).await,
+            None,
+        ),
+    };
+    let mut proposed = vec![("primary", primary)];
+    if let Some(secondary) = secondary {
+        proposed.push(("secondary", secondary));
+    }
+    let mut candidates = Vec::new();
+    for (label, result) in proposed {
+        match result {
+            Ok(diff) => match validate_diff(&diff) {
+                Ok(()) => candidates.push((label, diff)),
+                Err(err) => println!("candidate {label}: rejected ({err})"),
+            },
+            Err(err) => println!("candidate {label}: failed ({err})"),
+        }
+    }
+    if candidates.is_empty() {
+        return Err(HarnessError::Llm(
+            "no candidate patch was proposed".to_string(),
+        ));
+    }
 
     let rate = config
         .scope
@@ -100,18 +133,30 @@ pub async fn run(
         )));
     }
 
-    let work = std::env::temp_dir().join(format!("feral-fix-{}", uuid::Uuid::new_v4()));
-    let attempt = verify_patch(&work, repo, &diff, rebuild_cmd, &gate).await;
-    let _ = std::fs::remove_dir_all(&work);
-    let record = attempt?;
-    println!("patched:  {}", record.outcome.as_str());
-    if record.outcome != RetestOutcome::Remediated {
-        return Err(HarnessError::Retest(format!(
-            "patched retest was '{}' ({}); patch discarded",
-            record.outcome.as_str(),
-            record.summary
-        )));
+    let mut passed = Vec::new();
+    for (label, diff) in candidates {
+        let work = std::env::temp_dir().join(format!("feral-fix-{label}-{}", uuid::Uuid::new_v4()));
+        let outcome = evaluate_patch(&work, repo, &diff, rebuild_cmd, test_cmd, &gate).await;
+        let _ = std::fs::remove_dir_all(&work);
+        match outcome {
+            Some(record) => {
+                println!(
+                    "candidate {label}: remediated ({} changed lines)",
+                    changed_lines(&diff)
+                );
+                passed.push((changed_lines(&diff), label, diff, record));
+            }
+            None => println!("candidate {label}: rejected"),
+        }
     }
+    passed.sort_by_key(|(lines, ..)| *lines);
+    let Some((lines, label, diff, record)) = passed.into_iter().next() else {
+        return Err(HarnessError::Retest(
+            "no candidate patch passed both --test-cmd and retest; nothing written".to_string(),
+        ));
+    };
+    println!("selected: {label} ({lines} changed lines)");
+    println!("patched:  {}", record.outcome.as_str());
 
     let out_path = out
         .map(Path::to_path_buf)
@@ -130,17 +175,33 @@ pub async fn run(
     Ok(())
 }
 
-async fn verify_patch(
+async fn evaluate_patch(
     work: &Path,
     repo: &Path,
     diff: &str,
     rebuild_cmd: &str,
+    test_cmd: Option<&str>,
     gate: &Gate<'_>,
-) -> Result<RetestRecord, HarnessError> {
-    copy_tree(repo, work)?;
-    apply_diff(work, diff)?;
-    rebuild(work, rebuild_cmd)?;
-    retest::retest_proof(
+) -> Option<RetestRecord> {
+    if let Err(err) = copy_tree(repo, work) {
+        println!("  isolated copy failed: {err}");
+        return None;
+    }
+    if let Err(err) = apply_diff(work, diff) {
+        println!("  diff did not apply: {err}");
+        return None;
+    }
+    if let Some(test_cmd) = test_cmd {
+        if let Err(err) = run_command(work, test_cmd, "test command") {
+            println!("  {err}");
+            return None;
+        }
+    }
+    if let Err(err) = run_command(work, rebuild_cmd, "rebuild command") {
+        println!("  {err}");
+        return None;
+    }
+    match retest::retest_proof(
         gate.ledger,
         gate.auth,
         gate.scope,
@@ -148,6 +209,26 @@ async fn verify_patch(
         gate.item.clone(),
     )
     .await
+    {
+        Ok(record) if record.outcome == RetestOutcome::Remediated => Some(record),
+        Ok(record) => {
+            println!("  retest: {} ({})", record.outcome.as_str(), record.summary);
+            None
+        }
+        Err(err) => {
+            println!("  retest failed: {err}");
+            None
+        }
+    }
+}
+
+fn changed_lines(diff: &str) -> usize {
+    diff.lines()
+        .filter(|line| {
+            (line.starts_with('+') && !line.starts_with("+++"))
+                || (line.starts_with('-') && !line.starts_with("---"))
+        })
+        .count()
 }
 
 async fn load_proof(ledger: &Ledger, selector: &str) -> Result<ConfirmedProof, HarnessError> {
@@ -341,25 +422,6 @@ fn validate_diff(diff: &str) -> Result<(), HarnessError> {
     Ok(())
 }
 
-fn copy_tree(from: &Path, to: &Path) -> Result<(), HarnessError> {
-    std::fs::create_dir_all(to)?;
-    for entry in std::fs::read_dir(from)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        if name == ".git" || name == "target" || name == "node_modules" {
-            continue;
-        }
-        let file_type = entry.file_type()?;
-        let dest = to.join(&name);
-        if file_type.is_dir() {
-            copy_tree(&entry.path(), &dest)?;
-        } else if file_type.is_file() {
-            std::fs::copy(entry.path(), dest)?;
-        }
-    }
-    Ok(())
-}
-
 fn apply_diff(dir: &Path, diff: &str) -> Result<(), HarnessError> {
     let mut patch = diff.to_string();
     if !patch.ends_with('\n') {
@@ -385,7 +447,7 @@ fn apply_diff(dir: &Path, diff: &str) -> Result<(), HarnessError> {
     Ok(())
 }
 
-fn rebuild(dir: &Path, command: &str) -> Result<(), HarnessError> {
+fn run_command(dir: &Path, command: &str, label: &str) -> Result<(), HarnessError> {
     let output = Command::new("sh")
         .arg("-c")
         .arg(command)
@@ -393,7 +455,7 @@ fn rebuild(dir: &Path, command: &str) -> Result<(), HarnessError> {
         .output()?;
     if !output.status.success() {
         return Err(HarnessError::Config(format!(
-            "rebuild command failed: {}",
+            "{label} failed: {}",
             String::from_utf8_lossy(&output.stderr).trim()
         )));
     }

@@ -176,7 +176,11 @@ mod tests {
         for (key, value) in params {
             if key == "cmd" {
                 if let Some(url) = value.split_whitespace().last() {
-                    let _ = reqwest::get(url).await;
+                    let client = reqwest::Client::builder()
+                        .no_proxy()
+                        .build()
+                        .unwrap_or_else(|_| reqwest::Client::new());
+                    let _ = client.get(url).send().await;
                 }
             }
         }

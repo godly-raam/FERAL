@@ -63,7 +63,10 @@ pub struct AnthropicProvider {
 impl AnthropicProvider {
     pub fn new(api_key: impl Into<String>, model: impl Into<String>) -> Self {
         Self {
-            client: reqwest::Client::new(),
+            client: reqwest::Client::builder()
+                .no_proxy()
+                .build()
+                .unwrap_or_else(|_| reqwest::Client::new()),
             api_key: api_key.into(),
             model: model.into(),
             base_url: DEFAULT_ANTHROPIC_BASE_URL.to_string(),
@@ -203,7 +206,10 @@ impl OpenAiCompatibleProvider {
         api_key: Option<String>,
     ) -> Self {
         Self {
-            client: reqwest::Client::new(),
+            client: reqwest::Client::builder()
+                .no_proxy()
+                .build()
+                .unwrap_or_else(|_| reqwest::Client::new()),
             base_url: base_url.into(),
             api_key,
             model: model.into(),

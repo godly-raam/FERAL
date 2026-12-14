@@ -12,6 +12,7 @@ async-trait.workspace = true
 base64.workspace = true
 cfb-mode.workspace = true
 bollard = "0.22"
+chrono.workspace = true
 futures-util = "0.3"
 harness-auth = { path = "../auth" }
 harness-core = { path = "../core" }

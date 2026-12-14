@@ -39,7 +39,7 @@ use harness_core::tool::{Finding, SecurityTool, ToolTask, VulnClass};
 use harness_core::HarnessError;
 use harness_verify::{
     AuthBypassVerifier, CallbackVerifier, Candidate, ChainVerifier, CodeExecVerifier,
-    CodeVulnVerifier, IdorVerifier, Sandbox, Verdict, VerificationEngine,
+    CodeVulnVerifier, IdorVerifier, MatrixSweep, Sandbox, Verdict, VerificationEngine,
 };
 use tracing_subscriber::EnvFilter;
 
@@ -152,6 +152,8 @@ enum Command {
         config: PathBuf,
         #[arg(long)]
         state: PathBuf,
+        #[arg(long)]
+        allow_mutations: bool,
     },
     Fix {
         #[arg(long, default_value = "configs/engagement.example.toml")]
@@ -164,6 +166,32 @@ enum Command {
         out: Option<PathBuf>,
         #[arg(long = "rebuild-cmd")]
         rebuild_cmd: String,
+        #[arg(long = "secondary-provider")]
+        secondary_provider: Option<String>,
+        #[arg(long = "secondary-model")]
+        secondary_model: Option<String>,
+        #[arg(long = "test-cmd")]
+        test_cmd: Option<String>,
+    },
+    Attest {
+        #[arg(long, default_value = "configs/engagement.example.toml")]
+        config: PathBuf,
+        #[arg(long)]
+        state: Option<PathBuf>,
+        #[arg(long)]
+        out: Option<PathBuf>,
+        #[arg(long)]
+        verify: Option<PathBuf>,
+    },
+    Drift {
+        #[arg(long)]
+        openapi: PathBuf,
+        #[arg(long)]
+        har: PathBuf,
+        #[arg(long)]
+        state: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -300,9 +328,13 @@ async fn run(cli: Cli) -> Result<(), HarnessError> {
             json,
             markdown,
         } => benchmark::run(&benchmark, out.as_deref(), json, markdown).await,
-        Command::Mcp { config, state } => {
+        Command::Mcp {
+            config,
+            state,
+            allow_mutations,
+        } => {
             let config = EngagementConfig::load(&config)?;
-            let server = mcp_server::FeralServer::new(config, &state).await?;
+            let server = mcp_server::FeralServer::new(config, &state, allow_mutations).await?;
             mcp_server::serve(server).await
         }
         Command::Fix {
@@ -311,7 +343,38 @@ async fn run(cli: Cli) -> Result<(), HarnessError> {
             proof,
             out,
             rebuild_cmd,
-        } => fix::run(&config, &repo, &proof, out.as_deref(), &rebuild_cmd).await,
+            secondary_provider,
+            secondary_model,
+            test_cmd,
+        } => {
+            let secondary = build_secondary_provider(
+                &config,
+                secondary_provider.as_deref(),
+                secondary_model.as_deref(),
+            )?;
+            fix::run(
+                &config,
+                &repo,
+                &proof,
+                out.as_deref(),
+                &rebuild_cmd,
+                secondary.as_deref(),
+                test_cmd.as_deref(),
+            )
+            .await
+        }
+        Command::Attest {
+            config,
+            state,
+            out,
+            verify,
+        } => attest(&config, state.as_deref(), out.as_deref(), verify.as_deref()).await,
+        Command::Drift {
+            openapi,
+            har,
+            state,
+            json,
+        } => drift(&openapi, &har, state.as_deref(), json).await,
     }
 }
 
@@ -420,6 +483,141 @@ fn role_snippet_toml(role: &str, headers: &BTreeMap<String, String>) -> String {
         rendered.push('\n');
     }
     rendered
+}
+
+fn route_rows(routes: &[harness_adapters_web::drift::DriftRoute]) -> serde_json::Value {
+    serde_json::Value::Array(
+        routes
+            .iter()
+            .map(|route| {
+                serde_json::json!({
+                    "method": route.method,
+                    "route": route.route,
+                    "target": route.target,
+                })
+            })
+            .collect(),
+    )
+}
+
+fn print_routes(title: &str, routes: &[harness_adapters_web::drift::DriftRoute]) {
+    println!("\n## {title} ({})\n", routes.len());
+    if routes.is_empty() {
+        println!("_none_");
+        return;
+    }
+    println!("| Method | Route | Target |");
+    println!("| --- | --- | --- |");
+    for route in routes {
+        println!(
+            "| {} | {} | {} |",
+            route.method,
+            route.route,
+            route.target.as_deref().unwrap_or("-")
+        );
+    }
+}
+
+async fn drift(
+    openapi: &Path,
+    har: &Path,
+    state: Option<&Path>,
+    json: bool,
+) -> Result<(), HarnessError> {
+    let spec = read_json(openapi)?;
+    let traffic = read_json(har)?;
+    let report = harness_adapters_web::drift::drift(&spec, &traffic);
+
+    if let Some(state) = state {
+        let ledger = Ledger::open(state.join("ledger.sqlite")).await?;
+        for route in &report.shadow_endpoints {
+            let endpoint = Endpoint {
+                target: route.target.clone().unwrap_or_default(),
+                method: route.method.clone(),
+                route: route.route.clone(),
+                parameter: None,
+                technology: None,
+                source: "drift:shadow".to_string(),
+            };
+            ledger.record_endpoint(&endpoint).await?;
+            ledger.record_shadow_endpoint(&endpoint).await?;
+        }
+        println!(
+            "tagged: {} shadow endpoints in {}",
+            report.shadow_count(),
+            state.join("ledger.sqlite").display()
+        );
+    }
+
+    if json {
+        let rendered = serde_json::json!({
+            "shadow_endpoints": route_rows(&report.shadow_endpoints),
+            "deprecated_or_unexercised": route_rows(&report.deprecated_or_unexercised),
+            "documented_and_active": route_rows(&report.documented_and_active),
+        });
+        let text = serde_json::to_string_pretty(&rendered)
+            .map_err(|err| HarnessError::Config(format!("drift json: {err}")))?;
+        println!("{text}");
+        return Ok(());
+    }
+
+    print_routes(
+        "Shadow endpoints (observed, undocumented)",
+        &report.shadow_endpoints,
+    );
+    print_routes(
+        "Declared but unexercised",
+        &report.deprecated_or_unexercised,
+    );
+    print_routes("Documented and active", &report.documented_and_active);
+    println!(
+        "\nsummary: {} shadow, {} unexercised, {} active",
+        report.shadow_count(),
+        report.deprecated_or_unexercised.len(),
+        report.documented_and_active.len()
+    );
+    Ok(())
+}
+
+fn read_json(path: &Path) -> Result<serde_json::Value, HarnessError> {
+    let raw = std::fs::read_to_string(path)
+        .map_err(|err| HarnessError::Config(format!("cannot read {}: {err}", path.display())))?;
+    serde_json::from_str(&raw)
+        .map_err(|err| HarnessError::Config(format!("invalid {}: {err}", path.display())))
+}
+
+async fn attest(
+    config_path: &Path,
+    state: Option<&Path>,
+    out: Option<&Path>,
+    verify: Option<&Path>,
+) -> Result<(), HarnessError> {
+    if let Some(path) = verify {
+        let attestation = harness_core::attestation::EngagementAttestation::load(path)?;
+        if !attestation.verify() {
+            return Err(HarnessError::Config(format!(
+                "attestation {} does not verify: the receipt was modified after generation",
+                path.display()
+            )));
+        }
+        println!("verified: {}", path.display());
+        println!("attestation_sha256: {}", attestation.attestation_sha256);
+        return Ok(());
+    }
+
+    let config = EngagementConfig::load(config_path)?;
+    let state = state.ok_or_else(|| {
+        HarnessError::Config("--state is required to generate an attestation".to_string())
+    })?;
+    let ledger = Ledger::open(state.join("ledger.sqlite")).await?;
+    let attestation = harness_core::attestation::generate(&config, &ledger).await?;
+    let out = out
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| harness_core::attestation::default_output(state));
+    attestation.write(&out)?;
+    println!("wrote: {}", out.display());
+    println!("attestation_sha256: {}", attestation.attestation_sha256);
+    Ok(())
 }
 
 async fn engage(config_path: &Path, overrides: EngageOverrides) -> Result<(), HarnessError> {
@@ -560,16 +758,17 @@ pub(crate) fn build_engine(
                 sandbox,
                 Box::new(CodeVulnVerifier::new(image.clone(), root)),
             )
+            .with_verifier(Box::new(chain))
             .with_verifier(Box::new(IdorVerifier::new()))
         }
-        None => VerificationEngine::new(sandbox, Box::new(IdorVerifier::new())),
+        None => VerificationEngine::new(sandbox, Box::new(chain))
+            .with_verifier(Box::new(IdorVerifier::new())),
     };
     let mut callback = CallbackVerifier::new();
     if config.verify.oast.is_interactsh() {
         callback = callback.with_oast(config.verify.oast.clone());
     }
     Ok(engine
-        .with_verifier(Box::new(chain))
         .with_verifier(Box::new(callback))
         .with_verifier(Box::new(AuthBypassVerifier::new()))
         .with_verifier(Box::new(CodeExecVerifier::new()))
@@ -624,6 +823,11 @@ pub(crate) async fn run_engagement(
     }
     if let Some(verifier) = verifier {
         orchestrator = orchestrator.with_verifier(verifier);
+    }
+    if !config.verify.auth.roles.is_empty() {
+        let sweep_auth = AuthContext::from_config(&config.verify.auth)
+            .map_err(|err| HarnessError::Config(format!("auth roles: {err}")))?;
+        orchestrator = orchestrator.with_sweeper(Arc::new(MatrixSweep::new(sweep_auth)));
     }
 
     let scope = Scope::new(config.scope.targets.clone())
@@ -841,6 +1045,9 @@ pub(crate) async fn verify_config(config: &EngagementConfig) -> Result<VerifySta
     let mut tasks = tokio::task::JoinSet::new();
     for entry in candidates {
         if let Some(violation) = policy.policy_violation(entry.hypothesis, chrono::Utc::now()) {
+            ledger
+                .record_policy_block(violation.as_str(), &entry.endpoint_or_target)
+                .await?;
             stats.errors += 1;
             eprintln!(
                 "blocked {} [{}]: engagement authorization policy {violation}",
@@ -989,7 +1196,7 @@ async fn seed_sarif(config: &EngagementConfig, path: &Path) -> Result<(), Harnes
         .map_err(|err| HarnessError::Config(format!("cannot read {}: {err}", path.display())))?;
     let document: serde_json::Value = serde_json::from_str(&raw)
         .map_err(|err| HarnessError::Config(format!("invalid SARIF {}: {err}", path.display())))?;
-    let findings = import::parse_sarif(&document);
+    let findings = harness_adapters_sarif::parse_sarif(&document);
     if findings.is_empty() {
         println!("SARIF: no results in {}", path.display());
         return Ok(());
@@ -998,10 +1205,7 @@ async fn seed_sarif(config: &EngagementConfig, path: &Path) -> Result<(), Harnes
     let ledger = Ledger::open(&config.ledger.path).await?;
     let mut queued = 0usize;
     for finding in findings {
-        let location = format!(
-            "{}:{}#semgrep:{}",
-            finding.file, finding.line, finding.rule_id
-        );
+        let location = finding.location;
         if ledger.already_tried(&location, finding.vuln_class).await? {
             continue;
         }
@@ -1009,7 +1213,7 @@ async fn seed_sarif(config: &EngagementConfig, path: &Path) -> Result<(), Harnes
             .record(&LedgerEntry::new(
                 location.clone(),
                 finding.vuln_class,
-                format!("sarif: {}", finding.message),
+                format!("sarif: {}", finding.evidence),
                 "sarif",
                 AttemptResult::FoundCandidate,
                 0,
@@ -1343,6 +1547,33 @@ fn build_registry(config: &EngagementConfig) -> Result<ToolRegistry, HarnessErro
         }
     }
     Ok(registry)
+}
+
+fn build_secondary_provider(
+    config_path: &Path,
+    provider: Option<&str>,
+    model: Option<&str>,
+) -> Result<Option<Arc<dyn LlmProvider>>, HarnessError> {
+    if provider.is_none() && model.is_none() {
+        return Ok(None);
+    }
+    let mut config = EngagementConfig::load(config_path)?;
+    if let Some(provider) = provider {
+        config.planner.provider = match provider.trim().to_ascii_lowercase().as_str() {
+            "anthropic" => ProviderKind::Anthropic,
+            "openai_compatible" | "openai-compatible" => ProviderKind::OpenaiCompatible,
+            "replay" => ProviderKind::Replay,
+            other => {
+                return Err(HarnessError::Config(format!(
+                    "unknown secondary provider '{other}' (anthropic, openai_compatible, replay)"
+                )))
+            }
+        };
+    }
+    if let Some(model) = model {
+        config.planner.model = Some(model.to_string());
+    }
+    Ok(Some(build_provider(&config)?))
 }
 
 pub(crate) fn build_provider(

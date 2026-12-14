@@ -1,14 +1,16 @@
 use std::path::Path;
 
-use harness_auth::AuthContext;
+use harness_auth::{AuthContext, RequestTemplate};
 use harness_core::config::EngagementConfig;
-use harness_core::ledger::{ConfirmedProof, Ledger, RetestOutcome, RetestRecord};
+use harness_core::ledger::{
+    split_ledger_location, ConfirmedProof, Ledger, RetestOutcome, RetestRecord,
+};
 use harness_core::scope::{self, HostRateLimiter, Scope};
 use harness_core::tool::VulnClass;
 use harness_core::HarnessError;
 use harness_verify::{
-    AuthBypassVerifier, CallbackVerifier, Candidate, CodeExecVerifier, IdorVerifier, ProofArtifact,
-    TargetContext, Verdict, Verifier, VerifyError,
+    AuthBypassVerifier, CallbackVerifier, Candidate, ChainVerifier, CodeExecVerifier, IdorVerifier,
+    ProofArtifact, TargetContext, Verdict, Verifier, VerifyError,
 };
 
 pub(crate) async fn run(
@@ -102,6 +104,9 @@ pub(crate) async fn retest_proof(
     item: ConfirmedProof,
 ) -> Result<RetestRecord, HarnessError> {
     if let Some(violation) = scope.policy_violation(item.finding.hypothesis, chrono::Utc::now()) {
+        ledger
+            .record_policy_block(violation.as_str(), &item.finding.endpoint_or_target)
+            .await?;
         let record = RetestRecord::new(
             item.proof.id,
             item.finding.id,
@@ -112,7 +117,7 @@ pub(crate) async fn retest_proof(
         ledger.record_retest(&record).await?;
         return Ok(record);
     }
-    let location = item.finding.endpoint_or_target.clone();
+    let (method, location) = split_ledger_location(&item.finding.endpoint_or_target);
     if let Err(err) = scope::guard_in(&location, scope) {
         let record = RetestRecord::new(
             item.proof.id,
@@ -141,12 +146,18 @@ pub(crate) async fn retest_proof(
         return Ok(record);
     }
 
+    let request = RequestTemplate {
+        method,
+        path: location.clone(),
+        headers: std::collections::BTreeMap::new(),
+        body: None,
+    };
     let candidate = Candidate {
         target: base.clone(),
         location: location.clone(),
         class: item.finding.hypothesis,
         technique: item.finding.technique.clone(),
-        request: None,
+        request: Some(request),
         setup: None,
     };
     let context = TargetContext::new(base, None).with_auth(auth.clone());
@@ -216,6 +227,9 @@ async fn dispatch_verifier(
     candidate: &Candidate,
     class: VulnClass,
 ) -> Result<Option<Verdict>, VerifyError> {
+    if candidate.setup.is_some() {
+        return ChainVerifier::new().verify(context, candidate).await;
+    }
     match class {
         VulnClass::Idor => IdorVerifier::new().verify(context, candidate).await,
         VulnClass::AuthBypass => AuthBypassVerifier::new().verify(context, candidate).await,
@@ -586,6 +600,89 @@ mod tests {
             .as_deref()
             .expect("detail")
             .contains("disallowed_class"));
+    }
+
+    #[tokio::test]
+    async fn method_prefixed_locations_are_stripped_before_scope_parsing() {
+        let base = spawn(Mode::Vulnerable).await;
+        let ledger = Ledger::in_memory().await.expect("ledger");
+        let mut item = seed(&ledger, &base).await;
+        item.finding.endpoint_or_target = format!("GET {base}/orders/2");
+        let scope = Scope::new(vec![base.clone()]);
+
+        let record = retest_proof(&ledger, &auth(), &scope, &limiter(), item)
+            .await
+            .expect("retest");
+
+        assert_eq!(record.outcome, RetestOutcome::StillVulnerable);
+    }
+
+    async fn note_body(Path(id): Path<String>, headers: HeaderMap) -> (StatusCode, Json<Value>) {
+        if headers.get("x-user").is_none() {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({ "error": "login required" })),
+            );
+        }
+        (
+            StatusCode::OK,
+            Json(json!({ "data": { "id": id, "owner": "user_a" } })),
+        )
+    }
+
+    async fn create_note(headers: HeaderMap) -> (StatusCode, Json<Value>) {
+        if headers.get("x-user").is_none() {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({ "error": "login required" })),
+            );
+        }
+        (StatusCode::CREATED, Json(json!({ "data": { "id": "7" } })))
+    }
+
+    #[tokio::test]
+    async fn setup_candidates_route_to_the_chain_verifier() {
+        use harness_core::chain::ChainSetup;
+
+        let router = Router::new()
+            .route("/api/notes", axum::routing::post(create_note))
+            .route("/api/notes/{id}", get(note_body));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+        let base = format!("http://{addr}");
+        let context = TargetContext::new(&base, None).with_auth(auth());
+        let candidate = Candidate {
+            target: base.clone(),
+            location: "GET /api/notes/{{note_id}}".to_string(),
+            class: VulnClass::Idor,
+            technique: "chain: create then read".to_string(),
+            request: None,
+            setup: Some(ChainSetup {
+                role: "user_a".to_string(),
+                method: "POST".to_string(),
+                location: "/api/notes".to_string(),
+                body: Some(json!({ "body": "secret" }).to_string()),
+                extract: [("note_id".to_string(), "json:data.id".to_string())]
+                    .into_iter()
+                    .collect(),
+            }),
+        };
+
+        let verdict = dispatch_verifier(&context, &candidate, VulnClass::Idor)
+            .await
+            .expect("dispatch")
+            .expect("chain verdict");
+
+        match verdict {
+            Verdict::Confirmed(proof) => {
+                assert!(proof.evidence.contains("step 1"));
+                assert!(proof.evidence.contains("step 2"));
+            }
+            other => panic!("a setup chain must go to the chain verifier, got {other:?}"),
+        }
     }
 
     #[tokio::test]

@@ -13,10 +13,19 @@ use harness_verify::{Candidate, Sandbox, Verdict};
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{CallToolResult, Implementation, ServerCapabilities, ServerInfo};
+use rmcp::service::{RequestContext, RoleServer};
 use rmcp::{tool, tool_handler, tool_router, ServerHandler};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{json, Value};
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct MutationApproval {
+    approve: bool,
+    note: Option<String>,
+}
+
+rmcp::elicit_safe!(MutationApproval);
 
 #[derive(Clone)]
 pub struct FeralServer {
@@ -24,6 +33,7 @@ pub struct FeralServer {
     ledger: Ledger,
     scope: Arc<Scope>,
     auth: Arc<AuthContext>,
+    allow_mutations: bool,
     tool_router: ToolRouter<Self>,
 }
 
@@ -48,7 +58,11 @@ pub struct IngestSarifArgs {
 }
 
 impl FeralServer {
-    pub async fn new(config: EngagementConfig, state: &Path) -> Result<Self, HarnessError> {
+    pub async fn new(
+        config: EngagementConfig,
+        state: &Path,
+        allow_mutations: bool,
+    ) -> Result<Self, HarnessError> {
         let ledger = Ledger::open(state.join("ledger.sqlite")).await?;
         let rate = config
             .scope
@@ -67,13 +81,119 @@ impl FeralServer {
             ledger,
             scope: Arc::new(scope),
             auth: Arc::new(auth),
+            allow_mutations,
             tool_router: Self::tool_router(),
         })
+    }
+
+    fn is_mutating(template: &RequestTemplate) -> bool {
+        match template.method.to_ascii_uppercase().as_str() {
+            "DELETE" | "PUT" | "PATCH" => true,
+            "POST" => template
+                .body
+                .as_ref()
+                .and_then(|body| body.get("query"))
+                .and_then(Value::as_str)
+                .map(|query| {
+                    let query = query.trim_start();
+                    !(query.starts_with("query") || query.starts_with('{'))
+                })
+                .unwrap_or(true),
+            _ => false,
+        }
+    }
+
+    async fn record_declined_mutation(&self, location: &str, class: VulnClass) {
+        let entry = LedgerEntry::new(
+            location.to_string(),
+            class,
+            "mcp: mutation approval gate",
+            "mcp-approval",
+            AttemptResult::Inconclusive,
+            0,
+        );
+        if self.ledger.record(&entry).await.is_err() {
+            return;
+        }
+        let proof = ProofRecord::new(
+            entry.id,
+            AttemptResult::Inconclusive,
+            None,
+            "operator_declined_mutation",
+            vec!["State-changing request was not sent".to_string()],
+        );
+        let _ = self.ledger.record_proof(&proof).await;
+    }
+
+    async fn mutation_gate(
+        &self,
+        ctx: &RequestContext<RoleServer>,
+        template: &RequestTemplate,
+        class: VulnClass,
+    ) -> Option<CallToolResult> {
+        if self.allow_mutations || !Self::is_mutating(template) {
+            return None;
+        }
+        let location = template.path.clone();
+        let method = template.method.to_ascii_uppercase();
+        let supports = ctx
+            .peer
+            .peer_info()
+            .map(|info| info.capabilities.elicitation.is_some())
+            .unwrap_or(false);
+        if !supports {
+            self.record_declined_mutation(&location, class).await;
+            return Some(self.denied(
+                "mutation_not_approved",
+                format!(
+                    "{method} {location} is state-changing and this client cannot approve it; pass --allow-mutations to feral mcp"
+                ),
+            ));
+        }
+        let message = format!(
+            "Approve {method} {location} for vulnerability class {}?",
+            class.as_str()
+        );
+        match ctx.peer.elicit::<MutationApproval>(message).await {
+            Ok(Some(approval)) if approval.approve => {
+                if let Some(note) = approval.note.as_deref() {
+                    tracing::info!(note, "operator approved a mutation");
+                }
+                return None;
+            }
+            _ => {}
+        }
+        self.record_declined_mutation(&location, class).await;
+        Some(self.denied(
+            "operator_declined_mutation",
+            format!("{method} {location} was not approved by the operator"),
+        ))
     }
 
     fn denied(&self, code: &str, message: String) -> CallToolResult {
         CallToolResult::structured_error(json!({ "error": code, "message": message }))
     }
+}
+
+fn scoped_location(
+    target: &str,
+    location: Option<&str>,
+    scope: &Scope,
+) -> Result<String, (String, String)> {
+    if let Err(err) = scope::guard_in(target, scope) {
+        return Err(("out_of_scope".to_string(), err.to_string()));
+    }
+    let resolved = match location {
+        Some(location) if location.starts_with('/') => {
+            format!("{}{}", target.trim_end_matches('/'), location)
+        }
+        Some(location) => location.to_string(),
+        None => target.to_string(),
+    };
+    if let Err(err) = scope::guard_in(&resolved, scope) {
+        return Err(("out_of_scope".to_string(), err.to_string()));
+    }
+    Ok(resolved)
 }
 
 #[tool_router]
@@ -85,6 +205,7 @@ impl FeralServer {
     async fn feral_verify_candidate(
         &self,
         params: Parameters<VerifyCandidateArgs>,
+        ctx: RequestContext<RoleServer>,
     ) -> CallToolResult {
         let params = params.0;
         let Ok(class) = params.class.parse::<VulnClass>() else {
@@ -94,25 +215,33 @@ impl FeralServer {
             );
         };
         if let Some(violation) = self.scope.policy_violation(class, Utc::now()) {
+            let _ = self
+                .ledger
+                .record_policy_block(violation.as_str(), &params.target)
+                .await;
             return self.denied(
                 "policy_violation",
                 format!("engagement authorization policy: {violation}"),
             );
         }
         let method = params.method.to_ascii_uppercase();
-        let location = params.location.unwrap_or_else(|| params.target.clone());
-        if let Err(err) = scope::guard_in(&location, &self.scope) {
-            return self.denied("out_of_scope", err.to_string());
-        }
-        if let Err(err) = scope::guard_method(&method) {
-            return self.denied("method_blocked", err.to_string());
-        }
+        let location =
+            match scoped_location(&params.target, params.location.as_deref(), &self.scope) {
+                Ok(location) => location,
+                Err((code, message)) => return self.denied(&code, message),
+            };
         let mut template = match RequestTemplate::from_location(&location) {
             Ok(template) => template,
             Err(err) => return self.denied("invalid_request", err.to_string()),
         };
         template.method = method;
         let rendered_method = template.method.clone();
+        if let Some(denial) = self.mutation_gate(&ctx, &template, class).await {
+            return denial;
+        }
+        if let Err(err) = scope::guard_method(&rendered_method) {
+            return self.denied("method_blocked", err.to_string());
+        }
 
         let sandbox = match Sandbox::connect(
             &self.config.verify.image,
@@ -219,7 +348,11 @@ impl FeralServer {
         name = "feral_retest_proof",
         description = "Replay a confirmed proof, or all confirmed proofs, and report still_vulnerable, remediated or error"
     )]
-    async fn feral_retest_proof(&self, params: Parameters<RetestProofArgs>) -> CallToolResult {
+    async fn feral_retest_proof(
+        &self,
+        params: Parameters<RetestProofArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> CallToolResult {
         let params = params.0;
         let items = match (&params.proof_id, params.all.unwrap_or(false)) {
             (Some(selector), _) => {
@@ -265,6 +398,14 @@ impl FeralServer {
         let limiter = HostRateLimiter::new(rate);
         let mut records = Vec::new();
         for item in items {
+            let template = RequestTemplate::from_location(&item.finding.endpoint_or_target)
+                .unwrap_or_else(|_| RequestTemplate::get("/"));
+            if let Some(denial) = self
+                .mutation_gate(&ctx, &template, item.finding.hypothesis)
+                .await
+            {
+                return denial;
+            }
             match crate::retest::retest_proof(&self.ledger, &self.auth, &self.scope, &limiter, item)
                 .await
             {
@@ -319,15 +460,12 @@ impl FeralServer {
                 )
             }
         };
-        let findings = harness_adapters_web::import::parse_sarif(&document);
+        let findings = harness_adapters_sarif::parse_sarif(&document);
         let total = findings.len();
         let mut imported = 0usize;
         let mut skipped = 0usize;
         for finding in findings {
-            let location = format!(
-                "{}:{}#semgrep:{}",
-                finding.file, finding.line, finding.rule_id
-            );
+            let location = finding.location;
             match self
                 .ledger
                 .already_tried(&location, finding.vuln_class)
@@ -343,7 +481,7 @@ impl FeralServer {
             let entry = LedgerEntry::new(
                 location,
                 finding.vuln_class,
-                format!("sarif: {}", finding.message),
+                format!("sarif: {}", finding.evidence),
                 "mcp-sarif",
                 AttemptResult::FoundCandidate,
                 0,
@@ -388,4 +526,40 @@ pub async fn serve(server: FeralServer) -> Result<(), HarnessError> {
         .await
         .map_err(|err| HarnessError::Config(format!("mcp server: {err}")))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn joins_relative_locations_onto_the_validated_target() {
+        let scope = Scope::new(vec!["http://127.0.0.1:3000".to_string()]);
+        assert_eq!(
+            scoped_location("http://127.0.0.1:3000", Some("/orders/1"), &scope),
+            Ok("http://127.0.0.1:3000/orders/1".to_string())
+        );
+        assert_eq!(
+            scoped_location("http://127.0.0.1:3000", None, &scope),
+            Ok("http://127.0.0.1:3000".to_string())
+        );
+    }
+
+    #[test]
+    fn rejects_out_of_scope_targets_and_locations() {
+        let scope = Scope::new(vec!["127.0.0.1".to_string()]);
+        let (code, message) = scoped_location("https://evil.com", Some("/orders/1"), &scope)
+            .expect_err("a public target outside the scope must be rejected");
+        assert_eq!(code, "out_of_scope");
+        assert!(message.contains("evil.com"), "got {message}");
+
+        let scope = Scope::new(vec!["http://127.0.0.1:3000".to_string()]);
+        let (code, _) = scoped_location(
+            "http://127.0.0.1:3000",
+            Some("https://evil.com/orders/1"),
+            &scope,
+        )
+        .expect_err("an absolute out-of-scope location must be rejected");
+        assert_eq!(code, "out_of_scope");
+    }
 }

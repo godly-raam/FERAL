@@ -10,6 +10,7 @@ pub const PASSWORD: &str = "Harness-Passw0rd!";
 pub fn juice_shop_auth() -> AuthConfig {
     AuthConfig {
         roles: vec![role("user_a"), role("user_b")],
+        ..AuthConfig::default()
     }
 }
 
