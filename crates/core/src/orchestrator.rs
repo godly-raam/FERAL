@@ -18,6 +18,27 @@ use crate::skills::SkillSet;
 use crate::tool::{SecurityTool, ToolCapabilities, ToolMode, ToolTask, VulnClass};
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct SweepFinding {
+    pub endpoint: String,
+    pub class: VulnClass,
+    pub verdict: AttemptResult,
+    pub kind: Option<String>,
+    pub evidence: String,
+    pub steps: Vec<String>,
+    pub curl: Option<String>,
+    pub tokens: u64,
+}
+
+#[async_trait]
+pub trait SurfaceSweeper: Send + Sync {
+    async fn sweep(
+        &self,
+        endpoints: &[Endpoint],
+        scope: &Scope,
+    ) -> Result<Vec<SweepFinding>, HarnessError>;
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct Hypothesis {
     pub target: String,
     pub class: VulnClass,
@@ -386,6 +407,7 @@ pub struct Orchestrator {
     skills: SkillSet,
     discovery_tools: Vec<String>,
     requests_per_second: Option<f64>,
+    sweeper: Option<Arc<dyn SurfaceSweeper>>,
 }
 
 impl Orchestrator {
@@ -403,7 +425,13 @@ impl Orchestrator {
             skills: SkillSet::default(),
             discovery_tools: Vec::new(),
             requests_per_second: None,
+            sweeper: None,
         }
+    }
+
+    pub fn with_sweeper(mut self, sweeper: Arc<dyn SurfaceSweeper>) -> Self {
+        self.sweeper = Some(sweeper);
+        self
     }
 
     pub fn with_budget(mut self, budget: Budget) -> Self {
@@ -483,6 +511,7 @@ impl Orchestrator {
         let mut invocations: u64 = 0;
         let mut claimed: HashSet<String> = HashSet::new();
         let mut skipped: HashSet<String> = HashSet::new();
+        let mut swept: HashSet<(String, &'static str)> = HashSet::new();
 
         let mut plan_scope = scope.clone();
         for iteration in 0..self.max_iterations {
@@ -495,6 +524,10 @@ impl Orchestrator {
                 plan_scope.targets.retain(|target| !target.contains('*'));
             }
             self.discover(scope, &mut summary).await;
+
+            if iteration == 0 {
+                self.sweep(scope, &mut summary, &mut swept).await?;
+            }
 
             let surface = self.ledger.attack_surface().await?;
             let hypotheses = planner.plan(&plan_scope, &surface, &self.skills).await?;
@@ -509,6 +542,9 @@ impl Orchestrator {
 
             let mut queue: Vec<Hypothesis> = Vec::new();
             for hypothesis in hypotheses.into_iter().map(normalize_hypothesis) {
+                if swept.contains(&(hypothesis.route.clone(), hypothesis.class.as_str())) {
+                    continue;
+                }
                 let key = hypothesis.dedupe_key();
                 let known =
                     !claimed.insert(key.clone()) || self.ledger.hypothesis_seen(&key).await?;
@@ -557,6 +593,55 @@ impl Orchestrator {
 
         summary.tokens = planner.tokens_used();
         Ok(summary)
+    }
+
+    async fn sweep(
+        &self,
+        scope: &Scope,
+        summary: &mut EngagementSummary,
+        swept: &mut HashSet<(String, &'static str)>,
+    ) -> Result<(), HarnessError> {
+        let Some(sweeper) = &self.sweeper else {
+            return Ok(());
+        };
+        let mut endpoints = self.ledger.endpoints().await?;
+        let shadow: HashSet<(String, String)> =
+            self.ledger.shadow_routes().await?.into_iter().collect();
+        endpoints.sort_by_key(|endpoint| {
+            !shadow.contains(&(endpoint.target.clone(), endpoint.route.clone()))
+        });
+        for finding in sweeper.sweep(&endpoints, scope).await? {
+            let entry = LedgerEntry::new(
+                finding.endpoint.clone(),
+                finding.class,
+                "matrix: role differential sweep",
+                "matrix",
+                finding.verdict,
+                finding.tokens,
+            );
+            self.ledger.record(&entry).await?;
+            if finding.verdict != AttemptResult::Tried {
+                let mut proof = ProofRecord::new(
+                    entry.id,
+                    finding.verdict,
+                    finding.kind,
+                    finding.evidence,
+                    finding.steps,
+                );
+                if let Some(curl) = finding.curl {
+                    proof = proof.with_curl(curl);
+                }
+                self.ledger.record_proof(&proof).await?;
+            }
+            match finding.verdict {
+                AttemptResult::Confirmed => summary.confirmed += 1,
+                AttemptResult::Likely => summary.likely += 1,
+                AttemptResult::Rejected => summary.rejected += 1,
+                _ => {}
+            }
+            swept.insert((route_template(&finding.endpoint), finding.class.as_str()));
+        }
+        Ok(())
     }
 
     async fn discover(&self, scope: &Scope, summary: &mut EngagementSummary) {
@@ -670,6 +755,7 @@ impl Orchestrator {
         candidates.sort();
         candidates.dedup();
         let client = match reqwest::Client::builder()
+            .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(8))
             .build()
@@ -752,6 +838,9 @@ impl Orchestrator {
                     let detail = format!(
                         "engagement authorization policy blocked the hypothesis: {violation}"
                     );
+                    self.ledger
+                        .record_policy_block(violation.as_str(), &hypothesis.target)
+                        .await?;
                     self.ledger
                         .record(&LedgerEntry::new(
                             hypothesis.target.clone(),

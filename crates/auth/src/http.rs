@@ -115,6 +115,42 @@ pub async fn send(
         .send()
         .await
         .map_err(|err| AuthError::Response(format!("request failed: {err}")))?;
+    probe_from(response).await
+}
+
+pub async fn send_multipart(
+    client: &reqwest::Client,
+    base_url: &str,
+    template: &RequestTemplate,
+    role: &Role,
+    fields: &BTreeMap<String, String>,
+    timeout: Duration,
+) -> Result<Probe, AuthError> {
+    let url = if template.path.starts_with("http://") || template.path.starts_with("https://") {
+        template.path.clone()
+    } else {
+        format!("{}{}", base_url.trim_end_matches('/'), template.path)
+    };
+    let mut form = reqwest::multipart::Form::new();
+    for (name, value) in fields {
+        form = form.text(name.clone(), value.clone());
+    }
+    let mut request = client.post(url).timeout(timeout).multipart(form);
+    for (name, value) in &role.headers {
+        request = request.header(name, value);
+    }
+    for (name, value) in &template.headers {
+        request = request.header(name, value);
+    }
+
+    let response = request
+        .send()
+        .await
+        .map_err(|err| AuthError::Response(format!("request failed: {err}")))?;
+    probe_from(response).await
+}
+
+async fn probe_from(response: reqwest::Response) -> Result<Probe, AuthError> {
     let status = response.status().as_u16();
     let location = response
         .headers()

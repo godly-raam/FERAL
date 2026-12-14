@@ -12,6 +12,7 @@ pub mod engine;
 pub mod error;
 pub mod graphql;
 pub mod idor;
+pub mod matrix;
 pub mod proof;
 pub mod sandbox;
 
@@ -30,5 +31,6 @@ pub use harness_auth::session_import::{
     ImportedSession,
 };
 pub use idor::IdorVerifier;
+pub use matrix::MatrixSweep;
 pub use proof::{ProofArtifact, ProofKind, Verdict};
 pub use sandbox::{Sandbox, SandboxedTarget};

@@ -206,6 +206,7 @@ impl OastConfig {
 #[serde(deny_unknown_fields, default)]
 pub struct AuthConfig {
     pub roles: Vec<RoleConfig>,
+    pub expired_jwt: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]

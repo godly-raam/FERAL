@@ -272,6 +272,11 @@ impl Role {
         self
     }
 
+    pub fn named(mut self, name: impl Into<String>) -> Self {
+        self.name = name.into();
+        self
+    }
+
     pub fn with_value(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.values.insert(name.into(), value.into());
         self
@@ -315,6 +320,30 @@ impl Role {
         }
         fallback.map(|(_, value)| value)
     }
+}
+
+fn expire_jwt(token: &str) -> Option<String> {
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use base64::Engine;
+
+    let mut parts = token.split('.');
+    let header = parts.next()?;
+    let payload = parts.next()?;
+    let signature = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let decoded = URL_SAFE_NO_PAD.decode(payload).ok()?;
+    let mut value: Value = serde_json::from_slice(&decoded).ok()?;
+    let object = value.as_object_mut()?;
+    let past = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_secs()
+        .saturating_sub(3600);
+    object.insert("exp".to_string(), Value::from(past));
+    let encoded = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&value).ok()?);
+    Some(format!("{header}.{encoded}.{signature}"))
 }
 
 fn is_secret_name(name: &str) -> bool {
@@ -423,6 +452,37 @@ impl AuthContext {
 
     pub fn anon(&self) -> Role {
         Role::anon()
+    }
+
+    pub fn expired_role(&self) -> Option<Role> {
+        if let Some(token) = self.config.expired_jwt.as_deref() {
+            let value = token.trim();
+            if value.is_empty() {
+                return None;
+            }
+            let header = if value.to_ascii_lowercase().starts_with("bearer ") {
+                value.to_string()
+            } else {
+                format!("Bearer {value}")
+            };
+            return Some(Self::expired_role_from_header(&header));
+        }
+        self.roles
+            .values()
+            .flat_map(|role| role.headers.values())
+            .find_map(|value| Self::expire_bearer(value))
+            .map(|token| Self::expired_role_from_header(&format!("Bearer {token}")))
+    }
+
+    fn expired_role_from_header(header: &str) -> Role {
+        Role::anon()
+            .with_header("Authorization", header.to_string())
+            .named("expired_jwt")
+    }
+
+    fn expire_bearer(value: &str) -> Option<String> {
+        let token = value.trim().strip_prefix("Bearer ")?;
+        expire_jwt(token)
     }
 
     pub async fn live_role(&self, name: &str) -> Option<Role> {
@@ -564,6 +624,66 @@ impl AuthContext {
                 rate.acquire(base_url).await;
             }
             let probe = http::send(client, base_url, &prepared, &session, timeout).await?;
+            if let Some(rate) = &self.rate {
+                if probe.is_throttled() {
+                    rate.record_throttle(base_url, probe.retry_after());
+                } else {
+                    rate.record_success(base_url);
+                }
+            }
+
+            if refreshed || !self.is_expired(&probe, &session.name) {
+                return Ok(probe);
+            }
+            let Some(config) = self.role_config(&session.name) else {
+                return Ok(probe);
+            };
+            if config.login.is_empty() {
+                return Ok(probe);
+            }
+
+            self.refresh(client, base_url, config, generation).await?;
+            refreshed = true;
+            generation = self.generation(&session.name).await;
+            session = self.live_role(&session.name).await.unwrap_or(session);
+        }
+    }
+
+    pub async fn send_multipart(
+        &self,
+        client: &reqwest::Client,
+        base_url: &str,
+        template: &RequestTemplate,
+        role: &Role,
+        fields: &BTreeMap<String, String>,
+        timeout: Duration,
+    ) -> Result<Probe, AuthError> {
+        let mut session = match self.live_role(&role.name).await {
+            Some(live) => live,
+            None => role.clone(),
+        };
+        let mut generation = self.generation(&session.name).await;
+        let mut refreshed = false;
+
+        loop {
+            let prepared = self
+                .prepare_csrf(client, base_url, template, &session)
+                .await?;
+            let mut merged = fields.clone();
+            if let Some(Value::Object(body)) = &prepared.body {
+                for (name, value) in body {
+                    merged.entry(name.clone()).or_insert_with(|| match value {
+                        Value::String(text) => text.clone(),
+                        other => other.to_string(),
+                    });
+                }
+            }
+            if let Some(rate) = &self.rate {
+                rate.acquire(base_url).await;
+            }
+            let probe =
+                http::send_multipart(client, base_url, &prepared, &session, &merged, timeout)
+                    .await?;
             if let Some(rate) = &self.rate {
                 if probe.is_throttled() {
                     rate.record_throttle(base_url, probe.retry_after());
@@ -965,11 +1085,14 @@ mod tests {
             ..RoleConfig::default()
         };
         let client = http::client();
-        let auth = AuthContext::from_config(&AuthConfig { roles: vec![role] })
-            .expect("auth")
-            .authenticate(&client, &base)
-            .await
-            .expect("login");
+        let auth = AuthContext::from_config(&AuthConfig {
+            roles: vec![role],
+            ..AuthConfig::default()
+        })
+        .expect("auth")
+        .authenticate(&client, &base)
+        .await
+        .expect("login");
         let login_body = seen.login.lock().unwrap().clone();
         assert!(login_body.contains("username=u"), "got {login_body}");
         assert!(login_body.contains("password=p"), "got {login_body}");
@@ -1074,7 +1197,11 @@ mod tests {
             }),
             ..RoleConfig::default()
         };
-        let auth = AuthContext::from_config(&AuthConfig { roles: vec![role] }).expect("auth");
+        let auth = AuthContext::from_config(&AuthConfig {
+            roles: vec![role],
+            ..AuthConfig::default()
+        })
+        .expect("auth");
         let client = http::client();
         let session = auth.live_role("user_a").await.expect("session");
         let template =
@@ -1169,7 +1296,10 @@ mod tests {
             }],
             ..RoleConfig::default()
         };
-        let config = AuthConfig { roles: vec![role] };
+        let config = AuthConfig {
+            roles: vec![role],
+            ..AuthConfig::default()
+        };
         let client = http::client();
         let template = RequestTemplate::get("/me");
 

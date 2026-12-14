@@ -7,6 +7,7 @@ license.workspace = true
 description = "Auth contexts, request templates, HTTP replay probes and session importers"
 
 [dependencies]
+base64.workspace = true
 harness-core = { path = "../core" }
 regex.workspace = true
 reqwest.workspace = true
