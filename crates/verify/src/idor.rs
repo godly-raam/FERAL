@@ -84,6 +84,10 @@ impl Verifier for IdorVerifier {
         class == VulnClass::Idor
     }
 
+    fn applies(&self, candidate: &Candidate) -> bool {
+        candidate.setup.is_none() && self.supports(candidate.class)
+    }
+
     async fn verify(
         &self,
         target: &TargetContext,

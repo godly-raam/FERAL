@@ -299,6 +299,7 @@ impl InteractshProvider {
         let correlation = correlation_id();
         let secret = Uuid::new_v4().to_string();
         let client = reqwest::Client::builder()
+            .no_proxy()
             .timeout(REQUEST_TIMEOUT)
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
@@ -681,43 +682,44 @@ impl CallbackVerifier {
         }
 
         if interaction.is_none() {
-            if let Some(Value::Object(body)) = &template
-                .render(
-                    &[("callback".to_string(), callback.clone())]
-                        .into_iter()
-                        .collect(),
-                )
-                .body
-            {
-                let url = format!(
-                    "{}{}",
-                    target.base_url().trim_end_matches('/'),
-                    template.path
-                );
-                let mut form = reqwest::multipart::Form::new();
+            let rendered = template.render(
+                &[("callback".to_string(), callback.clone())]
+                    .into_iter()
+                    .collect(),
+            );
+            if let Some(Value::Object(body)) = &rendered.body {
+                let mut fields = std::collections::BTreeMap::new();
                 for (key, value) in body {
                     let text = value
                         .as_str()
                         .map(str::to_string)
                         .unwrap_or_else(|| value.to_string());
-                    form = form.text(key.clone(), text);
+                    fields.insert(key.clone(), text);
                 }
-                let mut request = self
-                    .client
-                    .post(&url)
-                    .timeout(REQUEST_TIMEOUT)
-                    .multipart(form);
-                for (name, value) in &role.headers {
-                    request = request.header(name, value);
-                }
-                match request.send().await {
+                let multipart = RequestTemplate {
+                    method: "POST".to_string(),
+                    path: rendered.path.clone(),
+                    headers: rendered.headers.clone(),
+                    body: None,
+                };
+                match target
+                    .auth()
+                    .send_multipart(
+                        &self.client,
+                        target.base_url(),
+                        &multipart,
+                        &role,
+                        &fields,
+                        REQUEST_TIMEOUT,
+                    )
+                    .await
+                {
                     Ok(response) => probes.push(format!(
                         "POST {} multipart -> HTTP {}",
-                        template.path,
-                        response.status()
+                        multipart.path, response.status
                     )),
                     Err(err) => {
-                        probes.push(format!("POST {} multipart -> error {err}", template.path))
+                        probes.push(format!("POST {} multipart -> error {err}", multipart.path))
                     }
                 }
                 interaction = provider.poll(&probe, PROBE_TIMEOUT).await?;
@@ -805,6 +807,17 @@ impl Verifier for CallbackVerifier {
 mod tests {
     use super::*;
 
+    async fn fetch(url: &str) -> reqwest::Response {
+        reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new())
+            .get(url)
+            .send()
+            .await
+            .expect("loopback request")
+    }
+
     #[tokio::test]
     async fn builds_callback_urls_and_records_hits() {
         let listener = CallbackListener::start().await.expect("listener");
@@ -814,9 +827,7 @@ mod tests {
             format!("http://172.17.0.1:{port}/abc.png")
         );
 
-        let response = reqwest::get(format!("http://127.0.0.1:{port}/abc.png"))
-            .await
-            .expect("callback request");
+        let response = fetch(&format!("http://127.0.0.1:{port}/abc.png")).await;
         assert_eq!(response.status(), 200);
 
         let hit = listener
@@ -836,7 +847,7 @@ mod tests {
         assert!(probe.url.starts_with("http://127.0.0.1:"));
         assert!(probe.url.contains(&probe.nonce));
 
-        reqwest::get(&probe.url).await.expect("callback");
+        fetch(&probe.url).await;
         let interaction = provider
             .poll(&probe, Duration::from_secs(2))
             .await

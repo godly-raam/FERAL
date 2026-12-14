@@ -1,3 +1,5 @@
+use harness_core::fsutil::truncate;
+
 use crate::error::VerifyError;
 
 const MAX_EVIDENCE: usize = 800;
@@ -138,14 +140,6 @@ fn flush_token(token: &mut String, out: &mut String) {
         }
     }
     out.push_str(&value);
-}
-
-fn truncate(text: &str, max: usize) -> String {
-    if text.chars().count() <= max {
-        text.to_string()
-    } else {
-        text.chars().take(max).collect()
-    }
 }
 
 #[cfg(test)]

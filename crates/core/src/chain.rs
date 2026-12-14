@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 
 use crate::error::HarnessError;
-use crate::ledger::LedgerEntry;
+use crate::ledger::{split_ledger_location, LedgerEntry};
 use crate::planner::{LlmProvider, LlmRequest};
 use crate::tool::VulnClass;
 
@@ -52,11 +52,8 @@ impl ChainReasoner for RuleChainReasoner {
         for parent in confirmed {
             match parent.hypothesis {
                 VulnClass::AuthBypass => {
-                    let collection = parent
-                        .endpoint_or_target
-                        .split('?')
-                        .next()
-                        .unwrap_or(&parent.endpoint_or_target);
+                    let endpoint = endpoint_url(&parent.endpoint_or_target);
+                    let collection = endpoint.split('?').next().unwrap_or(&endpoint);
                     let location = format!("{}/1", collection.trim_end_matches('/'));
                     if !collection
                         .rsplit('/')
@@ -64,7 +61,7 @@ impl ChainReasoner for RuleChainReasoner {
                         .is_some_and(|tail| tail.parse::<u64>().is_ok())
                     {
                         steps.push(ChainStep {
-                            target: parent.endpoint_or_target.clone(),
+                            target: endpoint.clone(),
                             class: VulnClass::Idor,
                             location,
                             technique: "chain: enumerate objects behind the privileged listing".to_string(),
@@ -78,9 +75,9 @@ impl ChainReasoner for RuleChainReasoner {
                     }
                 }
                 VulnClass::Ssrf => steps.push(ChainStep {
-                    target: parent.endpoint_or_target.clone(),
+                    target: endpoint_url(&parent.endpoint_or_target),
                     class: VulnClass::InfoDisclosure,
-                    location: parent.endpoint_or_target.clone(),
+                    location: endpoint_url(&parent.endpoint_or_target),
                     technique: "chain: enumerate services reachable through the URL sink".to_string(),
                     rationale: format!(
                         "step 1 ({}) proved the target fetches operator-supplied URLs; step 2 asks what internal data is exposed",
@@ -94,6 +91,10 @@ impl ChainReasoner for RuleChainReasoner {
         }
         Ok(steps)
     }
+}
+
+fn endpoint_url(location: &str) -> String {
+    split_ledger_location(location).1
 }
 
 fn system_prompt() -> String {
@@ -261,7 +262,10 @@ fn parse_setup(value: Option<&Value>) -> Option<ChainSetup> {
             .filter(|method| !method.is_empty())
             .unwrap_or_else(|| "GET".to_string()),
         location: location.to_string(),
-        body: value.get("body").map(Value::to_string),
+        body: value.get("body").map(|body| match body {
+            Value::String(text) => text.clone(),
+            other => other.to_string(),
+        }),
         extract,
     })
 }
@@ -326,6 +330,41 @@ mod tests {
         assert_eq!(steps[0].location, "http://127.0.0.1:3000/api/Users/1");
         assert_eq!(steps[0].depends_on, vec![parent.id]);
         assert!(steps[0].technique.starts_with("chain:"));
+    }
+
+    #[tokio::test]
+    async fn rules_strip_the_method_prefix_from_a_stored_location() {
+        let parent = confirmed(VulnClass::AuthBypass, "GET http://127.0.0.1:3000/api/Users");
+        let steps = RuleChainReasoner
+            .propose(std::slice::from_ref(&parent))
+            .await
+            .expect("propose");
+
+        assert_eq!(steps.len(), 1);
+        assert_eq!(steps[0].target, "http://127.0.0.1:3000/api/Users");
+        assert_eq!(steps[0].location, "http://127.0.0.1:3000/api/Users/1");
+    }
+
+    #[test]
+    fn setup_string_bodies_are_not_double_quoted() {
+        let input = json!({
+            "steps": [{
+                "target": "http://127.0.0.1:3000",
+                "vuln_class": "idor",
+                "location": "GET /api/notes/{{note_id}}",
+                "setup": {
+                    "role": "user_a",
+                    "method": "POST",
+                    "location": "/api/notes",
+                    "body": "{\"id\": 1}",
+                    "extract": { "note_id": "json:data.id" }
+                }
+            }]
+        });
+
+        let steps = parse_steps(&input, &[]).expect("parse");
+        let setup = steps[0].setup.as_ref().expect("setup");
+        assert_eq!(setup.body.as_deref(), Some("{\"id\": 1}"));
     }
 
     #[tokio::test]

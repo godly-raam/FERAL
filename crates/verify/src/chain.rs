@@ -101,6 +101,11 @@ fn extract_values(
     Ok(values)
 }
 
+fn own_path(attack: &str, attacker: &Role) -> Option<String> {
+    let value = attacker.preferred_numeric_value(attack)?;
+    http::with_last_identifier(attack, &value)
+}
+
 fn pair(auth: &AuthContext, owner: &str) -> Option<(Role, Role)> {
     let owner_role = auth.role(owner).cloned()?;
     let attacker = auth
@@ -231,6 +236,49 @@ impl Verifier for ChainVerifier {
             ))));
         }
 
+        let mut own_step = None;
+        if !exposed {
+            let Some(own_path) = own_path(&attack_template.path, &attacker) else {
+                return Ok(Some(Verdict::rejected(format!(
+                    "{} {} returned HTTP {} to {} but exposed none of {}'s identifiers and no own-object control is possible",
+                    attack_template.method,
+                    attack_template.path,
+                    attack.status,
+                    attacker.name,
+                    owner.name
+                ))));
+            };
+            let own_template = RequestTemplate {
+                path: own_path.clone(),
+                ..attack_template.clone()
+            };
+            let own = self
+                .send(
+                    auth,
+                    base,
+                    &own_template,
+                    &attacker.name,
+                    "own-object control",
+                )
+                .await?;
+            if !own.is_success() {
+                return Ok(Some(Verdict::inconclusive(format!(
+                    "own-object control failed: {} {} as {} returned HTTP {}",
+                    attack_template.method, own_path, attacker.name, own.status
+                ))));
+            }
+            if diff_json(&own.body, &attack.body).equal {
+                return Ok(Some(Verdict::rejected(format!(
+                    "shared resource: {} and {own_path} return the same document to {}, so there is no per-account ownership boundary",
+                    attack_template.path, attacker.name
+                ))));
+            }
+            own_step = Some(format!(
+                "Own-object control: {} {} with {} -> HTTP {}",
+                attack_template.method, own_path, attacker.name, own.status
+            ));
+        }
+
         let extracted = values
             .iter()
             .map(|(name, value)| format!("{name}={value}"))
@@ -260,41 +308,41 @@ anonymous request -> HTTP {}; owner control -> HTTP {}",
             .render(&attacker.values)
             .with_role_headers(&attacker)
             .to_curl(base);
-        let proof = ProofArtifact::new(
-            ProofKind::DataLeak,
-            redact_emails(&eval),
-            vec![
-                "Start a fresh isolated target container".to_string(),
-                format!(
-                    "Authenticate roles {} and {} via the configured login flows",
-                    owner.name, attacker.name
-                ),
-                format!(
-                    "Step 1: {} {} with {} -> HTTP {}",
-                    setup_template.method, setup_template.path, owner.name, setup_probe.status
-                ),
-                format!("Extracted {extracted}"),
-                format!(
-                    "Step 2: {} {} with {} -> HTTP {} (anonymous control HTTP {})",
-                    attack_template.method,
-                    attack_template.path,
-                    attacker.name,
-                    attack.status,
-                    anon.status
-                ),
-                format!(
-                    "Owner control: {} {} with {} -> HTTP {}",
-                    attack_template.method, attack_template.path, owner.name, owner_view.status
-                ),
-                format!("Step 1 replay: {setup_curl}"),
-                format!("Step 2 replay: {attack_curl}"),
-                format!(
-                    "Candidate technique from the ledger: {}",
-                    candidate.technique
-                ),
-            ],
-        )?
-        .with_curl(format!("{setup_curl}\n{attack_curl}"));
+        let mut steps = vec![
+            "Start a fresh isolated target container".to_string(),
+            format!(
+                "Authenticate roles {} and {} via the configured login flows",
+                owner.name, attacker.name
+            ),
+            format!(
+                "Step 1: {} {} with {} -> HTTP {}",
+                setup_template.method, setup_template.path, owner.name, setup_probe.status
+            ),
+            format!("Extracted {extracted}"),
+            format!(
+                "Step 2: {} {} with {} -> HTTP {} (anonymous control HTTP {})",
+                attack_template.method,
+                attack_template.path,
+                attacker.name,
+                attack.status,
+                anon.status
+            ),
+            format!(
+                "Owner control: {} {} with {} -> HTTP {}",
+                attack_template.method, attack_template.path, owner.name, owner_view.status
+            ),
+        ];
+        if let Some(step) = own_step {
+            steps.push(step);
+        }
+        steps.push(format!("Step 1 replay: {setup_curl}"));
+        steps.push(format!("Step 2 replay: {attack_curl}"));
+        steps.push(format!(
+            "Candidate technique from the ledger: {}",
+            candidate.technique
+        ));
+        let proof = ProofArtifact::new(ProofKind::DataLeak, redact_emails(&eval), steps)?
+            .with_curl(format!("{setup_curl}\n{attack_curl}"));
         Ok(Some(Verdict::Confirmed(proof)))
     }
 }
@@ -378,6 +426,24 @@ mod tests {
         }
     }
 
+    async fn shared(
+        State(state): State<MockState>,
+        Path(_id): Path<u64>,
+        headers: HeaderMap,
+    ) -> (StatusCode, Json<Value>) {
+        state.requests.fetch_add(1, Ordering::SeqCst);
+        if user(&headers).is_none() {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({ "error": "login required" })),
+            );
+        }
+        (
+            StatusCode::OK,
+            Json(json!({ "data": { "title": "catalog item" } })),
+        )
+    }
+
     async fn link(State(state): State<MockState>) -> (StatusCode, Json<Value>) {
         state.requests.fetch_add(1, Ordering::SeqCst);
         (
@@ -395,6 +461,7 @@ mod tests {
         let router = Router::new()
             .route("/api/notes", post(create_note))
             .route("/api/notes/{id}", get(read_note))
+            .route("/api/shared/{id}", get(shared))
             .route("/api/links", post(link))
             .with_state(state);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -491,6 +558,37 @@ mod tests {
             requests.load(Ordering::SeqCst),
             4,
             "setup, anonymous control, owner control and attack must be the only requests"
+        );
+    }
+
+    #[tokio::test]
+    async fn discards_a_shared_endpoint_without_owner_specific_data() {
+        let (base, requests) = spawn().await;
+        let scope = Scope::new(vec![base.clone()]);
+        let context = TargetContext::new(&base, None).with_auth(auth());
+        let candidate = candidate(
+            "GET /api/shared/2",
+            None,
+            setup("/api/notes", &[("note_id", "json:data.id")]),
+        );
+
+        let verdict = ChainVerifier::new()
+            .with_scope(scope)
+            .verify(&context, &candidate)
+            .await
+            .expect("verify")
+            .expect("chain recipe");
+
+        match verdict {
+            Verdict::Rejected { reason } => {
+                assert!(reason.contains("shared resource"), "got {reason}");
+            }
+            other => panic!("a shared endpoint must be discarded, got {other:?}"),
+        }
+        assert_eq!(
+            requests.load(Ordering::SeqCst),
+            5,
+            "setup, anonymous control, owner control, attack and own-object control"
         );
     }
 

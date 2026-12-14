@@ -1,6 +1,16 @@
 use harness_core::ledger::{AttemptResult, Endpoint, Ledger, LedgerEntry, ProofRecord};
 use harness_core::tool::VulnClass;
 
+async fn fetch(url: impl AsRef<str>) -> Result<reqwest::Response, reqwest::Error> {
+    reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new())
+        .get(url.as_ref())
+        .send()
+        .await
+}
+
 #[tokio::test]
 async fn serves_the_dashboard_and_summary() {
     let ledger = Ledger::in_memory().await.expect("ledger");
@@ -44,7 +54,7 @@ async fn serves_the_dashboard_and_summary() {
     });
 
     let base = format!("http://{address}");
-    let summary: serde_json::Value = reqwest::get(format!("{base}/api/summary"))
+    let summary: serde_json::Value = fetch(format!("{base}/api/summary"))
         .await
         .expect("summary")
         .json()
@@ -62,7 +72,7 @@ async fn serves_the_dashboard_and_summary() {
     assert_eq!(summary["candidate_rejection_rate"], 50.0);
     assert_eq!(summary["pending"], 0);
 
-    let proofs: serde_json::Value = reqwest::get(format!("{base}/api/proofs"))
+    let proofs: serde_json::Value = fetch(format!("{base}/api/proofs"))
         .await
         .expect("proofs")
         .json()
@@ -70,7 +80,7 @@ async fn serves_the_dashboard_and_summary() {
         .expect("json");
     assert_eq!(proofs[0]["kind"], "data_leak");
 
-    let page = reqwest::get(format!("{base}/"))
+    let page = fetch(format!("{base}/"))
         .await
         .expect("page")
         .text()
@@ -88,7 +98,7 @@ async fn serves_the_dashboard_and_summary() {
     assert_eq!(summary["coverage"]["untested_endpoints"], 0);
     assert_eq!(summary["coverage"]["coverage_pct"], 100.0);
 
-    let coverage: serde_json::Value = reqwest::get(format!("{base}/api/coverage"))
+    let coverage: serde_json::Value = fetch(format!("{base}/api/coverage"))
         .await
         .expect("coverage")
         .json()
@@ -121,7 +131,7 @@ async fn empty_ledger_renders_zero_coverage_without_panicking() {
     let ledger = Ledger::in_memory().await.expect("ledger");
     let (base, server) = serve(ledger).await;
 
-    let coverage: serde_json::Value = reqwest::get(format!("{base}/api/coverage"))
+    let coverage: serde_json::Value = fetch(format!("{base}/api/coverage"))
         .await
         .expect("coverage")
         .json()
@@ -134,7 +144,7 @@ async fn empty_ledger_renders_zero_coverage_without_panicking() {
     assert_eq!(coverage["coverage_pct"], 0.0);
     assert_eq!(coverage["endpoints"], serde_json::json!([]));
 
-    let summary: serde_json::Value = reqwest::get(format!("{base}/api/summary"))
+    let summary: serde_json::Value = fetch(format!("{base}/api/summary"))
         .await
         .expect("summary")
         .json()
@@ -144,7 +154,7 @@ async fn empty_ledger_renders_zero_coverage_without_panicking() {
     assert_eq!(summary["confirmed"], 0);
     assert!(summary["tokens_per_confirmed_finding"].is_null());
 
-    let page = reqwest::get(format!("{base}/"))
+    let page = fetch(format!("{base}/"))
         .await
         .expect("page")
         .text()
@@ -173,7 +183,7 @@ async fn escapes_routes_rendered_into_the_coverage_table() {
         .expect("endpoint");
     let (base, server) = serve(ledger).await;
 
-    let page = reqwest::get(format!("{base}/"))
+    let page = fetch(format!("{base}/"))
         .await
         .expect("page")
         .text()

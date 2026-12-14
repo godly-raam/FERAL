@@ -1,10 +1,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::str::FromStr;
+use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use serde::Serialize;
-use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions, SqliteRow};
+use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteRow};
 use sqlx::{Row, SqlitePool};
 use thiserror::Error;
 use uuid::Uuid;
@@ -92,6 +93,20 @@ const SCHEMA: &[&str] = &[
         created_at   TEXT NOT NULL
     )",
     "CREATE INDEX IF NOT EXISTS idx_retests_proof ON retest_records (proof_id)",
+    "CREATE TABLE IF NOT EXISTS policy_blocks (
+        id         INTEGER PRIMARY KEY AUTOINCREMENT,
+        violation  TEXT NOT NULL,
+        target     TEXT NOT NULL,
+        ts         TEXT NOT NULL
+    )",
+    "CREATE INDEX IF NOT EXISTS idx_policy_blocks_violation ON policy_blocks (violation)",
+    "CREATE TABLE IF NOT EXISTS shadow_endpoints (
+        target     TEXT NOT NULL,
+        method     TEXT NOT NULL,
+        route      TEXT NOT NULL,
+        ts         TEXT NOT NULL,
+        UNIQUE(target, method, route)
+    )",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -244,6 +259,13 @@ impl ProofRecord {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PolicyBlock {
+    pub violation: String,
+    pub target: String,
+    pub timestamp: DateTime<Utc>,
+}
+
 #[derive(Clone)]
 pub struct Ledger {
     pool: SqlitePool,
@@ -260,7 +282,9 @@ impl Ledger {
 
         let options = SqliteConnectOptions::new()
             .filename(path)
-            .create_if_missing(true);
+            .create_if_missing(true)
+            .journal_mode(SqliteJournalMode::Wal)
+            .busy_timeout(Duration::from_secs(5));
         let pool = SqlitePoolOptions::new()
             .max_connections(1)
             .connect_with(options)
@@ -579,6 +603,42 @@ impl Ledger {
         Ok(())
     }
 
+    pub async fn record_policy_block(
+        &self,
+        violation: &str,
+        target: &str,
+    ) -> Result<(), HarnessError> {
+        sqlx::query("INSERT INTO policy_blocks (violation, target, ts) VALUES (?, ?, ?)")
+            .bind(violation)
+            .bind(target)
+            .bind(Utc::now().to_rfc3339())
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn policy_blocks(&self) -> Result<Vec<PolicyBlock>, HarnessError> {
+        let rows = sqlx::query(
+            "SELECT violation, target, ts FROM policy_blocks ORDER BY ts ASC, rowid ASC",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter()
+            .map(|row| {
+                let ts: String = row.try_get("ts")?;
+                Ok(PolicyBlock {
+                    violation: row.try_get("violation")?,
+                    target: row.try_get("target")?,
+                    timestamp: DateTime::parse_from_rfc3339(&ts)
+                        .map_err(|err| {
+                            HarnessError::CorruptRow(format!("policy block ts '{ts}': {err}"))
+                        })?
+                        .with_timezone(&Utc),
+                })
+            })
+            .collect()
+    }
+
     pub async fn retests(&self) -> Result<Vec<RetestRecord>, HarnessError> {
         let rows = sqlx::query(
             "SELECT retest_id, proof_id, finding_id, outcome, summary, error_detail, created_at
@@ -739,6 +799,28 @@ impl Ledger {
 
     pub async fn is_empty(&self) -> Result<bool, HarnessError> {
         Ok(self.len().await? == 0)
+    }
+
+    pub async fn record_shadow_endpoint(&self, endpoint: &Endpoint) -> Result<(), HarnessError> {
+        sqlx::query(
+            "INSERT OR IGNORE INTO shadow_endpoints (target, method, route, ts) VALUES (?, ?, ?, ?)",
+        )
+        .bind(&endpoint.target)
+        .bind(&endpoint.method)
+        .bind(&endpoint.route)
+        .bind(Utc::now().to_rfc3339())
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn shadow_routes(&self) -> Result<Vec<(String, String)>, HarnessError> {
+        let rows = sqlx::query("SELECT target, route FROM shadow_endpoints ORDER BY ts ASC")
+            .fetch_all(&self.pool)
+            .await?;
+        rows.iter()
+            .map(|row| Ok((row.try_get("target")?, row.try_get("route")?)))
+            .collect()
     }
 
     pub async fn record_endpoint(&self, endpoint: &Endpoint) -> Result<(), HarnessError> {
@@ -1190,7 +1272,7 @@ fn coverage_origin(location: &str) -> String {
     }
 }
 
-fn split_ledger_location(location: &str) -> (String, String) {
+pub fn split_ledger_location(location: &str) -> (String, String) {
     let trimmed = location.trim();
     if let Some((head, tail)) = trimmed.split_once(char::is_whitespace) {
         let upper = head.to_ascii_uppercase();

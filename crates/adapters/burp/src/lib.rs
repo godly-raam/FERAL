@@ -35,7 +35,10 @@ impl BurpTool {
             base_url: std::env::var(BURP_URL_ENV)
                 .unwrap_or_else(|_| DEFAULT_BURP_REST_URL.to_string()),
             limit: DEFAULT_LIMIT,
-            client: reqwest::Client::new(),
+            client: reqwest::Client::builder()
+                .no_proxy()
+                .build()
+                .unwrap_or_else(|_| reqwest::Client::new()),
         }
     }
 

@@ -6,6 +6,7 @@ use async_trait::async_trait;
 use serde_json::Value;
 use tokio::process::Command;
 
+use harness_core::fsutil::truncate;
 use harness_core::tool::{
     Finding, SecurityTool, ToolCapabilities, ToolError, ToolMode, ToolOutput, ToolTask, VulnClass,
 };
@@ -325,14 +326,6 @@ fn confidence_for(severity: &str) -> f32 {
         "WARNING" => 0.5,
         "INFO" => 0.2,
         _ => 0.3,
-    }
-}
-
-fn truncate(text: &str, max: usize) -> String {
-    if text.chars().count() <= max {
-        text.to_string()
-    } else {
-        text.chars().take(max).collect()
     }
 }
 

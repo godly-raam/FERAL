@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+pub mod drift;
 pub mod import;
 
 use std::collections::BTreeMap;
@@ -17,7 +18,7 @@ use harness_core::tool::{
 
 pub use import::{
     import_file, parse_burp_xml, parse_graphql_introspection, parse_har, parse_openapi,
-    parse_sarif, ImportedEndpoint, SarifFinding,
+    ImportedEndpoint,
 };
 
 #[derive(Debug, Clone)]
@@ -126,11 +127,7 @@ impl HttpTool {
     pub fn with_name(name: impl Into<String>) -> Self {
         Self {
             name: name.into(),
-            client: reqwest::Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .timeout(DEFAULT_TIMEOUT)
-                .build()
-                .unwrap_or_else(|_| reqwest::Client::new()),
+            client: harness_auth::http::client(),
             sessions: BTreeMap::new(),
             mode: ToolMode::Active,
             limiter: None,

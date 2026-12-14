@@ -1,8 +1,10 @@
 #![forbid(unsafe_code)]
 
+pub mod attestation;
 pub mod chain;
 pub mod config;
 pub mod error;
+pub mod fsutil;
 pub mod ledger;
 pub mod orchestrator;
 pub mod planner;

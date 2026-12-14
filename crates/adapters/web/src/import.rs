@@ -4,8 +4,6 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use serde_json::Value;
 
-use harness_core::tool::VulnClass;
-
 const STATIC_EXTENSIONS: [&str; 11] = [
     "css", "js", "png", "jpg", "jpeg", "gif", "svg", "ico", "woff", "woff2", "map",
 ];
@@ -77,16 +75,6 @@ fn is_static_asset(url: &str) -> bool {
     path.rsplit_once('.')
         .map(|(_, extension)| STATIC_EXTENSIONS.contains(&extension.to_ascii_lowercase().as_str()))
         .unwrap_or(false)
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SarifFinding {
-    pub rule_id: String,
-    pub message: String,
-    pub file: String,
-    pub line: u64,
-    pub severity: String,
-    pub vuln_class: VulnClass,
 }
 
 pub fn import_file(path: &Path) -> Result<Vec<ImportedEndpoint>, String> {
@@ -397,102 +385,6 @@ fn decode_base64(input: &str) -> Option<String> {
         .and_then(|bytes| String::from_utf8(bytes).ok())
 }
 
-pub fn parse_sarif(document: &Value) -> Vec<SarifFinding> {
-    let mut findings = Vec::new();
-    let Some(runs) = document.get("runs").and_then(Value::as_array) else {
-        return findings;
-    };
-    for run in runs {
-        let Some(results) = run.get("results").and_then(Value::as_array) else {
-            continue;
-        };
-        let rules = run
-            .pointer("/tool/driver/rules")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-
-        for result in results {
-            let rule_id = result
-                .get("ruleId")
-                .and_then(Value::as_str)
-                .unwrap_or("unknown")
-                .to_string();
-            let message = result
-                .pointer("/message/text")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string();
-            let location = result
-                .pointer("/locations/0/physicalLocation/artifactLocation/uri")
-                .and_then(Value::as_str)
-                .unwrap_or("unknown");
-            let line = result
-                .pointer("/locations/0/physicalLocation/region/startLine")
-                .and_then(Value::as_u64)
-                .unwrap_or(1);
-            let severity = result
-                .pointer("/properties/severity")
-                .and_then(Value::as_str)
-                .or_else(|| {
-                    rules
-                        .iter()
-                        .find(|rule| {
-                            rule.get("id").and_then(Value::as_str) == Some(rule_id.as_str())
-                        })
-                        .and_then(|rule| rule.pointer("/properties/security-severity"))
-                        .and_then(Value::as_str)
-                })
-                .unwrap_or("unknown")
-                .to_string();
-            let cwe = rules
-                .iter()
-                .find(|rule| rule.get("id").and_then(Value::as_str) == Some(rule_id.as_str()))
-                .and_then(|rule| rule.get("properties"))
-                .and_then(|properties| properties.get("cwe"))
-                .map(|cwe| cwe.to_string())
-                .unwrap_or_default();
-
-            let vuln_class = classify_rule(&cwe, message.as_str(), location);
-            findings.push(SarifFinding {
-                rule_id,
-                message,
-                file: location.to_string(),
-                line,
-                severity,
-                vuln_class,
-            });
-        }
-    }
-    findings
-}
-
-fn classify_rule(cwe: &str, message: &str, file: &str) -> VulnClass {
-    let haystack = format!("{cwe} {message} {file}").to_ascii_lowercase();
-    if haystack.contains("command")
-        || haystack.contains("exec")
-        || haystack.contains("rce")
-        || haystack.contains("shell")
-        || haystack.contains("cwe-78")
-        || haystack.contains("cwe-77")
-    {
-        VulnClass::Rce
-    } else if haystack.contains("sql") || haystack.contains("deserial") {
-        VulnClass::Deserialization
-    } else if haystack.contains("xss") || haystack.contains("cross-site scripting") {
-        VulnClass::Xss
-    } else if haystack.contains("ssrf") || haystack.contains("server-side request") {
-        VulnClass::Ssrf
-    } else if haystack.contains("hardcoded")
-        || haystack.contains("secret")
-        || haystack.contains("password")
-    {
-        VulnClass::InfoDisclosure
-    } else {
-        VulnClass::Other
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -509,34 +401,6 @@ mod tests {
         assert_eq!(endpoints[0].route, "/api/Users/{id}");
         assert_eq!(endpoints[1].method, "GET");
         assert_eq!(endpoints[1].route, "/rest/basket/{id}");
-    }
-
-    #[test]
-    fn sarif_gives_file_line_and_class() {
-        let document = json!({
-            "runs": [{
-                "tool": { "driver": { "rules": [{
-                    "id": "rules.command-injection",
-                    "properties": { "cwe": "CWE-78" }
-                }] } },
-                "results": [{
-                    "ruleId": "rules.command-injection",
-                    "message": { "text": "shell=True with user input" },
-                    "locations": [{
-                        "physicalLocation": {
-                            "artifactLocation": { "uri": "app.py" },
-                            "region": { "startLine": 12 }
-                        }
-                    }]
-                }]
-            }]
-        });
-        let findings = parse_sarif(&document);
-        assert_eq!(findings.len(), 1);
-        assert_eq!(findings[0].file, "app.py");
-        assert_eq!(findings[0].line, 12);
-        assert_eq!(findings[0].vuln_class, VulnClass::Rce);
-        assert!(findings[0].message.contains("shell=True"));
     }
 
     #[test]

@@ -5,6 +5,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use async_trait::async_trait;
 use serde_json::Value;
 
+use harness_core::fsutil::copy_tree;
 use harness_core::tool::VulnClass;
 
 use crate::engine::{Candidate, TargetContext, Verifier};
@@ -17,14 +18,6 @@ const MAX_TAIL: usize = 240;
 const MARKER_ABSENT: i32 = 3;
 const MARKER_PRESENT: i32 = 0;
 const SECRET_LENGTH: usize = 16;
-const SKIP_DIRS: [&str; 6] = [
-    ".git",
-    "target",
-    "node_modules",
-    ".venv",
-    "__pycache__",
-    "state",
-];
 static SCRATCH_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone)]
@@ -431,29 +424,6 @@ fn scratch_dir() -> PathBuf {
         "harness-code-{}-{unique}-{sequence}",
         std::process::id()
     ))
-}
-
-fn copy_tree(src: &Path, dst: &Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(dst)?;
-    for entry in std::fs::read_dir(src)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        if SKIP_DIRS
-            .iter()
-            .any(|skipped| name == std::ffi::OsStr::new(skipped))
-        {
-            continue;
-        }
-        let from = entry.path();
-        let to = dst.join(&name);
-        let file_type = entry.file_type()?;
-        if file_type.is_dir() {
-            copy_tree(&from, &to)?;
-        } else if file_type.is_file() {
-            std::fs::copy(&from, &to)?;
-        }
-    }
-    Ok(())
 }
 
 struct TempTree(PathBuf);
