@@ -1,0 +1,444 @@
+use std::collections::BTreeMap;
+use std::net::IpAddr;
+use std::path::{Path, PathBuf};
+
+use chrono::SecondsFormat;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+
+use crate::config::EngagementConfig;
+use crate::error::HarnessError;
+use crate::ledger::{AttemptResult, Ledger};
+use crate::scope::PolicyViolation;
+
+pub const SCHEMA_VERSION: &str = "feral.attestation.v1";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InputArtifact {
+    pub kind: String,
+    pub path_basename: String,
+    pub sha256: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct PolicyAudit {
+    pub expired: u64,
+    pub outside_testing_window: u64,
+    pub disallowed_class: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct VerdictSummary {
+    pub confirmed: u64,
+    pub likely: u64,
+    pub rejected: u64,
+    pub inconclusive: u64,
+    pub total_tokens: u64,
+    pub tokens_per_confirmed_finding: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProofDigest {
+    pub proof_id: String,
+    pub class: String,
+    pub target: String,
+    pub verdict: String,
+    pub evidence_sha256: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EngagementAttestation {
+    pub schema_version: String,
+    pub engagement_manifest_sha256: String,
+    pub input_artifacts: Vec<InputArtifact>,
+    pub policy_audit: PolicyAudit,
+    pub verdict_summary: VerdictSummary,
+    pub proof_digests: Vec<ProofDigest>,
+    pub attestation_sha256: String,
+}
+
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        out.push_str(&format!("{byte:02x}"));
+    }
+    out
+}
+
+fn canonical<T: Serialize>(value: &T) -> Result<String, HarnessError> {
+    let value = serde_json::to_value(value)
+        .map_err(|err| HarnessError::Config(format!("attestation canonical json: {err}")))?;
+    serde_json::to_string(&value)
+        .map_err(|err| HarnessError::Config(format!("attestation canonical json: {err}")))
+}
+
+pub fn engagement_manifest(config: &EngagementConfig) -> Result<Value, HarnessError> {
+    let authorization = config.scope.authorization().map_err(HarnessError::Config)?;
+    let targets: Vec<String> = config
+        .scope
+        .targets
+        .iter()
+        .map(|target| target.trim().to_string())
+        .collect();
+    let cidrs: Vec<String> = targets
+        .iter()
+        .filter(|target| is_cidr(target))
+        .cloned()
+        .collect();
+    let expires_at = authorization
+        .expires_at
+        .map(|value| value.to_rfc3339_opts(SecondsFormat::Secs, true));
+    let testing_window = authorization.testing_window.map(|(start, end)| {
+        json!({
+            "start_utc": format!("{:02}:{:02}", start / 60, start % 60),
+            "end_utc": format!("{:02}:{:02}", end / 60, end % 60),
+        })
+    });
+    let allowed_classes: Vec<&str> = authorization
+        .allowed_classes
+        .iter()
+        .map(|class| class.as_str())
+        .collect();
+    Ok(json!({
+        "targets": targets,
+        "cidrs": cidrs,
+        "expires_at": expires_at,
+        "testing_window": testing_window,
+        "allowed_classes": allowed_classes,
+    }))
+}
+
+fn is_cidr(value: &str) -> bool {
+    let Some((address, prefix)) = value.split_once('/') else {
+        return false;
+    };
+    address.parse::<IpAddr>().is_ok() && prefix.parse::<u8>().is_ok()
+}
+
+pub fn manifest_sha256(config: &EngagementConfig) -> Result<String, HarnessError> {
+    Ok(sha256_hex(
+        canonical(&engagement_manifest(config)?)?.as_bytes(),
+    ))
+}
+
+fn input_artifacts(config: &EngagementConfig) -> Result<Vec<InputArtifact>, HarnessError> {
+    let groups = [
+        ("openapi", &config.ingest.openapi),
+        ("har", &config.ingest.har),
+        ("graphql", &config.ingest.graphql),
+        ("sarif", &config.ingest.sarif),
+    ];
+    let mut artifacts = Vec::new();
+    for (kind, paths) in groups {
+        for path in paths {
+            artifacts.push(InputArtifact {
+                kind: kind.to_string(),
+                path_basename: path
+                    .file_name()
+                    .map(|name| name.to_string_lossy().to_string())
+                    .unwrap_or_else(|| "<unknown>".to_string()),
+                sha256: sha256_hex(&std::fs::read(path).map_err(|err| {
+                    HarnessError::Config(format!(
+                        "cannot read ingest artifact {}: {err}",
+                        path.display()
+                    ))
+                })?),
+            });
+        }
+    }
+    Ok(artifacts)
+}
+
+pub async fn generate(
+    config: &EngagementConfig,
+    ledger: &Ledger,
+) -> Result<EngagementAttestation, HarnessError> {
+    let entries = ledger.entries().await?;
+    let mut counts: BTreeMap<&'static str, u64> = BTreeMap::new();
+    for entry in &entries {
+        if entry.result.is_verdict() {
+            *counts.entry(entry.result.as_str()).or_insert(0) += 1;
+        }
+    }
+
+    let mut policy_audit = PolicyAudit::default();
+    for block in ledger.policy_blocks().await? {
+        match block.violation.as_str() {
+            value if value == PolicyViolation::Expired.as_str() => policy_audit.expired += 1,
+            value if value == PolicyViolation::OutsideTestingWindow.as_str() => {
+                policy_audit.outside_testing_window += 1
+            }
+            value if value == PolicyViolation::DisallowedClass.as_str() => {
+                policy_audit.disallowed_class += 1
+            }
+            _ => {}
+        }
+    }
+
+    let total_tokens = ledger.total_tokens().await?;
+    let confirmed = counts
+        .get(AttemptResult::Confirmed.as_str())
+        .copied()
+        .unwrap_or(0);
+    let verdict_summary = VerdictSummary {
+        confirmed,
+        likely: counts
+            .get(AttemptResult::Likely.as_str())
+            .copied()
+            .unwrap_or(0),
+        rejected: counts
+            .get(AttemptResult::Rejected.as_str())
+            .copied()
+            .unwrap_or(0),
+        inconclusive: counts
+            .get(AttemptResult::Inconclusive.as_str())
+            .copied()
+            .unwrap_or(0),
+        total_tokens,
+        tokens_per_confirmed_finding: crate::ledger::tokens_per_confirmed(
+            total_tokens,
+            confirmed as usize,
+        ),
+    };
+
+    let mut proof_digests = Vec::new();
+    for proof in ledger.proofs().await? {
+        let Some(finding) = ledger.entry(proof.ledger_id).await? else {
+            continue;
+        };
+        proof_digests.push(ProofDigest {
+            proof_id: proof.id.to_string(),
+            class: finding.hypothesis.as_str().to_string(),
+            target: finding.endpoint_or_target,
+            verdict: proof.outcome.as_str().to_string(),
+            evidence_sha256: sha256_hex(proof.evidence.as_bytes()),
+        });
+    }
+
+    let mut attestation = EngagementAttestation {
+        schema_version: SCHEMA_VERSION.to_string(),
+        engagement_manifest_sha256: manifest_sha256(config)?,
+        input_artifacts: input_artifacts(config)?,
+        policy_audit,
+        verdict_summary,
+        proof_digests,
+        attestation_sha256: String::new(),
+    };
+    attestation.attestation_sha256 = attestation.compute_sha256()?;
+    Ok(attestation)
+}
+
+impl EngagementAttestation {
+    pub fn compute_sha256(&self) -> Result<String, HarnessError> {
+        let payload = json!({
+            "schema_version": self.schema_version,
+            "engagement_manifest_sha256": self.engagement_manifest_sha256,
+            "input_artifacts": self.input_artifacts,
+            "policy_audit": self.policy_audit,
+            "verdict_summary": self.verdict_summary,
+            "proof_digests": self.proof_digests,
+        });
+        Ok(sha256_hex(canonical(&payload)?.as_bytes()))
+    }
+
+    pub fn verify(&self) -> bool {
+        self.compute_sha256()
+            .map(|digest| digest == self.attestation_sha256)
+            .unwrap_or(false)
+    }
+
+    pub fn load(path: &Path) -> Result<Self, HarnessError> {
+        let raw = std::fs::read_to_string(path).map_err(|err| {
+            HarnessError::Config(format!("cannot read {}: {err}", path.display()))
+        })?;
+        serde_json::from_str(&raw)
+            .map_err(|err| HarnessError::Config(format!("invalid {}: {err}", path.display())))
+    }
+
+    pub fn write(&self, path: impl AsRef<Path>) -> Result<(), HarnessError> {
+        let rendered = serde_json::to_string_pretty(self)
+            .map_err(|err| HarnessError::Config(format!("attestation json: {err}")))?;
+        std::fs::write(path, format!("{rendered}\n"))?;
+        Ok(())
+    }
+}
+
+pub fn default_output(state: &Path) -> PathBuf {
+    state.join("attestation.json")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ledger::{LedgerEntry, ProofRecord};
+    use crate::tool::VulnClass;
+    use uuid::Uuid;
+
+    struct Sandbox {
+        root: PathBuf,
+    }
+
+    impl Drop for Sandbox {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn sandbox() -> Sandbox {
+        let root = std::env::temp_dir().join(format!("feral-attest-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&root).expect("temp dir");
+        Sandbox { root }
+    }
+
+    fn config(root: &Path) -> EngagementConfig {
+        let sarif = root.join("findings.sarif");
+        std::fs::write(&sarif, "{\"runs\":[]}").expect("sarif");
+        let raw = format!(
+            r#"
+name = "attest-test"
+
+[scope]
+targets = ["http://127.0.0.1:3000", "10.20.0.0/16"]
+expires_at = "2030-01-01T00:00:00Z"
+allowed_classes = ["idor", "auth_bypass"]
+
+[scope.testing_window]
+start_utc = "09:00"
+end_utc = "17:00"
+
+[planner]
+backend = "mock"
+
+[tools]
+enabled = ["mock"]
+
+[ledger]
+path = "ledger.sqlite"
+
+[ingest]
+sarif = ["{}"]
+"#,
+            sarif.display()
+        );
+        let path = root.join("engagement.toml");
+        std::fs::write(&path, raw).expect("config");
+        EngagementConfig::load(&path).expect("load config")
+    }
+
+    #[tokio::test]
+    async fn generated_attestation_verifies_and_hides_raw_evidence() {
+        let sandbox = sandbox();
+        let config = config(&sandbox.root);
+        let ledger = Ledger::in_memory().await.expect("ledger");
+
+        let confirmed = LedgerEntry::new(
+            "http://127.0.0.1:3000/api/users/2",
+            VulnClass::Idor,
+            "cross-account read",
+            "agent-1",
+            AttemptResult::Confirmed,
+            120,
+        );
+        let rejected = LedgerEntry::new(
+            "http://127.0.0.1:3000/api/users/2",
+            VulnClass::Xss,
+            "stored payload",
+            "agent-1",
+            AttemptResult::Rejected,
+            80,
+        );
+        ledger.record(&confirmed).await.expect("record");
+        ledger.record(&rejected).await.expect("record");
+        let proof = ProofRecord::new(
+            confirmed.id,
+            AttemptResult::Confirmed,
+            Some("idor".to_string()),
+            "session=super-secret-cookie",
+            vec!["GET /api/users/2 as user 2".to_string()],
+        );
+        ledger.record_proof(&proof).await.expect("proof");
+        ledger
+            .record_policy_block(
+                PolicyViolation::DisallowedClass.as_str(),
+                "http://127.0.0.1:3000",
+            )
+            .await
+            .expect("policy block");
+
+        let attestation = generate(&config, &ledger).await.expect("attest");
+        assert_eq!(attestation.schema_version, SCHEMA_VERSION);
+        assert_eq!(attestation.attestation_sha256.len(), 64);
+        assert!(attestation.verify());
+        assert_eq!(attestation.verdict_summary.confirmed, 1);
+        assert_eq!(attestation.verdict_summary.rejected, 1);
+        assert_eq!(attestation.verdict_summary.total_tokens, 200);
+        assert_eq!(attestation.policy_audit.disallowed_class, 1);
+        assert_eq!(attestation.input_artifacts.len(), 1);
+        assert_eq!(
+            attestation.input_artifacts[0].path_basename,
+            "findings.sarif"
+        );
+        assert_eq!(attestation.input_artifacts[0].kind, "sarif");
+        assert_eq!(attestation.proof_digests.len(), 1);
+        assert_ne!(
+            attestation.proof_digests[0].evidence_sha256,
+            "session=super-secret-cookie"
+        );
+
+        let rendered = serde_json::to_string(&attestation).expect("json");
+        assert!(!rendered.contains("super-secret-cookie"));
+        assert!(!rendered.contains(&sandbox.root.to_string_lossy().to_string()));
+    }
+
+    #[tokio::test]
+    async fn verify_detects_modified_verdicts_and_scope() {
+        let sandbox = sandbox();
+        let config = config(&sandbox.root);
+        let ledger = Ledger::in_memory().await.expect("ledger");
+        let entry = LedgerEntry::new(
+            "http://127.0.0.1:3000/api/users/2",
+            VulnClass::Idor,
+            "cross-account read",
+            "agent-1",
+            AttemptResult::Confirmed,
+            10,
+        );
+        ledger.record(&entry).await.expect("record");
+        let attestation = generate(&config, &ledger).await.expect("attest");
+
+        let mut verdict = attestation.clone();
+        verdict.verdict_summary.rejected += 1;
+        assert!(!verdict.verify());
+
+        let mut scope = attestation.clone();
+        scope.engagement_manifest_sha256 = "0".repeat(64);
+        assert!(!scope.verify());
+
+        let mut artifact = attestation.clone();
+        artifact.input_artifacts[0].path_basename = "other.sarif".to_string();
+        assert!(!artifact.verify());
+
+        assert!(attestation.verify());
+    }
+
+    #[tokio::test]
+    async fn digest_is_stable_for_the_same_inputs() {
+        let sandbox = sandbox();
+        let config = config(&sandbox.root);
+        let ledger = Ledger::in_memory().await.expect("ledger");
+        let first = generate(&config, &ledger).await.expect("first");
+        let second = generate(&config, &ledger).await.expect("second");
+        assert_eq!(first.attestation_sha256, second.attestation_sha256);
+        assert_eq!(
+            manifest_sha256(&config).expect("manifest"),
+            first.engagement_manifest_sha256
+        );
+    }
+}
