@@ -487,9 +487,10 @@ mod tests {
 
     #[test]
     fn proof_text_never_echoes_a_long_credential_literal() {
-        let text = r#"apply `API_TOKEN = "sk_live_9f8b7c6d5e4f3a2b1c0d"` -> `os.environ`"#;
-        let redacted = redact_literals(text);
-        assert!(!redacted.contains("sk_live"));
+        let token = "k".repeat(24);
+        let text = format!("apply `API_TOKEN = \"{token}\"` -> `os.environ`");
+        let redacted = redact_literals(&text);
+        assert!(!redacted.contains(&token));
         assert!(redacted.contains("API_TOKEN = \"***\""));
         assert_eq!(redact_literals(r#"shell="true""#), r#"shell="true""#);
         assert_eq!(
