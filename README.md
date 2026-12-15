@@ -156,26 +156,17 @@ Full report and the raw differential capture:
 
 ### Measured Live Run
 
-A live local model can drive the same pipeline. Measured on 2026-12-11 with
-`llama3.2:3b` on Ollama against a local Juice Shop container
-(`benchmarks/juice-shop-live.yaml`, 2 planner calls, temperature 0):
+Live runs against local Docker targets. Only measured values are shown.
 
-| metric | value |
-|---|---|
-| discovered / probed / confirmed endpoints | 6 / 3 / 2 |
-| confirmed findings | 2 |
-| likely findings | 0 |
-| rejected candidates | 1 |
-| inconclusive verifications | 0 |
-| wall clock | 100 s |
-| total tokens (planner) | 2590 |
-| tokens per confirmed finding | 1295 |
+| benchmark | planner / provider | confirmed / rejected / inconclusive | wall clock | total tokens | tokens per confirmed | notes |
+|---|---|---|---|---|---|---|
+| Juice Shop | `llama3.2:3b` on Ollama (`openai_compatible`) | 2 / 1 / 0 | 100 s | 2590 | 1295 | Live LLM, 2 planner calls, temperature 0; both confirmations come from seeded lab cases because planner probes were `recon` / `info_disclosure`. [Report](benchmarks/reports/juice-shop-live.md) |
+| DVGA | mock planner (no LLM; 0 model tokens) | 0 / 6 / 0 (1 likely) | 20.2 s | 0 | n/a | 5 live GraphQL operations seeded and sent; DVGA exposes anonymous queries, so no authentication boundary could be confirmed. [Report](benchmarks/reports/dvga-live.md) |
+| OWASP crAPI | `llm` planner with `replay` provider (recorded cassette; no local model installed) | 3 / 4 / 0 | 6.0 s | 0 | 0 | Live two-role login captures tokens and injects `Authorization: Bearer` headers (`extract -> inject`); 5-state `MatrixSweep` ran at 0 tokens (1 rejected matrix row); 3 cross-account reads confirmed. [Report](benchmarks/reports/crapi-live.md) |
 
-Its planning hypotheses were `recon` / `info_disclosure` probes, which the
-`http` adapter cannot verify, so the two confirmations come from the seeded lab
-cases. Read this as a check of the live LLM wiring and the verifier, not as
-model-driven bug discovery. Full run:
-[`benchmarks/reports/juice-shop-live.md`](benchmarks/reports/juice-shop-live.md).
+DVGA and crAPI run receipts pass `feral attest --verify` and contain no local
+paths or JWTs: [`benchmarks/reports/dvga-attestation.json`](benchmarks/reports/dvga-attestation.json)
+and [`benchmarks/reports/crapi-attestation.json`](benchmarks/reports/crapi-attestation.json).
 
 ## engagement.toml: roles and request templates
 

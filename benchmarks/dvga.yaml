@@ -1,6 +1,9 @@
 name: dvga
 description: Damn Vulnerable GraphQL Application benchmark with seeded per-operation cases.
 image: dolevf/dvga:latest
+port: 5013
+env:
+  - WEB_HOST=0.0.0.0
 scope:
   - http://127.0.0.1:5013
 planner: mock
@@ -20,24 +23,53 @@ auth:
         - method: POST
           path: /graphql
           body:
-            query: "mutation { register(username: \"{email}\", password: \"{password}\") { token } }"
+            query: "mutation { createUser(userData: {username: \"{email}\", email: \"{email}\", password: \"{password}\"}) { user { id username } } }"
+          capture_name: email
+          capture_pointer: /data/createUser/user/username
+        - method: POST
+          path: /graphql
+          body:
+            query: "mutation { login(username: \"{email}\", password: \"{password}\") { accessToken refreshToken } }"
       capture:
         - name: token
-          pointer: /data/register/token
+          pointer: /data/login/accessToken
+    - name: user_b
+      email_template: "feral-b-{nonce}@example.test"
+      password: "Harness-Passw0rd!"
+      headers:
+        Authorization: "Bearer {token}"
+      login:
+        - method: POST
+          path: /graphql
+          body:
+            query: "mutation { createUser(userData: {username: \"{email}\", email: \"{email}\", password: \"{password}\"}) { user { id username } } }"
+          capture_name: email
+          capture_pointer: /data/createUser/user/username
+        - method: POST
+          path: /graphql
+          body:
+            query: "mutation { login(username: \"{email}\", password: \"{password}\") { accessToken refreshToken } }"
+      capture:
+        - name: token
+          pointer: /data/login/accessToken
 
-# One candidate per GraphQL operation; the fragment carries the operation name.
 candidates:
   - location: /graphql#users
     vuln_class: auth_bypass
-  - location: /graphql#user
+    query: "{ users { id username } }"
+  - location: /graphql#pastes
     vuln_class: idor
-  - location: /graphql#auditLog
+    query: "{ pastes { id title public ownerId } }"
+  - location: /graphql#audits
     vuln_class: auth_bypass
+    query: "{ audits { id gqloperation gqlquery } }"
   - location: /graphql#systemDiagnostics
     vuln_class: auth_bypass
+    query: '{ systemDiagnostics(username: "x", password: "y") }'
   - location: /graphql#paste
     vuln_class: idor
+    query: "{ paste(id: 1) { id title ownerId content } }"
 budget:
   max_tokens: 250000
   max_tool_invocations: 15
-ledger: state/benchmark-dvga.db
+ledger: benchmarks/.state/benchmark-dvga.db

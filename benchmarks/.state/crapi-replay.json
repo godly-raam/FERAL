@@ -1,0 +1,32 @@
+{
+  "responses": [
+    {
+      "tokens": 0,
+      "tool_input": {
+        "hypotheses": [
+          {
+            "target": "http://127.0.0.1:8888",
+            "vuln_class": "recon",
+            "technique": "replay: baseline probe for recorded run",
+            "priority": 0.5,
+            "rationale": "recorded cassette supplies one deterministic planning pass"
+          }
+        ]
+      }
+    },
+    {
+      "tokens": 0,
+      "tool_input": {
+        "hypotheses": [
+          {
+            "target": "http://127.0.0.1:8888",
+            "vuln_class": "recon",
+            "technique": "replay: baseline probe for recorded run",
+            "priority": 0.5,
+            "rationale": "recorded cassette supplies one deterministic planning pass"
+          }
+        ]
+      }
+    }
+  ]
+}

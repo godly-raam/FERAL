@@ -1,0 +1,70 @@
+{
+  "schema_version": "feral.attestation.v1",
+  "engagement_manifest_sha256": "e0ee1ae76f075dcbfa1a8b51996fee6467b53da95e24fba49288a603169cd9ca",
+  "input_artifacts": [],
+  "policy_audit": {
+    "expired": 0,
+    "outside_testing_window": 0,
+    "disallowed_class": 0
+  },
+  "verdict_summary": {
+    "confirmed": 3,
+    "likely": 0,
+    "rejected": 4,
+    "inconclusive": 0,
+    "total_tokens": 0,
+    "tokens_per_confirmed_finding": 0
+  },
+  "proof_digests": [
+    {
+      "proof_id": "6d25baf1-112b-4ef0-a43d-c26ad85cd1e1",
+      "class": "auth_bypass",
+      "target": "http://127.0.0.1:8888/",
+      "verdict": "rejected",
+      "evidence_sha256": "20b71b4ecdd60c028a2925f7f0d321be105bae9f100d067cd2b7d84069c07aa8"
+    },
+    {
+      "proof_id": "85ed5327-5185-4d43-9a7c-6fe47bf2ef95",
+      "class": "auth_bypass",
+      "target": "http://127.0.0.1:8888/community/api/v2/community/posts/recent",
+      "verdict": "confirmed",
+      "evidence_sha256": "a6703b75a57355b18ebf957527819a42e87295cef99a2c5f02865312287686c4"
+    },
+    {
+      "proof_id": "dd90879c-b875-48dd-90c0-d74045c56236",
+      "class": "auth_bypass",
+      "target": "http://127.0.0.1:8888/community/api/v2/community/posts/XpqZ5LNdzE8Z34NxCTmYiE",
+      "verdict": "confirmed",
+      "evidence_sha256": "5eaf05da37c74596e73f5f4f319c11aa561b71b2be06fc28316d825aec3e482c"
+    },
+    {
+      "proof_id": "9af22abe-c4e4-4ebb-a95e-06d6216b879f",
+      "class": "auth_bypass",
+      "target": "http://127.0.0.1:8888/workshop/api/mechanic/mechanic_report?report_id=6",
+      "verdict": "confirmed",
+      "evidence_sha256": "ebccd0b79cd4f5885ecc48504fb44a5a9d7286cd36261995ef05c7ffeeef159b"
+    },
+    {
+      "proof_id": "09cbf5c2-d41f-4693-95f6-08acc08944e8",
+      "class": "idor",
+      "target": "http://127.0.0.1:8888/workshop/api/shop/orders/1",
+      "verdict": "rejected",
+      "evidence_sha256": "3af0525dd4cfdb6889db5a6deec4858cd035bee4f441ff1363bd3278c90cecf3"
+    },
+    {
+      "proof_id": "dc194b54-2772-43a6-9ae2-115188d206e1",
+      "class": "auth_bypass",
+      "target": "http://127.0.0.1:8888/identity/api/v2/user/dashboard",
+      "verdict": "rejected",
+      "evidence_sha256": "fd0eb44dd8e3a7de8f4c8952973e6ace472061c7663788e720e3dcc1310dc3ed"
+    },
+    {
+      "proof_id": "0e8d0935-2332-4ecd-be35-8f6a18a4f0ce",
+      "class": "auth_bypass",
+      "target": "http://127.0.0.1:8888/workshop/api/shop/products",
+      "verdict": "rejected",
+      "evidence_sha256": "64f8da3014abd56cb32d749d0a69a41a691b2e1fd03a5febc3daee2d19892836"
+    }
+  ],
+  "attestation_sha256": "9f307b873417253e193ab8586bc9d9e87bed08a6ab09fb6df843b75fd938a63f"
+}

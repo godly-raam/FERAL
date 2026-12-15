@@ -1,0 +1,70 @@
+{
+  "schema_version": "feral.attestation.v1",
+  "engagement_manifest_sha256": "ae52ee25282f1e530058f116c840afca2aa9f4feaf47cee575176014ff0ea012",
+  "input_artifacts": [],
+  "policy_audit": {
+    "expired": 0,
+    "outside_testing_window": 0,
+    "disallowed_class": 0
+  },
+  "verdict_summary": {
+    "confirmed": 0,
+    "likely": 1,
+    "rejected": 6,
+    "inconclusive": 0,
+    "total_tokens": 0,
+    "tokens_per_confirmed_finding": null
+  },
+  "proof_digests": [
+    {
+      "proof_id": "f8b0febe-b913-42a4-bf05-f28912e39410",
+      "class": "auth_bypass",
+      "target": "http://127.0.0.1:5013/",
+      "verdict": "rejected",
+      "evidence_sha256": "20b71b4ecdd60c028a2925f7f0d321be105bae9f100d067cd2b7d84069c07aa8"
+    },
+    {
+      "proof_id": "04b22740-3235-40fd-8bf8-2e0ecc63f46a",
+      "class": "info_disclosure",
+      "target": "http://127.0.0.1:5013/graphql",
+      "verdict": "likely",
+      "evidence_sha256": "eaa126cc445c60c122d4a95f5849d586047b36eb48f82639353a5ede1f50cb6e"
+    },
+    {
+      "proof_id": "47f367c1-66a7-4e2d-ac15-6f813bd47ef7",
+      "class": "auth_bypass",
+      "target": "POST http://127.0.0.1:5013/graphql#users {\"query\":\"{ users { id username } }\"}",
+      "verdict": "rejected",
+      "evidence_sha256": "4632c7bc5e016a458b652672f0541367c37afb07da82d44afb453267177fb046"
+    },
+    {
+      "proof_id": "efc7dcc0-ecff-41cd-81cc-71529364c88e",
+      "class": "idor",
+      "target": "POST http://127.0.0.1:5013/graphql#pastes {\"query\":\"{ pastes { id title public ownerId } }\"}",
+      "verdict": "rejected",
+      "evidence_sha256": "4632c7bc5e016a458b652672f0541367c37afb07da82d44afb453267177fb046"
+    },
+    {
+      "proof_id": "10d90786-566d-4364-94fd-25088ba22d41",
+      "class": "auth_bypass",
+      "target": "POST http://127.0.0.1:5013/graphql#audits {\"query\":\"{ audits { id gqloperation gqlquery } }\"}",
+      "verdict": "rejected",
+      "evidence_sha256": "4632c7bc5e016a458b652672f0541367c37afb07da82d44afb453267177fb046"
+    },
+    {
+      "proof_id": "dee643f8-2ad0-4939-8985-13ede343e39f",
+      "class": "auth_bypass",
+      "target": "POST http://127.0.0.1:5013/graphql#systemDiagnostics {\"query\":\"{ systemDiagnostics(username: \\\"x\\\", password: \\\"y\\\") }\"}",
+      "verdict": "rejected",
+      "evidence_sha256": "4632c7bc5e016a458b652672f0541367c37afb07da82d44afb453267177fb046"
+    },
+    {
+      "proof_id": "65b85823-4e78-4afa-8e8a-fd11ba8c8ffb",
+      "class": "idor",
+      "target": "POST http://127.0.0.1:5013/graphql#paste {\"query\":\"{ paste(id: 1) { id title ownerId content } }\"}",
+      "verdict": "rejected",
+      "evidence_sha256": "4632c7bc5e016a458b652672f0541367c37afb07da82d44afb453267177fb046"
+    }
+  ],
+  "attestation_sha256": "eb2e8aade93f27037b10cbd2cbe4c7821a93ce3d4048fcd6c75770ac078dc8b5"
+}
