@@ -1,5 +1,7 @@
 use std::path::Path;
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 
 use axum::extract::State;
 use axum::routing::post;
@@ -126,6 +128,96 @@ async fn stub_llm_with(primary: &str, secondary: &str) -> String {
 
 async fn stub_llm() -> String {
     stub_llm_with(PATCH, PATCH).await
+}
+
+async fn stub_llm_fixed(diff: &'static str) -> (String, Arc<AtomicUsize>) {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let state = (diff, Arc::clone(&hits));
+    let router = Router::new()
+        .route("/chat/completions", post(counting_completions))
+        .route("/v1/chat/completions", post(counting_completions))
+        .with_state(state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+    (addr.to_string(), hits)
+}
+
+async fn counting_completions(
+    State((diff, hits)): State<(&'static str, Arc<AtomicUsize>)>,
+    Json(body): Json<Value>,
+) -> Json<Value> {
+    let _ = body;
+    hits.fetch_add(1, Ordering::SeqCst);
+    let arguments = serde_json::to_string(&json!({ "diff": diff })).unwrap();
+    Json(json!({
+        "choices": [{
+            "message": {
+                "tool_calls": [{
+                    "function": { "name": "submit_patch", "arguments": arguments }
+                }]
+            }
+        }],
+        "usage": { "total_tokens": 12 }
+    }))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fix_cross_provider_uses_secondary_api_base_and_key_env() {
+    let Some(python) = python() else {
+        eprintln!("skipping fix cross-provider test: python is not available");
+        return;
+    };
+    let root = std::env::temp_dir().join(format!("feral-fix-cross-{}", uuid::Uuid::new_v4()));
+    let repo = root.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    fixture(&repo, python);
+    let port = free_port();
+    let pidfile = root.join("server.pid");
+    start(&repo, port, &pidfile);
+    let (primary, primary_hits) = stub_llm_fixed(BROKEN_PATCH).await;
+    let (secondary, secondary_hits) = stub_llm_fixed(PATCH).await;
+    let ledger_path = root.join("ledger.sqlite");
+    let proof = seed_proof(&ledger_path, port).await;
+    let config_path = root.join("engagement.toml");
+    std::fs::write(&config_path, config_toml(port, &primary, &ledger_path)).unwrap();
+    let patch_path = root.join("cross.patch");
+    let rebuild = format!("sh restart.sh {port} {}", pidfile.display());
+    let secondary_base = format!("http://{secondary}/v1");
+    let output = Command::new(env!("CARGO_BIN_EXE_harness"))
+        .env("FERAL_SECONDARY_TEST_KEY", "dummy-local-key")
+        .args(["fix", "--config"])
+        .arg(&config_path)
+        .arg("--repo")
+        .arg(&repo)
+        .arg("--proof")
+        .arg(proof.id.to_string())
+        .arg("--rebuild-cmd")
+        .arg(&rebuild)
+        .arg("--secondary-provider")
+        .arg("ollama")
+        .arg("--secondary-model")
+        .arg("stub")
+        .arg("--secondary-api-base")
+        .arg(&secondary_base)
+        .arg("--secondary-api-key-env")
+        .arg("FERAL_SECONDARY_TEST_KEY")
+        .arg("--out")
+        .arg(&patch_path)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+    assert!(output.status.success(), "fix failed\n{stdout}\n{stderr}");
+    assert!(stdout.contains("selected: secondary"), "{stdout}");
+    assert_eq!(primary_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(secondary_hits.load(Ordering::SeqCst), 1);
+    let patch = std::fs::read_to_string(&patch_path).expect("selected patch");
+    assert_eq!(patch.trim_end(), PATCH.trim_end());
+    stop(&pidfile);
+    let _ = std::fs::remove_dir_all(&root);
 }
 
 fn python() -> Option<&'static str> {

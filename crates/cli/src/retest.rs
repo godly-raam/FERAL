@@ -43,7 +43,8 @@ pub(crate) async fn run(
     let scope = Scope::new(config.scope.targets.clone())
         .with_exclude(config.scope.exclude.clone())
         .with_rate_limit(config.scope.max_requests_per_sec)
-        .with_authorization(config.scope.authorization().map_err(HarnessError::Config)?);
+        .with_authorization(config.scope.authorization().map_err(HarnessError::Config)?)
+        .with_destructive(config.scope.allow_destructive);
     if let Some(violation) = scope.time_violation(chrono::Utc::now()) {
         return Err(HarnessError::Config(format!(
             "engagement authorization policy: {violation}"

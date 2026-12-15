@@ -1044,7 +1044,7 @@ async fn run_hypothesis(
             .await;
         return TaskOutcome::Error { invoked: false };
     }
-    if let Err(err) = scope::guard_method(&hypothesis.method) {
+    if let Err(err) = env.scope.check_method(&hypothesis.method) {
         tracing::warn!(
             target = %hypothesis.target,
             method = %hypothesis.method,

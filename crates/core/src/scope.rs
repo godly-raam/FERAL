@@ -121,6 +121,7 @@ pub struct Scope {
     pub exclude: Vec<String>,
     pub max_requests_per_sec: Option<u32>,
     pub authorization: Authorization,
+    pub allow_destructive: bool,
 }
 
 impl Scope {
@@ -130,6 +131,7 @@ impl Scope {
             exclude: Vec::new(),
             max_requests_per_sec: None,
             authorization: Authorization::default(),
+            allow_destructive: false,
         }
     }
 
@@ -146,6 +148,19 @@ impl Scope {
     pub fn with_authorization(mut self, authorization: Authorization) -> Self {
         self.authorization = authorization;
         self
+    }
+
+    pub fn with_destructive(mut self, allow: bool) -> Self {
+        self.allow_destructive = allow;
+        self
+    }
+
+    pub fn allows_destructive(&self) -> bool {
+        self.allow_destructive
+    }
+
+    pub fn check_method(&self, method: &str) -> Result<(), ToolError> {
+        Policy::for_scope(self).check_method(method)
     }
 
     pub fn time_violation(&self, now: DateTime<Utc>) -> Option<PolicyViolation> {
@@ -427,7 +442,7 @@ impl Policy {
         Self {
             allowed_targets: scope.targets.clone(),
             exclude: scope.exclude.clone(),
-            allow_destructive_methods: false,
+            allow_destructive_methods: scope.allows_destructive(),
             max_requests_per_second: scope.max_requests_per_sec.map(f64::from).or(Some(5.0)),
         }
     }
@@ -782,6 +797,18 @@ mod tests {
         assert!(policy.check_method("DELETE").is_ok());
         assert!(policy.allows_target("http://127.0.0.1:3000"));
         assert!(!policy.allows_target("http://127.0.0.1:4000"));
+    }
+
+    #[test]
+    fn scope_allow_destructive_defaults_false_and_opts_in() {
+        let scope = Scope::new(vec!["http://127.0.0.1:3000".to_string()]);
+        assert!(!scope.allows_destructive());
+        assert!(scope.check_method("DELETE").is_err());
+        assert!(scope.check_method("GET").is_ok());
+        let granted = scope.with_destructive(true);
+        assert!(granted.allows_destructive());
+        assert!(granted.check_method("DELETE").is_ok());
+        assert!(Policy::for_scope(&granted).allow_destructive_methods);
     }
 
     #[test]

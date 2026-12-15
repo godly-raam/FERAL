@@ -72,6 +72,7 @@ impl Sandbox {
 
         let config = ContainerCreateBody {
             image: Some(self.image.clone()),
+            env: (!self.hardening.env.is_empty()).then(|| self.hardening.env.clone()),
             host_config: Some(HostConfig {
                 port_bindings: Some(bindings),
                 auto_remove: Some(true),

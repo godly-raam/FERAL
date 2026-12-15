@@ -170,6 +170,10 @@ enum Command {
         secondary_provider: Option<String>,
         #[arg(long = "secondary-model")]
         secondary_model: Option<String>,
+        #[arg(long = "secondary-api-base")]
+        secondary_api_base: Option<String>,
+        #[arg(long = "secondary-api-key-env")]
+        secondary_api_key_env: Option<String>,
         #[arg(long = "test-cmd")]
         test_cmd: Option<String>,
     },
@@ -345,12 +349,16 @@ async fn run(cli: Cli) -> Result<(), HarnessError> {
             rebuild_cmd,
             secondary_provider,
             secondary_model,
+            secondary_api_base,
+            secondary_api_key_env,
             test_cmd,
         } => {
             let secondary = build_secondary_provider(
                 &config,
                 secondary_provider.as_deref(),
                 secondary_model.as_deref(),
+                secondary_api_base.as_deref(),
+                secondary_api_key_env.as_deref(),
             )?;
             fix::run(
                 &config,
@@ -833,7 +841,8 @@ pub(crate) async fn run_engagement(
     let scope = Scope::new(config.scope.targets.clone())
         .with_exclude(config.scope.exclude.clone())
         .with_rate_limit(config.scope.max_requests_per_sec)
-        .with_authorization(config.scope.authorization().map_err(HarnessError::Config)?);
+        .with_authorization(config.scope.authorization().map_err(HarnessError::Config)?)
+        .with_destructive(config.scope.allow_destructive);
     let summary = orchestrator
         .run(planner, &scope, &config.tools.enabled)
         .await?;
@@ -992,7 +1001,8 @@ pub(crate) async fn verify_config(config: &EngagementConfig) -> Result<VerifySta
     let ledger = Ledger::open(&config.ledger.path).await?;
     let policy = Scope::new(config.scope.targets.clone())
         .with_exclude(config.scope.exclude.clone())
-        .with_authorization(config.scope.authorization().map_err(HarnessError::Config)?);
+        .with_authorization(config.scope.authorization().map_err(HarnessError::Config)?)
+        .with_destructive(config.scope.allow_destructive);
     if let Some(violation) = policy.time_violation(chrono::Utc::now()) {
         return Err(HarnessError::Config(format!(
             "engagement authorization policy: {violation}"
@@ -1553,25 +1563,39 @@ fn build_secondary_provider(
     config_path: &Path,
     provider: Option<&str>,
     model: Option<&str>,
+    api_base: Option<&str>,
+    api_key_env: Option<&str>,
 ) -> Result<Option<Arc<dyn LlmProvider>>, HarnessError> {
-    if provider.is_none() && model.is_none() {
+    if provider.is_none() && model.is_none() && api_base.is_none() && api_key_env.is_none() {
         return Ok(None);
     }
     let mut config = EngagementConfig::load(config_path)?;
     if let Some(provider) = provider {
         config.planner.provider = match provider.trim().to_ascii_lowercase().as_str() {
             "anthropic" => ProviderKind::Anthropic,
-            "openai_compatible" | "openai-compatible" => ProviderKind::OpenaiCompatible,
+            "openai_compatible" | "openai-compatible" | "ollama" => {
+                ProviderKind::OpenaiCompatible
+            }
             "replay" => ProviderKind::Replay,
             other => {
                 return Err(HarnessError::Config(format!(
-                    "unknown secondary provider '{other}' (anthropic, openai_compatible, replay)"
+                    "unknown secondary provider '{other}' (anthropic, openai_compatible, ollama, replay)"
                 )))
             }
         };
     }
     if let Some(model) = model {
         config.planner.model = Some(model.to_string());
+    }
+    if let Some(base) = api_base {
+        config.planner.base_url = Some(base.to_string());
+    }
+    if let Some(env_var) = api_key_env {
+        config.planner.api_key_env = Some(env_var.to_string());
+    } else if provider.is_some_and(|name| name.trim().eq_ignore_ascii_case("ollama"))
+        && api_key_env.is_none()
+    {
+        config.planner.api_key_env = Some(String::new());
     }
     Ok(Some(build_provider(&config)?))
 }

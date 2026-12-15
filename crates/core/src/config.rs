@@ -40,6 +40,8 @@ pub struct ScopeConfig {
     pub expires_at: Option<String>,
     pub testing_window: Option<TestingWindow>,
     pub allowed_classes: Vec<String>,
+    #[serde(default)]
+    pub allow_destructive: bool,
 }
 
 impl ScopeConfig {
@@ -278,6 +280,7 @@ pub struct SandboxConfig {
     pub no_new_privileges: bool,
     pub network: Option<String>,
     pub tmpfs_mb: u64,
+    pub env: Vec<String>,
 }
 
 impl Default for SandboxConfig {
@@ -290,6 +293,7 @@ impl Default for SandboxConfig {
             no_new_privileges: true,
             network: None,
             tmpfs_mb: 64,
+            env: Vec::new(),
         }
     }
 }
