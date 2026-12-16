@@ -217,5 +217,24 @@ pointer = "/authentication/umail"
 # args = ["-y", "@caido/mcp-server"]
 # tool = "scan"
 
+[[tools.custom]]
+# Any local CLI tool can be plugged in without Rust code. The binary must be
+# allowed by [system_clearance]; {{target}} is substituted with the in-scope
+# target URL and every URL/host argument is checked through scope::guard_in.
+# name = "httpx-probe"
+# binary = "httpx"
+# args = ["-u", "{{target}}", "-json", "-silent"]
+# parser = "jsonl_url"          # jsonl_url | line_url | regex:<PATTERN>
+# default_class = "auth_bypass"
+
+[system_clearance]
+# Host/device execution is off by default. Levels: none | allowlist |
+# interactive | full_device. Even allowlist/full_device commands cannot reach
+# out-of-scope hosts, and expire with scope.expires_at / testing_window.
+level = "none"
+# allowed_binaries = ["httpx", "ffuf", "katana", "python3", "curl"]
+# working_dir = "/tmp/feral-device-work"
+max_runtime_secs = 60
+
 [ledger]
 path = "state/juice-shop-local.db"
