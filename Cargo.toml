@@ -21,6 +21,18 @@ edition = "2021"
 rust-version = "1.89"
 license = "Apache-2.0"
 
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+[profile.test]
+debug = "line-tables-only"
+
+[profile.test.package."*"]
+debug = false
+
 [workspace.dependencies]
 aes = "0.8"
 async-trait = "0.1"
