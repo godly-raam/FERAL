@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::error::HarnessError;
@@ -24,6 +25,14 @@ const MAX_TOKENS: u32 = 2048;
 const MAX_SURFACE_CHARS: usize = 3000;
 const MAX_SKILL_CHARS: usize = 2500;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum Creativity {
+    #[default]
+    Balanced,
+    Creative,
+}
+
 #[derive(Debug, Clone)]
 pub struct LlmRequest {
     pub system: String,
@@ -32,6 +41,7 @@ pub struct LlmRequest {
     pub tool_description: String,
     pub tool_schema: Value,
     pub max_tokens: u32,
+    pub temperature: Option<f32>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -100,6 +110,7 @@ impl LlmProvider for AnthropicProvider {
             "max_tokens": request.max_tokens,
             "system": request.system,
             "messages": [{ "role": "user", "content": request.user }],
+            "temperature": request.temperature.unwrap_or(0.0),
             "tools": [{
                 "name": request.tool_name,
                 "description": request.tool_description,
@@ -236,7 +247,7 @@ impl LlmProvider for OpenAiCompatibleProvider {
         let body = json!({
             "model": self.model,
             "max_tokens": request.max_tokens,
-            "temperature": 0,
+            "temperature": request.temperature.unwrap_or(0.0),
             "messages": [
                 { "role": "system", "content": request.system },
                 { "role": "user", "content": request.user }
@@ -498,7 +509,7 @@ impl LlmProvider for ReplayProvider {
     }
 }
 
-fn system_prompt(max_hypotheses: usize, skills: &str) -> String {
+fn system_prompt(max_hypotheses: usize, skills: &str, creativity: Creativity) -> String {
     let mut prompt = format!(
         "You are the planning stage of an authorized security verification harness. \
 Decompose the engagement's current attack surface into a small, ranked set of concrete, testable hypotheses.\n\n\
@@ -514,6 +525,11 @@ Always answer with the tool call, never with prose. "
     prompt.push_str(
         "Scope allowlists, request rate limits and destructive-method blocks are enforced by deterministic policy in the harness; do not add your own caveats.",
     );
+    if creativity == Creativity::Creative {
+        prompt.push_str(
+            "\n\nCreative mode: explore divergent hypotheses. Propose multi-step setup chains (step 1 extract -> step 2 inject using {{name}}), parameter-pollution and ID-swapping variants, and probes of shadow routes or endpoints that rejected candidates did not cover. Use the recent negative-control feedback to pivot away from dead ends. Setup steps must stay inside the engagement scope and strict JSON schema; Rust differential verifiers remain the truth gate.",
+        );
+    }
     if !skills.trim().is_empty() {
         prompt.push_str(
             "\n\nMatched methodology playbooks (only the ones relevant to the observed \
@@ -569,6 +585,21 @@ fn hypothesis_schema(max_hypotheses: usize) -> Value {
                         "rationale": {
                             "type": "string",
                             "description": "Why this test is worth running first."
+                        },
+                        "setup": {
+                            "type": "object",
+                            "description": "Optional creative 2-step setup: step 1 extracts values for step 2 inject.",
+                            "properties": {
+                                "role": { "type": "string" },
+                                "method": { "type": "string" },
+                                "location": { "type": "string" },
+                                "body": { "type": "string" },
+                                "extract": {
+                                    "type": "object",
+                                    "additionalProperties": { "type": "string" }
+                                }
+                            },
+                            "required": ["role", "location"]
                         }
                     },
                     "required": ["target", "vuln_class", "technique", "priority", "rationale"]
@@ -584,6 +615,7 @@ fn build_request(
     scope: &Scope,
     surface: &AttackSurface,
     skills: &str,
+    creativity: Creativity,
 ) -> LlmRequest {
     let targets = scope.targets.join("\n- ");
     let state = if surface.is_empty() {
@@ -597,13 +629,18 @@ Produce at most {max_hypotheses} ranked hypotheses."
     );
 
     LlmRequest {
-        system: system_prompt(max_hypotheses, skills),
+        system: system_prompt(max_hypotheses, skills, creativity),
         user,
         tool_name: TOOL_NAME.to_string(),
         tool_description: "Submit the engagement's ranked security hypotheses. Call exactly once."
             .to_string(),
         tool_schema: hypothesis_schema(max_hypotheses),
         max_tokens: MAX_TOKENS,
+        temperature: Some(if creativity == Creativity::Creative {
+            0.7
+        } else {
+            0.0
+        }),
     }
 }
 
@@ -670,7 +707,8 @@ fn parse_hypotheses(input: &Value, max_hypotheses: usize) -> Result<Vec<Hypothes
                 item.get("location")
                     .and_then(Value::as_str)
                     .unwrap_or(target),
-            ),
+            )
+            .with_setup(crate::chain::parse_setup(item.get("setup"))),
         );
     }
 
@@ -700,6 +738,7 @@ fn retain_in_scope(hypotheses: Vec<Hypothesis>, scope: &Scope) -> Vec<Hypothesis
 pub struct LlmPlanner {
     provider: std::sync::Arc<dyn LlmProvider>,
     max_hypotheses: usize,
+    creativity: Creativity,
 }
 
 impl LlmPlanner {
@@ -707,7 +746,13 @@ impl LlmPlanner {
         Self {
             provider,
             max_hypotheses: max_hypotheses.max(1),
+            creativity: Creativity::Balanced,
         }
+    }
+
+    pub fn with_creativity(mut self, creativity: Creativity) -> Self {
+        self.creativity = creativity;
+        self
     }
 
     pub fn provider_name(&self) -> &str {
@@ -722,7 +767,13 @@ impl LlmPlanner {
     ) -> Result<Vec<Hypothesis>, HarnessError> {
         let signals = surface.signals();
         let skill_context = skills.prompt_context(&signals, MAX_SKILL_CHARS);
-        let request = build_request(self.max_hypotheses, scope, surface, &skill_context);
+        let request = build_request(
+            self.max_hypotheses,
+            scope,
+            surface,
+            &skill_context,
+            self.creativity,
+        );
 
         let completion = self.provider.complete(request).await?;
         let Some(input) = completion.tool_input else {
@@ -784,7 +835,7 @@ mod tests {
             technology: Some("express".to_string()),
             source: "crawler".to_string(),
         });
-        let request = build_request(5, &scope(), &surface, "[skill: idor]");
+        let request = build_request(5, &scope(), &surface, "[skill: idor]", Creativity::Balanced);
 
         assert_eq!(request.tool_name, TOOL_NAME);
         assert_eq!(

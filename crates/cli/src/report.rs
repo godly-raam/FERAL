@@ -609,12 +609,14 @@ mod tests {
             tools: harness_core::config::ToolsConfig {
                 enabled: vec!["mock".to_string()],
                 discovery_role: None,
+                custom: Vec::new(),
             },
             budget: harness_core::config::BudgetConfig::default(),
             skills: harness_core::config::SkillsConfig::default(),
             verify: harness_core::config::VerifyConfig::default(),
             ingest: harness_core::config::IngestConfig::default(),
             mcp: harness_core::config::McpConfig::default(),
+            system_clearance: Default::default(),
             ledger: harness_core::config::LedgerConfig {
                 path: "ledger.db".into(),
             },

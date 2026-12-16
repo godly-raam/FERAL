@@ -10,6 +10,7 @@ description = "Axum control plane and live ledger dashboard"
 axum.workspace = true
 harness-core = { path = "../core" }
 serde_json.workspace = true
+sha2.workspace = true
 tokio.workspace = true
 tokio-stream.workspace = true
 

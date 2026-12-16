@@ -4,7 +4,9 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 use serde_json::Value;
 
+use crate::clearance::SystemClearanceConfig;
 use crate::error::HarnessError;
+use crate::planner::Creativity;
 use crate::scope;
 
 pub const LLM_KEY_ENV: &str = "HARNESS_LLM_API_KEY";
@@ -28,6 +30,8 @@ pub struct EngagementConfig {
     pub ingest: IngestConfig,
     #[serde(default)]
     pub mcp: McpConfig,
+    #[serde(default)]
+    pub system_clearance: SystemClearanceConfig,
     pub ledger: LedgerConfig,
 }
 
@@ -89,6 +93,7 @@ pub struct PlannerConfig {
     pub base_url: Option<String>,
     pub api_key_env: Option<String>,
     pub replay_file: Option<PathBuf>,
+    pub creativity: Creativity,
 }
 
 impl Default for PlannerConfig {
@@ -101,6 +106,7 @@ impl Default for PlannerConfig {
             base_url: None,
             api_key_env: Some(LLM_KEY_ENV.to_string()),
             replay_file: None,
+            creativity: Creativity::Balanced,
         }
     }
 }
@@ -163,6 +169,7 @@ pub struct VerifyConfig {
     pub auth: AuthConfig,
     pub sandbox: SandboxConfig,
     pub oast: OastConfig,
+    pub direct_base: Option<String>,
 }
 
 impl Default for VerifyConfig {
@@ -176,6 +183,7 @@ impl Default for VerifyConfig {
             auth: AuthConfig::default(),
             sandbox: SandboxConfig::default(),
             oast: OastConfig::default(),
+            direct_base: None,
         }
     }
 }
@@ -329,6 +337,30 @@ pub struct ToolsConfig {
     pub enabled: Vec<String>,
     #[serde(default)]
     pub discovery_role: Option<String>,
+    #[serde(default)]
+    pub custom: Vec<CustomToolConfig>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct CustomToolConfig {
+    pub name: String,
+    pub binary: String,
+    pub args: Vec<String>,
+    pub parser: String,
+    pub default_class: String,
+}
+
+impl Default for CustomToolConfig {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            binary: String::new(),
+            args: Vec::new(),
+            parser: "line_url".to_string(),
+            default_class: "auth_bypass".to_string(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -342,8 +374,15 @@ impl EngagementConfig {
         let raw = std::fs::read_to_string(path).map_err(|err| {
             HarnessError::Config(format!("cannot read {}: {err}", path.display()))
         })?;
-        let config: Self = toml::from_str(&raw)
+        let mut config: Self = toml::from_str(&raw)
             .map_err(|err| HarnessError::Config(format!("invalid {}: {err}", path.display())))?;
+        for custom in &config.tools.custom {
+            if !custom.name.trim().is_empty()
+                && !config.tools.enabled.iter().any(|name| name == &custom.name)
+            {
+                config.tools.enabled.push(custom.name.clone());
+            }
+        }
         config.validate()?;
         Ok(config)
     }
@@ -416,6 +455,13 @@ impl EngagementConfig {
         }
         if self.verify.image.trim().is_empty() {
             return Err(HarnessError::Config("verify.image is empty".to_string()));
+        }
+        if let Some(base) = &self.verify.direct_base {
+            if !base.starts_with("http://") && !base.starts_with("https://") {
+                return Err(HarnessError::Config(
+                    "verify.direct_base must be an http(s) URL".to_string(),
+                ));
+            }
         }
         if self.verify.port == 0 {
             return Err(HarnessError::Config(
@@ -564,6 +610,54 @@ impl EngagementConfig {
             return Err(HarnessError::Config(
                 "verify.sandbox.memory_mb must be at least 1".to_string(),
             ));
+        }
+        if self.system_clearance.max_runtime_secs == 0 {
+            return Err(HarnessError::Config(
+                "system_clearance.max_runtime_secs must be at least 1".to_string(),
+            ));
+        }
+        for binary in &self.system_clearance.allowed_binaries {
+            if binary.trim().is_empty() {
+                return Err(HarnessError::Config(
+                    "system_clearance.allowed_binaries contains an empty entry".to_string(),
+                ));
+            }
+        }
+        for custom in &self.tools.custom {
+            if custom.name.trim().is_empty() {
+                return Err(HarnessError::Config(
+                    "tools.custom[].name is empty".to_string(),
+                ));
+            }
+            if custom.binary.trim().is_empty() {
+                return Err(HarnessError::Config(format!(
+                    "custom tool '{}' has an empty binary",
+                    custom.name
+                )));
+            }
+            if custom.parser != "jsonl_url" && custom.parser != "line_url" {
+                let Some(pattern) = custom.parser.strip_prefix("regex:") else {
+                    return Err(HarnessError::Config(format!(
+                        "custom tool '{}' has unknown parser '{}'",
+                        custom.name, custom.parser
+                    )));
+                };
+                regex::Regex::new(pattern).map_err(|err| {
+                    HarnessError::Config(format!(
+                        "custom tool '{}' parser regex is invalid: {err}",
+                        custom.name
+                    ))
+                })?;
+            }
+            custom
+                .default_class
+                .parse::<crate::tool::VulnClass>()
+                .map_err(|_| {
+                    HarnessError::Config(format!(
+                        "custom tool '{}' has unknown default_class '{}'",
+                        custom.name, custom.default_class
+                    ))
+                })?;
         }
         if self.ledger.path.as_os_str().is_empty() {
             return Err(HarnessError::Config("ledger.path is empty".to_string()));

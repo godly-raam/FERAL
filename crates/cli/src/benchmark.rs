@@ -23,6 +23,14 @@ pub struct BenchmarkSpec {
     pub description: Option<String>,
     #[serde(default)]
     pub image: Option<String>,
+    #[serde(default)]
+    pub port: Option<u16>,
+    #[serde(default)]
+    pub env: Vec<String>,
+    #[serde(default)]
+    pub network: Option<String>,
+    #[serde(default = "default_hardening")]
+    pub hardening: bool,
     pub scope: Vec<String>,
     #[serde(default = "default_planner")]
     pub planner: String,
@@ -64,6 +72,8 @@ pub enum BenchmarkCandidate {
         location: String,
         #[serde(default = "default_vuln_class")]
         vuln_class: String,
+        #[serde(default)]
+        query: Option<String>,
     },
 }
 
@@ -72,6 +82,13 @@ impl BenchmarkCandidate {
         match self {
             BenchmarkCandidate::Simple(location) => location,
             BenchmarkCandidate::Detailed { location, .. } => location,
+        }
+    }
+
+    fn query(&self) -> Option<&str> {
+        match self {
+            BenchmarkCandidate::Simple(_) => None,
+            BenchmarkCandidate::Detailed { query, .. } => query.as_deref(),
         }
     }
 
@@ -98,6 +115,10 @@ fn default_planner() -> String {
 
 fn default_max_hypotheses() -> usize {
     5
+}
+
+fn default_hardening() -> bool {
+    true
 }
 
 fn default_ledger() -> PathBuf {
@@ -134,6 +155,15 @@ impl BenchmarkSpec {
             verify.image = image.clone();
         }
         verify.auth = self.auth.clone();
+        if let Some(port) = self.port {
+            verify.port = port;
+        }
+        verify.sandbox.env = self.env.clone();
+        verify.sandbox.network = self.network.clone();
+        if !self.hardening {
+            verify.sandbox.cap_drop_all = false;
+            verify.sandbox.no_new_privileges = false;
+        }
 
         let config = EngagementConfig {
             name: self.name.clone(),
@@ -149,6 +179,7 @@ impl BenchmarkSpec {
                 base_url: self.base_url.clone(),
                 api_key_env: self.api_key_env.clone(),
                 replay_file: self.replay_file.clone(),
+                creativity: Default::default(),
             },
             agents: AgentsConfig {
                 max_concurrency: self.max_concurrency.unwrap_or(8),
@@ -162,6 +193,7 @@ impl BenchmarkSpec {
                     self.tools.clone()
                 },
                 discovery_role: None,
+                custom: Vec::new(),
             },
             budget: BudgetConfig {
                 max_tokens: self.budget.max_tokens,
@@ -174,6 +206,7 @@ impl BenchmarkSpec {
             verify,
             ingest: IngestConfig::default(),
             mcp: McpConfig::default(),
+            system_clearance: Default::default(),
             ledger: LedgerConfig {
                 path: self.ledger.clone(),
             },
@@ -202,6 +235,22 @@ pub struct Scorecard {
 }
 
 fn route_key(location: &str) -> String {
+    let location = location.trim();
+    let location = match location.split_once(char::is_whitespace) {
+        Some((head, tail))
+            if matches!(
+                head.to_ascii_uppercase().as_str(),
+                "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD" | "OPTIONS"
+            ) =>
+        {
+            tail.trim()
+        }
+        _ => location,
+    };
+    let location = location
+        .find(" {")
+        .map(|index| &location[..index])
+        .unwrap_or(location);
     let path = match location.find("://") {
         Some(index) => {
             let rest = &location[index + 3..];
@@ -370,7 +419,8 @@ pub async fn run(
 
     let started = Instant::now();
     let planner = crate::build_planner(&config)?;
-    let (summary, _) = crate::run_engagement(&config, planner.as_ref()).await?;
+    let (summary, _) =
+        crate::run_engagement(&config, planner.as_ref(), crate::project::Workflow::Full).await?;
     summary.report(&config.name, summary.attempted as i64);
 
     let ledger = Ledger::open(&config.ledger.path).await?;
@@ -386,6 +436,10 @@ pub async fn run(
                 base.trim_end_matches('/'),
                 ensure_leading_slash(location)
             )
+        };
+        let target = match candidate.query() {
+            Some(query) => format!("POST {target} {}", serde_json::json!({ "query": query })),
+            None => target,
         };
         ledger
             .record(&LedgerEntry::new(
@@ -565,8 +619,8 @@ mod tests {
         let card = card_for(
             "dvga.yaml",
             &[
-                ("/graphql#user", "idor", AttemptResult::Confirmed),
-                ("/graphql#auditLog", "auth_bypass", AttemptResult::Confirmed),
+                ("/graphql#paste", "idor", AttemptResult::Confirmed),
+                ("/graphql#audits", "auth_bypass", AttemptResult::Confirmed),
                 (
                     "/graphql#systemDiagnostics",
                     "auth_bypass",
@@ -593,5 +647,34 @@ mod tests {
         assert_eq!(card.precision_pct, 0.0);
         assert_eq!(card.recall_pct, 0.0);
         assert_eq!(card.tokens_per_confirmed_finding, None);
+    }
+
+    #[tokio::test]
+    async fn all_benchmark_manifests_parse_and_build_config() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../benchmarks");
+        let mut count = 0;
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().and_then(|ext| ext.to_str()) != Some("yaml") {
+                continue;
+            }
+            let raw = std::fs::read_to_string(&path).unwrap();
+            let spec: BenchmarkSpec = serde_yaml::from_str(&raw)
+                .unwrap_or_else(|err| panic!("{}: {err}", path.display()));
+            spec.to_config().unwrap();
+            count += 1;
+        }
+        assert!(count >= 5);
+        let dvga = load("dvga.yaml");
+        assert_eq!(dvga.port, Some(5013));
+        assert_eq!(dvga.env, vec!["WEB_HOST=0.0.0.0".to_string()]);
+        assert!(dvga.candidates.iter().any(
+            |candidate| candidate.location() == "/graphql#users" && candidate.query().is_some()
+        ));
+        let crapi = load("crapi.yaml");
+        assert_eq!(crapi.port, Some(80));
+        assert_eq!(crapi.network.as_deref(), Some("docker_default"));
+        assert!(!crapi.hardening);
+        assert!(!crapi.env.is_empty());
     }
 }

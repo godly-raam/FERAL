@@ -797,12 +797,14 @@ dependencies = [
  "base64 0.22.1",
  "harness-auth",
  "harness-core",
+ "regex",
  "reqwest",
  "serde",
  "serde_json",
  "tokio",
  "tracing",
  "url",
+ "uuid",
 ]
 
 [[package]]
@@ -813,6 +815,7 @@ dependencies = [
  "harness-core",
  "reqwest",
  "serde_json",
+ "sha2",
  "tokio",
  "tokio-stream",
 ]
@@ -853,6 +856,7 @@ dependencies = [
  "harness-auth",
  "harness-core",
  "harness-verify",
+ "reqwest",
  "rmcp",
  "schemars",
  "serde",

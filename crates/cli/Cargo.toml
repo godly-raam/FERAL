@@ -40,3 +40,4 @@ schemars = "1.2.3"
 
 [dev-dependencies]
 axum.workspace = true
+reqwest.workspace = true

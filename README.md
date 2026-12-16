@@ -49,6 +49,49 @@ harness fix     --config configs/lab.toml --repo ./src --proof <uuid> \
                 --rebuild-cmd "make" --out fix.patch
 ```
 
+### Projects, cleanup and local tooling
+
+Register an engagement once, then run commands without `--config` or `--state`:
+
+```bash
+feral project add lab --config configs/lab.toml --state .feral --workflow full
+feral use lab
+feral engage                       # resolves active project
+feral project list
+feral gc --days 7                  # remove old feral temp dirs and build caches
+```
+
+`feral serve` now ships a self-contained live DAG dashboard: `GET /api/graph`
+returns the manifest, ingestion, MatrixSweep, subagent, verdict and attestation
+nodes; `GET /api/events` streams one-second graph snapshots over SSE. The UI
+supports pan/zoom, Fit View (`Space`), auto-follow, node inspector drawers with
+curl PoCs and SHA-256 evidence digests, verdict filters (`1`-`4`) and a coverage
+matrix toggle. It embeds all HTML/CSS/JS with no CDN or npm dependencies.
+
+Host tools are off by default. Enable allowlisted local binaries and custom
+recon adapters in the config:
+
+```toml
+[system_clearance]
+level = "allowlist"            # none | allowlist | interactive | full_device
+allowed_binaries = ["sh", "curl"]
+max_runtime_secs = 60
+
+[[tools.custom]]
+name = "local-recon"
+binary = "sh"
+args = ["-c", "printf '%s\\n' '{{target}}/api/internal/orders/42'"]
+parser = "line_url"            # jsonl_url | line_url | regex:<PATTERN>
+default_class = "idor"
+```
+
+Every custom-tool invocation is scope-checked, logged in `device_actions` and
+included in `feral attest` (`device_action_count`). The planner supports
+`[planner] creativity = "balanced" | "creative"`; creative mode nudges the
+plugged-in model toward multi-step `extract -> inject` setup chains and probes
+of shadow routes while Rust scope checks and differential verifiers remain the
+truth gate.
+
 ### Verified patches (`harness fix`)
 
 `harness fix` turns one confirmed proof into a minimal source patch. It reads

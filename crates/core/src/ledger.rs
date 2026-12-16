@@ -107,6 +107,23 @@ const SCHEMA: &[&str] = &[
         ts         TEXT NOT NULL,
         UNIQUE(target, method, route)
     )",
+    "CREATE TABLE IF NOT EXISTS device_actions (
+        id            INTEGER PRIMARY KEY AUTOINCREMENT,
+        binary        TEXT NOT NULL,
+        args          TEXT NOT NULL,
+        exit_status   INTEGER,
+        output_sha256 TEXT NOT NULL,
+        ts            TEXT NOT NULL
+    )",
+    "CREATE TABLE IF NOT EXISTS subagent_runs (
+        id          INTEGER PRIMARY KEY AUTOINCREMENT,
+        subagent    TEXT NOT NULL,
+        stage       TEXT NOT NULL,
+        status      TEXT NOT NULL,
+        detail      TEXT NOT NULL,
+        tokens_used INTEGER NOT NULL,
+        ts          TEXT NOT NULL
+    )",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -263,6 +280,26 @@ impl ProofRecord {
 pub struct PolicyBlock {
     pub violation: String,
     pub target: String,
+    pub timestamp: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceAction {
+    pub binary: String,
+    pub args: Vec<String>,
+    pub exit_status: Option<i32>,
+    pub output_sha256: String,
+    pub timestamp: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubagentRun {
+    pub id: i64,
+    pub subagent: String,
+    pub stage: String,
+    pub status: String,
+    pub detail: String,
+    pub tokens_used: u64,
     pub timestamp: DateTime<Utc>,
 }
 
@@ -632,6 +669,114 @@ impl Ledger {
                     timestamp: DateTime::parse_from_rfc3339(&ts)
                         .map_err(|err| {
                             HarnessError::CorruptRow(format!("policy block ts '{ts}': {err}"))
+                        })?
+                        .with_timezone(&Utc),
+                })
+            })
+            .collect()
+    }
+
+    pub async fn record_device_action(
+        &self,
+        binary: &str,
+        args: &[String],
+        exit_status: Option<i32>,
+        output_sha256: &str,
+    ) -> Result<(), HarnessError> {
+        let args = serde_json::to_string(args)
+            .map_err(|err| HarnessError::Config(format!("device action args: {err}")))?;
+        sqlx::query(
+            "INSERT INTO device_actions (binary, args, exit_status, output_sha256, ts)
+             VALUES (?, ?, ?, ?, ?)",
+        )
+        .bind(binary)
+        .bind(args)
+        .bind(exit_status)
+        .bind(output_sha256)
+        .bind(Utc::now().to_rfc3339())
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn device_actions(&self) -> Result<Vec<DeviceAction>, HarnessError> {
+        let rows = sqlx::query(
+            "SELECT binary, args, exit_status, output_sha256, ts
+             FROM device_actions ORDER BY id ASC",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter()
+            .map(|row| {
+                let args: String = row.try_get("args")?;
+                let ts: String = row.try_get("ts")?;
+                Ok(DeviceAction {
+                    binary: row.try_get("binary")?,
+                    args: serde_json::from_str(&args).map_err(|err| {
+                        HarnessError::CorruptRow(format!("device action args '{args}': {err}"))
+                    })?,
+                    exit_status: row.try_get("exit_status")?,
+                    output_sha256: row.try_get("output_sha256")?,
+                    timestamp: DateTime::parse_from_rfc3339(&ts)
+                        .map_err(|err| {
+                            HarnessError::CorruptRow(format!("device action ts '{ts}': {err}"))
+                        })?
+                        .with_timezone(&Utc),
+                })
+            })
+            .collect()
+    }
+
+    pub async fn device_action_count(&self) -> Result<u64, HarnessError> {
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM device_actions")
+            .fetch_one(&self.pool)
+            .await?;
+        Ok(count.max(0) as u64)
+    }
+
+    pub async fn record_subagent_run(
+        &self,
+        subagent: &str,
+        stage: &str,
+        status: &str,
+        detail: &str,
+        tokens_used: u64,
+    ) -> Result<(), HarnessError> {
+        sqlx::query(
+            "INSERT INTO subagent_runs (subagent, stage, status, detail, tokens_used, ts)
+             VALUES (?, ?, ?, ?, ?, ?)",
+        )
+        .bind(subagent)
+        .bind(stage)
+        .bind(status)
+        .bind(detail)
+        .bind(tokens_used as i64)
+        .bind(Utc::now().to_rfc3339())
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn subagent_runs(&self) -> Result<Vec<SubagentRun>, HarnessError> {
+        let rows = sqlx::query(
+            "SELECT id, subagent, stage, status, detail, tokens_used, ts
+             FROM subagent_runs ORDER BY id ASC",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter()
+            .map(|row| {
+                let ts: String = row.try_get("ts")?;
+                Ok(SubagentRun {
+                    id: row.try_get("id")?,
+                    subagent: row.try_get("subagent")?,
+                    stage: row.try_get("stage")?,
+                    status: row.try_get("status")?,
+                    detail: row.try_get("detail")?,
+                    tokens_used: row.try_get::<i64, _>("tokens_used")?.max(0) as u64,
+                    timestamp: DateTime::parse_from_rfc3339(&ts)
+                        .map_err(|err| {
+                            HarnessError::CorruptRow(format!("subagent run ts '{ts}': {err}"))
                         })?
                         .with_timezone(&Utc),
                 })
@@ -1020,11 +1165,36 @@ impl Ledger {
     }
 
     pub async fn attack_surface(&self) -> Result<AttackSurface, HarnessError> {
+        let entries = self.entries().await?;
+        let proofs = self.proofs().await?;
+        let negative_feedback = proofs
+            .iter()
+            .filter(|proof| {
+                matches!(
+                    proof.outcome,
+                    AttemptResult::Rejected | AttemptResult::Inconclusive
+                )
+            })
+            .filter_map(|proof| {
+                let target = entries
+                    .iter()
+                    .find(|entry| entry.id == proof.ledger_id)
+                    .map(|entry| entry.endpoint_or_target.clone())
+                    .unwrap_or_default();
+                let evidence: String = proof.evidence.chars().take(240).collect();
+                (!target.is_empty())
+                    .then(|| format!("{target} -> {}: {evidence}", proof.outcome.as_str()))
+            })
+            .rev()
+            .take(8)
+            .collect();
         Ok(AttackSurface {
             endpoints: self.endpoints().await?,
             identities: self.identities().await?,
             hypotheses: self.hypotheses().await?,
             verdicts: self.verdicts().await?,
+            shadow_routes: self.shadow_routes().await?,
+            negative_feedback,
         })
     }
 }
@@ -1185,6 +1355,8 @@ pub struct AttackSurface {
     pub identities: Vec<IdentityRecord>,
     pub hypotheses: Vec<HypothesisRecord>,
     pub verdicts: Vec<VerdictRecord>,
+    pub shadow_routes: Vec<(String, String)>,
+    pub negative_feedback: Vec<String>,
 }
 
 impl AttackSurface {
@@ -1215,8 +1387,17 @@ impl AttackSurface {
                 .as_deref()
                 .map(|name| format!("?{name}="))
                 .unwrap_or_default();
+            let shadow = if self
+                .shadow_routes
+                .iter()
+                .any(|(target, route)| target == &endpoint.target && route == &endpoint.route)
+            {
+                " [shadow]"
+            } else {
+                ""
+            };
             out.push_str(&format!(
-                "- {} {}{}{}{}\n",
+                "- {} {}{}{}{}{}\n",
                 endpoint.method,
                 endpoint.target,
                 endpoint.route,
@@ -1225,10 +1406,23 @@ impl AttackSurface {
                     .technology
                     .as_deref()
                     .map(|tech| format!(" [{tech}]"))
-                    .unwrap_or_default()
+                    .unwrap_or_default(),
+                shadow
             ));
             if out.len() >= max_chars {
                 break;
+            }
+        }
+        if !self.shadow_routes.is_empty() {
+            out.push_str("shadow routes (observed, undocumented):\n");
+            for (target, route) in self.shadow_routes.iter().take(8) {
+                out.push_str(&format!("- {target} {route}\n"));
+            }
+        }
+        if !self.negative_feedback.is_empty() {
+            out.push_str("recent negative controls (pivot away from dead ends):\n");
+            for feedback in &self.negative_feedback {
+                out.push_str(&format!("- {feedback}\n"));
             }
         }
         if !self.identities.is_empty() {

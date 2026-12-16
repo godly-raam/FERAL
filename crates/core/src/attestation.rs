@@ -60,6 +60,8 @@ pub struct EngagementAttestation {
     pub policy_audit: PolicyAudit,
     pub verdict_summary: VerdictSummary,
     pub proof_digests: Vec<ProofDigest>,
+    #[serde(default)]
+    pub device_action_count: u64,
     pub attestation_sha256: String,
 }
 
@@ -222,6 +224,7 @@ pub async fn generate(
         });
     }
 
+    let device_action_count = ledger.device_action_count().await?;
     let mut attestation = EngagementAttestation {
         schema_version: SCHEMA_VERSION.to_string(),
         engagement_manifest_sha256: manifest_sha256(config)?,
@@ -229,6 +232,7 @@ pub async fn generate(
         policy_audit,
         verdict_summary,
         proof_digests,
+        device_action_count,
         attestation_sha256: String::new(),
     };
     attestation.attestation_sha256 = attestation.compute_sha256()?;
@@ -237,7 +241,7 @@ pub async fn generate(
 
 impl EngagementAttestation {
     pub fn compute_sha256(&self) -> Result<String, HarnessError> {
-        let payload = json!({
+        let mut payload = json!({
             "schema_version": self.schema_version,
             "engagement_manifest_sha256": self.engagement_manifest_sha256,
             "input_artifacts": self.input_artifacts,
@@ -245,6 +249,9 @@ impl EngagementAttestation {
             "verdict_summary": self.verdict_summary,
             "proof_digests": self.proof_digests,
         });
+        if self.device_action_count > 0 {
+            payload["device_action_count"] = json!(self.device_action_count);
+        }
         Ok(sha256_hex(canonical(&payload)?.as_bytes()))
     }
 

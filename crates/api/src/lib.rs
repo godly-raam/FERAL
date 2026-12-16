@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::extract::State;
-use axum::http::StatusCode;
+use axum::http::{header, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::get;
@@ -14,6 +14,7 @@ use harness_core::ledger::{
     tokens_per_confirmed, AttemptResult, CoverageSummary, Ledger, LedgerEntry, ProofRecord,
 };
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use tokio_stream::{wrappers::IntervalStream, StreamExt};
 
 #[derive(Clone)]
@@ -26,6 +27,8 @@ pub fn router(ledger: Ledger) -> Router {
         .route("/", get(index))
         .route("/api/summary", get(summary))
         .route("/api/coverage", get(coverage))
+        .route("/api/graph", get(graph))
+        .route("/api/events", get(graph_events))
         .route("/api/ledger", get(entries))
         .route("/api/proofs", get(proofs))
         .route("/events", get(events))
@@ -37,15 +40,8 @@ pub async fn serve(ledger: Ledger, bind: &str) -> std::io::Result<()> {
     axum::serve(listener, router(ledger)).await
 }
 
-async fn index(State(state): State<Arc<AppState>>) -> Response {
-    let coverage = match state.ledger.endpoint_coverage().await {
-        Ok(coverage) => coverage,
-        Err(err) => return internal(err.to_string()),
-    };
-    let page = INDEX
-        .replace("{{COVERAGE_CARDS}}", &coverage_cards(&coverage))
-        .replace("{{COVERAGE_ROWS}}", &coverage_rows(&coverage));
-    Html(page).into_response()
+async fn index() -> Response {
+    Html(FLOW_UI).into_response()
 }
 
 async fn summary(State(state): State<Arc<AppState>>) -> Response {
@@ -76,6 +72,17 @@ async fn coverage(State(state): State<Arc<AppState>>) -> Response {
     }
 }
 
+async fn graph(State(state): State<Arc<AppState>>) -> Response {
+    match graph_payload(&state.ledger).await {
+        Ok(payload) => (
+            [(header::CONTENT_TYPE, "application/json")],
+            safe_json(&payload),
+        )
+            .into_response(),
+        Err(err) => internal(err.to_string()),
+    }
+}
+
 async fn entries(State(state): State<Arc<AppState>>) -> Response {
     match state.ledger.entries().await {
         Ok(entries) => {
@@ -94,6 +101,23 @@ async fn proofs(State(state): State<Arc<AppState>>) -> Response {
         }
         Err(err) => internal(err.to_string()),
     }
+}
+
+async fn graph_events(
+    State(state): State<Arc<AppState>>,
+) -> Sse<impl tokio_stream::Stream<Item = Result<Event, Infallible>>> {
+    let stream =
+        IntervalStream::new(tokio::time::interval(Duration::from_secs(1))).then(move |_| {
+            let state = state.clone();
+            async move {
+                let payload = match graph_payload(&state.ledger).await {
+                    Ok(payload) => safe_json(&payload),
+                    Err(err) => json!({ "error": err.to_string() }).to_string(),
+                };
+                Ok(Event::default().event("graph").data(payload))
+            }
+        });
+    Sse::new(stream).keep_alive(KeepAlive::default())
 }
 
 async fn events(
@@ -115,6 +139,530 @@ async fn events(
         });
 
     Sse::new(stream).keep_alive(KeepAlive::default())
+}
+
+fn safe_json(value: &Value) -> String {
+    value
+        .to_string()
+        .replace('&', "\\u0026")
+        .replace('<', "\\u003c")
+        .replace('>', "\\u003e")
+        .replace('\'', "\\u0027")
+}
+
+fn proof_json(proof: &ProofRecord) -> Value {
+    json!({
+        "ledger_id": proof.ledger_id,
+        "outcome": proof.outcome.as_str(),
+        "kind": proof.kind,
+        "evidence": proof.evidence,
+        "steps": proof.steps,
+        "curl": proof.curl,
+        "ts": proof.timestamp.to_rfc3339(),
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn node(
+    id: &str,
+    label: &str,
+    stage: u8,
+    kind: &str,
+    status: &str,
+    x: f64,
+    y: f64,
+    tokens: u64,
+    latency_ms: u64,
+    count: u64,
+    detail: Value,
+) -> Value {
+    json!({
+        "id": id,
+        "label": label,
+        "stage": stage,
+        "kind": kind,
+        "status": status,
+        "x": x,
+        "y": y,
+        "metrics": { "tokens": tokens, "latency_ms": latency_ms, "count": count },
+        "detail": detail,
+    })
+}
+
+fn edge(from: &str, to: &str, active: bool) -> Value {
+    json!({ "from": from, "to": to, "active": active })
+}
+
+fn proof_digest(proof: &ProofRecord) -> String {
+    format!("{:x}", Sha256::digest(proof.evidence.as_bytes()))
+}
+
+async fn graph_payload(ledger: &Ledger) -> Result<Value, harness_core::HarnessError> {
+    let entries = ledger.entries().await?;
+    let endpoints = ledger.endpoints().await?;
+    let shadows = ledger.shadow_routes().await?;
+    let runs = ledger.subagent_runs().await?;
+    let hypotheses = ledger.hypotheses().await?;
+    let proofs = ledger.proofs().await?;
+    let retests = ledger.retests().await?;
+    let blocks = ledger.policy_blocks().await?;
+    let identities = ledger.identities().await?;
+    let device_actions = ledger.device_action_count().await?;
+    let coverage = ledger.endpoint_coverage().await?;
+    let entry_metrics = metrics(&entries);
+    let confirmed = entry_metrics["confirmed"].as_u64().unwrap_or(0);
+    let likely = entry_metrics["likely"].as_u64().unwrap_or(0);
+    let rejected = entry_metrics["rejected"].as_u64().unwrap_or(0);
+    let inconclusive = entry_metrics["inconclusive"].as_u64().unwrap_or(0);
+    let run_tokens: u64 = runs.iter().map(|run| run.tokens_used).sum();
+    let total_tokens = entries.iter().map(|entry| entry.cost_tokens).sum::<u64>() + run_tokens;
+    let tool_ms = entries.iter().map(|entry| entry.duration_ms).sum::<u64>();
+    let tokens_per_finding = (confirmed > 0).then(|| total_tokens.div_ceil(confirmed));
+    let creative_chain_count = entries.iter().filter(|entry| entry.setup.is_some()).count();
+
+    let mut nodes = Vec::new();
+    let mut edges = Vec::new();
+
+    let expired_blocks: Vec<Value> = blocks
+        .iter()
+        .take(6)
+        .map(|block| {
+            json!({
+                "violation": block.violation,
+                "target": block.target,
+                "ts": block.timestamp.to_rfc3339(),
+            })
+        })
+        .collect();
+    nodes.push(node(
+        "manifest",
+        "Manifest & Scope Guard",
+        0,
+        "manifest",
+        "ready",
+        60.0,
+        130.0,
+        0,
+        0,
+        blocks.len() as u64,
+        json!({
+            "summary": "Engagement manifest and scope guard enforce targets, testing window, allowed classes and system clearance before any probe.",
+            "expires_at": "enforced from active engagement config",
+            "testing_window": "enforced from active engagement config",
+            "allowed_classes": "enforced from active engagement config",
+            "system_clearance": "allowlist / off (fail-closed)",
+            "policy_blocks": expired_blocks,
+        }),
+    ));
+
+    let sources: Value = {
+        let mut map = serde_json::Map::new();
+        for endpoint in &endpoints {
+            let key = endpoint.source.clone();
+            let count = map
+                .get(&key)
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+                .saturating_add(1);
+            map.insert(key, json!(count));
+        }
+        Value::Object(map)
+    };
+    let endpoint_rows: Vec<Value> = endpoints
+        .iter()
+        .take(40)
+        .map(|endpoint| {
+            let shadow = shadows
+                .iter()
+                .any(|(target, route)| target == &endpoint.target && route == &endpoint.route);
+            json!({
+                "target": endpoint.target,
+                "method": endpoint.method,
+                "route": endpoint.route,
+                "parameter": endpoint.parameter,
+                "technology": endpoint.technology,
+                "source": endpoint.source,
+                "shadow": shadow,
+            })
+        })
+        .collect();
+    let shadow_rows: Vec<Value> = shadows
+        .iter()
+        .map(|(target, route)| json!({ "target": target, "route": route }))
+        .collect();
+    nodes.push(node(
+        "ingestion",
+        "Ingestion & Drift",
+        1,
+        "ingestion",
+        if endpoints.is_empty() { "idle" } else { "success" },
+        300.0,
+        130.0,
+        0,
+        0,
+        endpoints.len() as u64,
+        json!({
+            "summary": "OpenAPI, HAR, GraphQL, SARIF, custom recon tools and shadow-endpoint drift.",
+            "sources": sources,
+            "endpoints": endpoint_rows,
+            "shadow_routes": shadow_rows,
+        }),
+    ));
+
+    let state_names = ["anon", "expired_jwt", "user_a", "user_b", "admin"];
+    let matrix_status = if identities.is_empty() && hypotheses.is_empty() {
+        "idle"
+    } else {
+        "success"
+    };
+    nodes.push(node(
+        "matrix",
+        "MatrixSweep",
+        2,
+        "matrix",
+        matrix_status,
+        540.0,
+        130.0,
+        0,
+        0,
+        identities.len() as u64,
+        json!({
+            "summary": "Zero-token 5-state role differential sweep.",
+            "states": state_names,
+            "identities": identities.iter().map(|identity| json!({
+                "target": identity.target,
+                "role": identity.role,
+                "identifiers": identity.identifiers,
+            })).collect::<Vec<_>>(),
+            "rejected_rows": rejected,
+            "inconclusive_rows": inconclusive,
+        }),
+    ));
+
+    let run_rows: Vec<Value> = runs
+        .iter()
+        .map(|run| {
+            json!({
+                "id": run.id,
+                "subagent": run.subagent,
+                "stage": run.stage,
+                "status": run.status,
+                "detail": run.detail,
+                "tokens_used": run.tokens_used,
+                "ts": run.timestamp.to_rfc3339(),
+            })
+        })
+        .collect();
+    let chain_rows: Vec<Value> = hypotheses
+        .iter()
+        .map(|hypothesis| {
+            json!({
+                "id": hypothesis.id,
+                "target": hypothesis.target,
+                "method": hypothesis.method,
+                "route": hypothesis.route,
+                "vuln_class": hypothesis.vuln_class.as_str(),
+                "technique": hypothesis.technique,
+                "actor_role": hypothesis.actor_role,
+                "status": hypothesis.status,
+            })
+        })
+        .collect();
+    let creative_status =
+        runs.last()
+            .map(|run| run.status.as_str())
+            .unwrap_or(if hypotheses.is_empty() {
+                "idle"
+            } else {
+                "success"
+            });
+    let creative_active = status_is_active(creative_status);
+    nodes.push(node(
+        "creative",
+        "Subagent Chain",
+        3,
+        "creative",
+        creative_status,
+        790.0,
+        130.0,
+        run_tokens,
+        0,
+        creative_chain_count as u64,
+        json!({
+            "summary": "Specialist subagents: SurfaceMapper, AuthWeaver, CreativeExplorer, VerifierSwarm and DeviceOperator.",
+            "runs": run_rows,
+            "hypotheses": chain_rows,
+            "creative_chain_hypotheses": creative_chain_count,
+        }),
+    ));
+
+    for (index, run) in runs.iter().take(12).enumerate() {
+        let id = format!("run-{}", run.id);
+        nodes.push(node(
+            &id,
+            &format!("{} · {}", run.subagent, run.stage),
+            3,
+            "subagent",
+            &run.status,
+            790.0,
+            230.0 + index as f64 * 70.0,
+            run.tokens_used,
+            0,
+            0,
+            json!({
+                "summary": run.detail,
+                "subagent": run.subagent,
+                "stage": run.stage,
+                "tokens_used": run.tokens_used,
+                "ts": run.timestamp.to_rfc3339(),
+            }),
+        ));
+        edges.push(edge("creative", &id, status_is_active(&run.status)));
+        if status_is_active(&run.status) {
+            edges.push(edge(&id, "confirmed", true));
+        }
+    }
+    for (index, hypothesis) in hypotheses.iter().take(8).enumerate() {
+        let id = format!("chain-{}", hypothesis.id);
+        nodes.push(node(
+            &id,
+            &format!(
+                "{} {} {}",
+                hypothesis.method,
+                hypothesis.route,
+                hypothesis.vuln_class.as_str()
+            ),
+            3,
+            "chain",
+            &hypothesis.status,
+            950.0,
+            230.0 + index as f64 * 70.0,
+            0,
+            0,
+            coverage_for_route(&coverage, &hypothesis.route),
+            json!({
+                "summary": hypothesis.technique,
+                "target": hypothesis.target,
+                "route": hypothesis.route,
+                "method": hypothesis.method,
+                "parameter": hypothesis.parameter,
+                "vuln_class": hypothesis.vuln_class.as_str(),
+                "actor_role": hypothesis.actor_role,
+                "status": hypothesis.status,
+            }),
+        ));
+        edges.push(edge("creative", &id, status_is_active(&hypothesis.status)));
+        if matches!(hypothesis.status.as_str(), "confirmed" | "likely") {
+            edges.push(edge(&id, &hypothesis.status, true));
+        }
+    }
+
+    let verdict_specs = [
+        (
+            "confirmed",
+            "Confirmed Proof",
+            "confirmed",
+            confirmed,
+            40.0,
+            AttemptResult::Confirmed,
+        ),
+        (
+            "likely",
+            "Likely Proof",
+            "likely",
+            likely,
+            130.0,
+            AttemptResult::Likely,
+        ),
+        (
+            "rejected",
+            "Rejected",
+            "rejected",
+            rejected,
+            220.0,
+            AttemptResult::Rejected,
+        ),
+        (
+            "inconclusive",
+            "Inconclusive",
+            "inconclusive",
+            inconclusive,
+            310.0,
+            AttemptResult::Inconclusive,
+        ),
+    ];
+    for (id, label, status, count, y, outcome) in verdict_specs {
+        let rows: Vec<Value> = proofs
+            .iter()
+            .filter(|proof| proof.outcome == outcome)
+            .take(20)
+            .map(|proof| {
+                json!({
+                    "id": proof.id,
+                    "ledger_id": proof.ledger_id,
+                    "outcome": proof.outcome.as_str(),
+                    "kind": proof.kind,
+                    "evidence": proof.evidence,
+                    "steps": proof.steps,
+                    "curl": proof.curl,
+                    "digest": proof_digest(proof),
+                    "ts": proof.timestamp.to_rfc3339(),
+                })
+            })
+            .collect();
+        nodes.push(node(
+            id,
+            label,
+            4,
+            "verdict",
+            if count == 0 { "idle" } else { status },
+            1060.0,
+            y,
+            0,
+            0,
+            count,
+            json!({
+                "summary": format!("{count} {status} differential oracle outcome(s)"),
+                "proofs": rows,
+                "policy_blocks": if status == "rejected" { expired_blocks.clone() } else { Vec::<Value>::new() },
+            }),
+        ));
+    }
+
+    let retest_rows: Vec<Value> = retests
+        .iter()
+        .map(|retest| {
+            json!({
+                "retest_id": retest.retest_id,
+                "proof_id": retest.proof_id,
+                "finding_id": retest.finding_id,
+                "outcome": retest.outcome.as_str(),
+                "summary": retest.summary,
+                "error_detail": retest.error_detail,
+                "ts": retest.created_at.to_rfc3339(),
+            })
+        })
+        .collect();
+    let attest_status = if retests.is_empty() {
+        "idle"
+    } else {
+        "success"
+    };
+    nodes.push(node(
+        "attest",
+        "Retest & Attestation",
+        5,
+        "attestation",
+        attest_status,
+        1330.0,
+        170.0,
+        0,
+        tool_ms,
+        proofs.len() as u64,
+        json!({
+            "summary": "Retest gate, fix arena and attestation digest.",
+            "proofs": proofs.len(),
+            "retests": retest_rows,
+            "device_actions": device_actions,
+            "total_tokens": total_tokens,
+            "tool_latency_ms": tool_ms,
+        }),
+    ));
+
+    for (index, block) in blocks.iter().take(6).enumerate() {
+        let id = format!("policy-{index}");
+        nodes.push(node(
+            &id,
+            &format!("Policy block · {}", block.violation),
+            0,
+            "policy",
+            "blocked",
+            60.0,
+            260.0 + index as f64 * 70.0,
+            0,
+            0,
+            1,
+            json!({
+                "summary": block.violation,
+                "target": block.target,
+                "ts": block.timestamp.to_rfc3339(),
+                "policy_block_reason": block.violation,
+            }),
+        ));
+        edges.push(edge("manifest", &id, false));
+        edges.push(edge(&id, "rejected", false));
+    }
+
+    edges.push(edge("manifest", "ingestion", !endpoints.is_empty()));
+    edges.push(edge("ingestion", "matrix", !identities.is_empty()));
+    edges.push(edge("matrix", "creative", creative_active));
+    edges.push(edge("creative", "confirmed", confirmed > 0));
+    edges.push(edge("creative", "likely", likely > 0));
+    edges.push(edge("creative", "rejected", rejected > 0));
+    edges.push(edge("creative", "inconclusive", inconclusive > 0));
+    edges.push(edge("confirmed", "attest", confirmed > 0));
+    edges.push(edge("likely", "attest", likely > 0));
+    edges.push(edge("rejected", "attest", rejected > 0));
+    edges.push(edge("inconclusive", "attest", inconclusive > 0));
+
+    let endpoints_for_matrix: Vec<Value> = coverage
+        .endpoints
+        .iter()
+        .map(|row| {
+            json!({
+                "target": row.target,
+                "method": row.method,
+                "route": row.route,
+                "status": row.status,
+                "classes_tested": row.classes_tested,
+                "hypotheses_total": row.hypotheses_total,
+                "probes_completed": row.probes_completed,
+                "confirmed_count": row.confirmed_count,
+            })
+        })
+        .collect();
+
+    Ok(json!({
+        "nodes": nodes,
+        "edges": edges,
+        "metrics": {
+            "confirmed": confirmed,
+            "likely": likely,
+            "rejected": rejected,
+            "inconclusive": inconclusive,
+            "coverage_pct": coverage.coverage_pct,
+            "total_tokens": total_tokens,
+            "tokens_per_confirmed": tokens_per_finding,
+            "tokens_per_confirmed_finding": tokens_per_finding,
+            "entries": entries.len(),
+            "endpoints": endpoints.len(),
+            "shadow_routes": shadows.len(),
+            "proofs": proofs.len(),
+            "retests": retests.len(),
+            "policy_blocks": blocks.len(),
+            "device_actions": device_actions,
+            "subagent_runs": runs.len(),
+            "tool_ms": tool_ms,
+        },
+        "endpoints": endpoints_for_matrix,
+        "coverage": coverage,
+    }))
+}
+
+fn status_is_active(status: &str) -> bool {
+    matches!(
+        status,
+        "running" | "success" | "confirmed" | "likely" | "claimed"
+    )
+}
+
+fn coverage_for_route(coverage: &CoverageSummary, route: &str) -> u64 {
+    coverage
+        .endpoints
+        .iter()
+        .find(|row| row.route == route)
+        .map(|row| row.probes_completed as u64)
+        .unwrap_or(0)
 }
 
 fn metrics(entries: &[LedgerEntry]) -> Value {
@@ -174,172 +722,8 @@ fn entry_json(entry: &LedgerEntry) -> Value {
     })
 }
 
-fn proof_json(proof: &ProofRecord) -> Value {
-    json!({
-        "ledger_id": proof.ledger_id,
-        "outcome": proof.outcome.as_str(),
-        "kind": proof.kind,
-        "evidence": proof.evidence,
-        "steps": proof.steps,
-        "ts": proof.timestamp.to_rfc3339(),
-    })
-}
-
 fn internal(message: String) -> Response {
     (StatusCode::INTERNAL_SERVER_ERROR, message).into_response()
 }
 
-fn escape(value: &str) -> String {
-    let mut out = String::with_capacity(value.len());
-    for ch in value.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&#39;"),
-            other => out.push(other),
-        }
-    }
-    out
-}
-
-fn coverage_cards(coverage: &CoverageSummary) -> String {
-    let cards = [
-        ("discovered", coverage.discovered_endpoints.to_string()),
-        ("probed", coverage.tested_endpoints.to_string()),
-        ("confirmed", coverage.confirmed_endpoints.to_string()),
-        ("untested", coverage.untested_endpoints.to_string()),
-        ("coverage", format!("{:.0}%", coverage.coverage_pct)),
-    ];
-    cards
-        .iter()
-        .map(|(label, value)| {
-            format!(
-                "<div class=\"card\"><b>{}</b><span>{}</span></div>",
-                escape(value),
-                escape(label)
-            )
-        })
-        .collect()
-}
-
-fn coverage_rows(coverage: &CoverageSummary) -> String {
-    if coverage.endpoints.is_empty() {
-        return "<tr><td colspan=\"6\" class=\"muted\">no endpoints in the ledger yet</td></tr>"
-            .to_string();
-    }
-    coverage
-        .endpoints
-        .iter()
-        .map(|row| {
-            let classes = if row.classes_tested.is_empty() {
-                "-".to_string()
-            } else {
-                row.classes_tested
-                    .iter()
-                    .map(|class| escape(class))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            };
-            format!(
-                "<tr><td><code>{}</code></td><td>{}<div class=\"muted\">{}</div></td><td><span class=\"badge {}\">{}</span></td><td>{}</td><td>{} / {}</td><td>{}</td></tr>",
-                escape(&row.method),
-                escape(&row.route),
-                escape(&row.target),
-                escape(&row.status),
-                escape(&row.status),
-                classes,
-                row.probes_completed,
-                row.hypotheses_total,
-                row.confirmed_count
-            )
-        })
-        .collect()
-}
-
-const INDEX: &str = r#"<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Harness ledger</title>
-<style>
-  :root { color-scheme: dark; }
-  body { font: 14px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; margin: 0; padding: 24px; background: #101418; color: #d7dee8; }
-  h1 { font-size: 18px; margin: 0 0 4px; }
-  h2 { font-size: 14px; text-transform: uppercase; letter-spacing: .08em; color: #8fa8c0; margin: 28px 0 8px; }
-  .sub { color: #7e93a8; margin-bottom: 20px; }
-  .cards { display: flex; gap: 10px; flex-wrap: wrap; }
-  .card { background: #19212a; border: 1px solid #263340; border-radius: 8px; padding: 10px 14px; min-width: 120px; }
-  .card b { display: block; font-size: 20px; color: #f0f6ff; }
-  .card span { color: #8fa8c0; font-size: 11px; text-transform: uppercase; letter-spacing: .06em; }
-  table { width: 100%; border-collapse: collapse; background: #151c24; border: 1px solid #24303d; border-radius: 8px; overflow: hidden; }
-  th, td { text-align: left; padding: 7px 10px; border-bottom: 1px solid #1f2a35; vertical-align: top; }
-  th { color: #8fa8c0; font-weight: 600; font-size: 11px; text-transform: uppercase; letter-spacing: .06em; }
-  .confirmed { color: #6ee7a8; } .likely { color: #8fc2f2; } .rejected { color: #f29b9b; } .inconclusive { color: #c3a6f2; } .candidate { color: #f2d479; } .tried { color: #9fb2c6; }
-  .tested { color: #8fc2f2; } .partial { color: #f2d479; } .discovered { color: #9fb2c6; }
-  .badge { display: inline-block; padding: 1px 8px; border-radius: 999px; border: 1px solid currentColor; font-size: 10px; text-transform: uppercase; letter-spacing: .05em; }
-  .muted { color: #73879b; }
-  .proof { background: #151c24; border: 1px solid #24303d; border-radius: 8px; padding: 10px 12px; margin: 6px 0; }
-  code { color: #c7d6e6; }
-</style>
-</head>
-<body>
-<h1>Harness ledger</h1>
-<div class="sub">Live from SQLite. Read-only view; scope stays on the operator's machine.</div>
-<div class="cards" id="cards"></div>
-<h2>Endpoint coverage</h2>
-<div class="cards">{{COVERAGE_CARDS}}</div>
-<table><thead><tr><th>method</th><th>route</th><th>status</th><th>classes tested</th><th>probes</th><th>confirmed</th></tr></thead><tbody>{{COVERAGE_ROWS}}</tbody></table>
-<h2>Ledger</h2>
-<table><thead><tr><th>target</th><th>class</th><th>technique</th><th>result</th><th>tokens</th><th>agent</th></tr></thead><tbody id="ledger"></tbody></table>
-<h2>Proof artifacts</h2><div id="proofs" class="muted">none yet</div>
-<script>
-function esc(value) {
-  return String(value ?? '').replace(/[&<>"']/g, ch => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
-}
-function render(entries, proofs) {
-  const counts = { tried: 0, found_candidate: 0, confirmed: 0, likely: 0, rejected: 0, inconclusive: 0 };
-  let tokens = 0;
-  entries.forEach(e => { counts[e.result] = (counts[e.result] || 0) + 1; tokens += Number(e.cost_tokens || 0); });
-  const perFinding = counts.confirmed ? Math.floor(tokens / counts.confirmed) : null;
-  const verified = counts.confirmed + counts.likely + counts.rejected;
-  const rejectionRate = verified ? (counts.rejected * 100 / verified) : null;
-  const cards = [
-    ['attempts', entries.length],
-    ['pending', counts.found_candidate],
-    ['confirmed', counts.confirmed],
-    ['likely', counts.likely],
-    ['rejected', counts.rejected],
-    ['inconclusive', counts.inconclusive],
-    ['rejection rate', rejectionRate === null ? 'n/a' : rejectionRate.toFixed(0) + '%'],
-    ['total tokens', tokens],
-    ['tokens / confirmed', perFinding === null ? 'n/a' : perFinding],
-  ];
-  document.getElementById('cards').innerHTML = cards.map(([label, value]) =>
-    '<div class="card"><b>' + esc(value) + '</b><span>' + esc(label) + '</span></div>').join('');
-  document.getElementById('ledger').innerHTML = entries.slice().reverse().map(e =>
-    '<tr><td>' + esc(e.target) + '</td><td>' + esc(e.vuln_class) + '</td><td>' + esc(e.technique) +
-    '</td><td class="' + esc(e.result) + '">' + esc(e.result) + '</td><td>' + esc(e.cost_tokens) +
-    '</td><td class="muted">' + esc(e.agent) + '</td></tr>').join('');
-  document.getElementById('proofs').innerHTML = proofs.length ? proofs.map(p =>
-    '<div class="proof"><b class="' + esc(p.outcome) + '">' + esc(p.outcome) + '</b> ' +
-    (p.kind ? '<code>' + esc(p.kind) + '</code> ' : '') + esc(p.evidence) +
-    '<div class="muted">' + (p.steps || []).map(esc).join('<br>') + '</div></div>').join('') : 'none yet';
-}
-function refresh() {
-  fetch('/api/ledger').then(r => r.json()).then(entries =>
-    fetch('/api/proofs').then(r => r.json()).then(proofs => render(entries, proofs))).catch(() => {});
-}
-const source = new EventSource('/events');
-source.addEventListener('snapshot', event => {
-  const data = JSON.parse(event.data);
-  render(data.entries, data.proofs);
-});
-source.onerror = () => { source.close(); refresh(); };
-refresh();
-</script>
-</body>
-</html>
-"#;
+const FLOW_UI: &str = include_str!("flow_ui.html");

@@ -229,7 +229,7 @@ fn parse_steps(input: &Value, confirmed: &[LedgerEntry]) -> Result<Vec<ChainStep
     Ok(steps)
 }
 
-fn parse_setup(value: Option<&Value>) -> Option<ChainSetup> {
+pub(crate) fn parse_setup(value: Option<&Value>) -> Option<ChainSetup> {
     let value = value?;
     let role = value.get("role").and_then(Value::as_str)?.trim();
     let location = value
@@ -290,6 +290,7 @@ impl ChainReasoner for LlmChainReasoner {
             tool_description: TOOL_DESCRIPTION.to_string(),
             tool_schema: tool_schema(),
             max_tokens: MAX_TOKENS,
+            temperature: None,
         };
         let completion = self.provider.complete(request).await?;
         let input = completion.tool_input.ok_or_else(|| {

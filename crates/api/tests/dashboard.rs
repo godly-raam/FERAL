@@ -1,5 +1,6 @@
 use harness_core::ledger::{AttemptResult, Endpoint, Ledger, LedgerEntry, ProofRecord};
 use harness_core::tool::VulnClass;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 async fn fetch(url: impl AsRef<str>) -> Result<reqwest::Response, reqwest::Error> {
     reqwest::Client::builder()
@@ -87,10 +88,47 @@ async fn serves_the_dashboard_and_summary() {
         .await
         .expect("html");
     assert!(page.contains("EventSource"));
-    assert!(page.contains("/api/ledger"));
+    assert!(page.contains("/api/graph"));
+    assert!(page.contains("/api/events"));
     assert!(page.contains("Endpoint coverage"));
-    assert!(page.contains("/rest/basket/{id}"));
-    assert!(page.contains("badge confirmed"));
+    assert!(!page.contains("http://"));
+    assert!(!page.contains("https://"));
+    assert!(!page.contains("cdn."));
+
+    let graph: serde_json::Value = fetch(format!("{base}/api/graph"))
+        .await
+        .expect("graph")
+        .json()
+        .await
+        .expect("graph json");
+    let nodes = graph["nodes"].as_array().expect("nodes");
+    let edges = graph["edges"].as_array().expect("edges");
+    assert!(!nodes.is_empty());
+    assert!(!edges.is_empty());
+    let labels: Vec<&str> = nodes
+        .iter()
+        .filter_map(|node| node["label"].as_str())
+        .collect();
+    for label in [
+        "Manifest & Scope Guard",
+        "Ingestion & Drift",
+        "MatrixSweep",
+        "Subagent Chain",
+        "Confirmed Proof",
+        "Retest & Attestation",
+    ] {
+        assert!(labels.contains(&label), "missing node label {label}");
+    }
+    let confirmed = nodes
+        .iter()
+        .find(|node| node["id"] == "confirmed")
+        .expect("confirmed node");
+    assert_eq!(confirmed["metrics"]["count"], 1);
+    assert_eq!(graph["metrics"]["confirmed"], 1);
+    assert_eq!(graph["metrics"]["total_tokens"], 120);
+    let body = graph.to_string();
+    assert!(body.contains("/rest/basket/{id}"));
+    assert!(body.contains("data_leak"));
 
     assert_eq!(summary["coverage"]["discovered_endpoints"], 2);
     assert_eq!(summary["coverage"]["tested_endpoints"], 2);
@@ -164,6 +202,16 @@ async fn empty_ledger_renders_zero_coverage_without_panicking() {
     assert!(!page.contains("{{COVERAGE_CARDS}}"));
     assert!(!page.contains("{{COVERAGE_ROWS}}"));
 
+    let graph: serde_json::Value = fetch(format!("{base}/api/graph"))
+        .await
+        .expect("graph")
+        .json()
+        .await
+        .expect("json");
+    assert!(!graph["nodes"].as_array().expect("nodes").is_empty());
+    assert_eq!(graph["metrics"]["confirmed"], 0);
+    assert!(graph["metrics"]["tokens_per_confirmed"].is_null());
+
     server.abort();
 }
 
@@ -183,15 +231,85 @@ async fn escapes_routes_rendered_into_the_coverage_table() {
         .expect("endpoint");
     let (base, server) = serve(ledger).await;
 
+    let body = fetch(format!("{base}/api/graph"))
+        .await
+        .expect("graph")
+        .text()
+        .await
+        .expect("graph body");
+    assert!(!body.contains("<script>alert(1)</script>"));
+    assert!(body.contains("\\u003cscript\\u003ealert(1)\\u003c/script\\u003e"));
+    let graph: serde_json::Value = serde_json::from_str(&body).expect("valid json");
+    let nodes = graph["nodes"].as_array().expect("nodes");
+    let ingestion = nodes
+        .iter()
+        .find(|node| node["id"] == "ingestion")
+        .expect("ingestion node");
+    assert_eq!(
+        ingestion["detail"]["endpoints"][0]["route"],
+        "/items/<script>alert(1)</script>"
+    );
+
     let page = fetch(format!("{base}/"))
         .await
         .expect("page")
         .text()
         .await
         .expect("html");
-    assert!(page.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
     assert!(!page.contains("<script>alert(1)</script>"));
-    assert!(page.contains("badge discovered"));
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn events_streams_graph_sse_frames() {
+    let ledger = Ledger::in_memory().await.expect("ledger");
+    let (base, server) = serve(ledger).await;
+    let addr = base.trim_start_matches("http://").to_string();
+    let mut stream = tokio::net::TcpStream::connect(&addr)
+        .await
+        .expect("connect sse");
+    stream
+        .write_all(
+            format!(
+                "GET /api/events HTTP/1.1\r\nHost: {addr}\r\nAccept: text/event-stream\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .expect("write request");
+    let mut buffer = Vec::new();
+    let mut chunk = [0u8; 2048];
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
+        let read = tokio::time::timeout(std::time::Duration::from_secs(2), stream.read(&mut chunk))
+            .await
+            .expect("sse read timeout")
+            .expect("sse read");
+        if read == 0 {
+            break;
+        }
+        buffer.extend_from_slice(&chunk[..read]);
+        let text = String::from_utf8_lossy(&buffer);
+        if let Some(data_line) = text.lines().find(|line| line.starts_with("data: ")) {
+            if serde_json::from_str::<serde_json::Value>(data_line.trim_start_matches("data: "))
+                .is_ok()
+            {
+                break;
+            }
+        }
+    }
+    let text = String::from_utf8_lossy(&buffer);
+    assert!(text.contains("text/event-stream"), "got {text}");
+    assert!(text.contains("event: graph"), "got {text}");
+    let data_line = text
+        .lines()
+        .find(|line| line.starts_with("data: "))
+        .expect("sse data frame");
+    let payload: serde_json::Value =
+        serde_json::from_str(data_line.trim_start_matches("data: ")).expect("sse json");
+    assert!(payload["nodes"].as_array().is_some());
+    assert!(payload["edges"].as_array().is_some());
 
     server.abort();
 }

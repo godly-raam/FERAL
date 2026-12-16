@@ -393,6 +393,7 @@ async fn propose(
             "required": ["diff"]
         }),
         max_tokens: 1500,
+        temperature: None,
     };
     let completion = provider.complete(request).await?;
     extract_diff(completion)

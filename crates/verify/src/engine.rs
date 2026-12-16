@@ -91,7 +91,8 @@ pub trait Verifier: Send + Sync {
 }
 
 pub struct VerificationEngine {
-    sandbox: Sandbox,
+    sandbox: Option<Sandbox>,
+    direct_base: Option<String>,
     verifiers: Vec<Box<dyn Verifier>>,
     auth: AuthContext,
 }
@@ -99,7 +100,17 @@ pub struct VerificationEngine {
 impl VerificationEngine {
     pub fn new(sandbox: Sandbox, verifier: Box<dyn Verifier>) -> Self {
         Self {
-            sandbox,
+            sandbox: Some(sandbox),
+            direct_base: None,
+            verifiers: vec![verifier],
+            auth: AuthContext::default(),
+        }
+    }
+
+    pub fn direct(base_url: impl Into<String>, verifier: Box<dyn Verifier>) -> Self {
+        Self {
+            sandbox: None,
+            direct_base: Some(base_url.into()),
             verifiers: vec![verifier],
             auth: AuthContext::default(),
         }
@@ -133,7 +144,17 @@ impl VerificationEngine {
                 .await;
         }
 
-        let target = self.sandbox.spawn().await?;
+        if let Some(base) = &self.direct_base {
+            let context = TargetContext::new(base.clone(), None).with_auth(self.auth.clone());
+            let context = context.authenticate().await?;
+            return verifier.verify(&context, candidate).await;
+        }
+        let Some(sandbox) = &self.sandbox else {
+            return Err(VerifyError::Response(
+                "no verification sandbox or direct target configured".to_string(),
+            ));
+        };
+        let target = sandbox.spawn().await?;
         let context = target.context().with_auth(self.auth.clone());
         let context = match context.authenticate().await {
             Ok(context) => context,

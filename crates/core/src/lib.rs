@@ -2,6 +2,7 @@
 
 pub mod attestation;
 pub mod chain;
+pub mod clearance;
 pub mod config;
 pub mod error;
 pub mod fsutil;
@@ -10,6 +11,7 @@ pub mod orchestrator;
 pub mod planner;
 pub mod scope;
 pub mod skills;
+pub mod subagent;
 pub mod tool;
 
 pub use error::HarnessError;

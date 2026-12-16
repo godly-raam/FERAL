@@ -130,3 +130,50 @@ async fn attest_generates_a_receipt_that_verify_accepts_and_mutations_fail() {
         .expect("run verify");
     assert!(!failed.status.success(), "mutated scope must not verify");
 }
+
+#[tokio::test]
+async fn attest_includes_device_action_count_and_verifies() {
+    let sandbox = sandbox();
+    let config = config(&sandbox.root);
+    let state = sandbox.root.join("state");
+    std::fs::create_dir_all(&state).expect("state");
+    let ledger = Ledger::open(state.join("ledger.sqlite"))
+        .await
+        .expect("ledger");
+    ledger
+        .record_device_action(
+            "sh",
+            &["-c".to_string(), "printf ok".to_string()],
+            Some(0),
+            "abc",
+        )
+        .await
+        .expect("device action");
+    drop(ledger);
+    let out = sandbox.root.join("attestation.json");
+    let generated = Command::new(env!("CARGO_BIN_EXE_harness"))
+        .args([
+            "attest",
+            "--config",
+            config.to_str().expect("config path"),
+            "--state",
+            state.to_str().expect("state path"),
+            "--out",
+            out.to_str().expect("out path"),
+        ])
+        .output()
+        .expect("run attest");
+    assert!(
+        generated.status.success(),
+        "attest failed: {}",
+        String::from_utf8_lossy(&generated.stderr)
+    );
+    let receipt: Value =
+        serde_json::from_str(&std::fs::read_to_string(&out).expect("receipt")).expect("json");
+    assert_eq!(receipt["device_action_count"], 1);
+    let verified = Command::new(env!("CARGO_BIN_EXE_harness"))
+        .args(["attest", "--verify", out.to_str().expect("out path")])
+        .output()
+        .expect("run verify");
+    assert!(verified.status.success());
+}

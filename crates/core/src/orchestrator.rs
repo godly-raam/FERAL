@@ -50,6 +50,7 @@ pub struct Hypothesis {
     pub parameter: Option<String>,
     pub actor: String,
     pub location: String,
+    pub setup: Option<crate::chain::ChainSetup>,
 }
 
 impl Hypothesis {
@@ -72,7 +73,13 @@ impl Hypothesis {
             method: "GET".to_string(),
             parameter: None,
             actor: "anon".to_string(),
+            setup: None,
         }
+    }
+
+    pub fn with_setup(mut self, setup: Option<crate::chain::ChainSetup>) -> Self {
+        self.setup = setup;
+        self
     }
 
     pub fn with_location(mut self, location: impl Into<String>) -> Self {
@@ -504,6 +511,11 @@ impl Orchestrator {
             (limit / self.max_concurrency as u64).max(1)
         });
         let tokens = TokenLedger::new(self.budget.max_tokens, lease);
+        let subagents = crate::subagent::SubagentCoordinator::new(
+            self.ledger.clone(),
+            scope.clone(),
+            self.budget.max_tokens,
+        );
         let mut planner_seen = planner.tokens_used();
         if planner_seen > 0 {
             tokens.spent.fetch_add(planner_seen, Ordering::SeqCst);
@@ -516,6 +528,13 @@ impl Orchestrator {
         let mut plan_scope = scope.clone();
         for iteration in 0..self.max_iterations {
             if iteration == 0 {
+                subagents
+                    .begin(
+                        crate::subagent::SubagentRole::SurfaceMapper,
+                        "surface_ingest",
+                        "ingest sources, shadow drift, and custom recon tools",
+                    )
+                    .await?;
                 for target in self.discover_wildcards(scope, &mut summary).await {
                     if !plan_scope.targets.contains(&target) {
                         plan_scope.targets.push(target);
@@ -524,18 +543,99 @@ impl Orchestrator {
                 plan_scope.targets.retain(|target| !target.contains('*'));
             }
             self.discover(scope, &mut summary).await;
+            if iteration == 0 {
+                let endpoints = self.ledger.endpoints().await?.len();
+                let shadows = self.ledger.shadow_routes().await?.len();
+                subagents
+                    .finish(
+                        crate::subagent::SubagentRole::SurfaceMapper,
+                        "surface_ingest",
+                        "success",
+                        &format!("{endpoints} endpoints, {shadows} shadow routes"),
+                        0,
+                    )
+                    .await?;
+            }
 
             if iteration == 0 {
+                subagents
+                    .begin(
+                        crate::subagent::SubagentRole::AuthWeaver,
+                        "matrix_sweep",
+                        "5-state zero-token role/token differential sweep",
+                    )
+                    .await?;
+                let before_rejected = summary.rejected;
                 self.sweep(scope, &mut summary, &mut swept).await?;
+                let status = if self.sweeper.is_some() {
+                    "success"
+                } else {
+                    "skipped"
+                };
+                let detail = if self.sweeper.is_some() {
+                    format!(
+                        "5-state sweep completed; {} new rejected rows",
+                        summary.rejected.saturating_sub(before_rejected)
+                    )
+                } else {
+                    "no sweeper configured".to_string()
+                };
+                subagents
+                    .finish(
+                        crate::subagent::SubagentRole::AuthWeaver,
+                        "matrix_sweep",
+                        status,
+                        &detail,
+                        0,
+                    )
+                    .await?;
             }
 
             let surface = self.ledger.attack_surface().await?;
+            subagents
+                .begin(
+                    crate::subagent::SubagentRole::CreativeExplorer,
+                    "creative_plan",
+                    &format!(
+                        "{} endpoints, {} shadow routes, {} negative controls",
+                        surface.endpoints.len(),
+                        surface.shadow_routes.len(),
+                        surface.negative_feedback.len()
+                    ),
+                )
+                .await?;
             let hypotheses = planner.plan(&plan_scope, &surface, &self.skills).await?;
             let planner_total = planner.tokens_used();
             let planner_delta = planner_total.saturating_sub(planner_seen);
+            let creative_chains = hypotheses
+                .iter()
+                .filter(|hypothesis| hypothesis.setup.is_some())
+                .count();
+            let charged = subagents
+                .finish(
+                    crate::subagent::SubagentRole::CreativeExplorer,
+                    "creative_plan",
+                    "success",
+                    &format!(
+                        "{} hypotheses, {} creative 2-step chains",
+                        hypotheses.len(),
+                        creative_chains
+                    ),
+                    planner_delta,
+                )
+                .await?;
             if planner_delta > 0 {
-                tokens.spent.fetch_add(planner_delta, Ordering::SeqCst);
+                tokens.spent.fetch_add(charged, Ordering::SeqCst);
                 planner_seen = planner_total;
+            }
+            if charged < planner_delta {
+                summary.budget_halted = true;
+                tracing::warn!(
+                    planner_tokens = planner_delta,
+                    allowed_tokens = charged,
+                    "review planner budget cap reached"
+                );
+                break;
             }
             summary.hypotheses = summary.hypotheses.max(hypotheses.len());
             summary.iterations = iteration + 1;
@@ -562,10 +662,35 @@ impl Orchestrator {
             }
 
             if queue.is_empty() {
+                subagents
+                    .begin(
+                        crate::subagent::SubagentRole::VerifierSwarm,
+                        "verify",
+                        "no queued hypotheses",
+                    )
+                    .await?;
+                subagents
+                    .finish(
+                        crate::subagent::SubagentRole::VerifierSwarm,
+                        "verify",
+                        "skipped",
+                        "no queued hypotheses",
+                        0,
+                    )
+                    .await?;
                 break;
             }
 
             queue.sort_by(|a, b| b.priority.total_cmp(&a.priority));
+            subagents
+                .begin(
+                    crate::subagent::SubagentRole::VerifierSwarm,
+                    "verify",
+                    &format!("{} queued hypotheses", queue.len()),
+                )
+                .await?;
+            let before_confirmed = summary.confirmed;
+            let before_rejected = summary.rejected;
             let (ran, blocked) = self
                 .dispatch(
                     queue,
@@ -574,6 +699,19 @@ impl Orchestrator {
                     &mut invocations,
                     &mut summary,
                     &plan_scope,
+                )
+                .await?;
+            subagents
+                .finish(
+                    crate::subagent::SubagentRole::VerifierSwarm,
+                    "verify",
+                    "success",
+                    &format!(
+                        "{ran} verified, {} confirmed, {} rejected",
+                        summary.confirmed.saturating_sub(before_confirmed),
+                        summary.rejected.saturating_sub(before_rejected)
+                    ),
+                    0,
                 )
                 .await?;
 
@@ -1121,7 +1259,7 @@ async fn run_hypothesis(
                 } else {
                     location.clone()
                 };
-                let entry = LedgerEntry::new(
+                let mut entry = LedgerEntry::new(
                     entry_location,
                     hypothesis.class,
                     hypothesis.technique.clone(),
@@ -1130,6 +1268,11 @@ async fn run_hypothesis(
                     if index == 0 { cost_tokens } else { 0 },
                 )
                 .with_duration(duration_ms);
+                if let Some(setup) = &hypothesis.setup {
+                    if let Ok(raw) = serde_json::to_string(setup) {
+                        entry = entry.with_setup(raw);
+                    }
+                }
                 if let Err(err) = ledger.record(&entry).await {
                     tracing::warn!(%err, "failed to record ledger entry");
                     return TaskOutcome::Error { invoked: true };
@@ -1574,5 +1717,220 @@ mod tests {
         assert_eq!(summary.confirmed, 1);
         let hypotheses = ledger.hypotheses().await.expect("hypotheses");
         assert_eq!(hypotheses[0].vuln_class, VulnClass::AuthBypass);
+    }
+
+    struct CreativePlanner {
+        tokens: Arc<std::sync::atomic::AtomicU64>,
+    }
+
+    #[async_trait]
+    impl Planner for CreativePlanner {
+        async fn decompose(&self, _scope: &Scope) -> Result<Vec<Hypothesis>, HarnessError> {
+            self.tokens
+                .fetch_add(5, std::sync::atomic::Ordering::SeqCst);
+            let setup = crate::chain::ChainSetup {
+                role: "user_a".to_string(),
+                method: "POST".to_string(),
+                location: "/api/notes".to_string(),
+                body: Some(r#"{"body":"secret-note"}"#.to_string()),
+                extract: [("note_id".to_string(), "json:data.id".to_string())]
+                    .into_iter()
+                    .collect(),
+            };
+            Ok(vec![Hypothesis::new(
+                "http://127.0.0.1:3000/api/notes/{{note_id}}",
+                VulnClass::Idor,
+                "creative 2-step chain",
+                0.9,
+                "",
+            )
+            .with_request(
+                "GET",
+                "/api/notes/{{note_id}}",
+                Some("id".to_string()),
+                "user_b",
+            )
+            .with_setup(Some(setup))])
+        }
+
+        fn tokens_used(&self) -> u64 {
+            self.tokens.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    struct CreativeTool;
+
+    #[async_trait]
+    impl SecurityTool for CreativeTool {
+        fn name(&self) -> &str {
+            "creative"
+        }
+
+        fn capabilities(&self) -> ToolCapabilities {
+            ToolCapabilities {
+                categories: vec![VulnClass::Idor],
+                mode: ToolMode::Passive,
+            }
+        }
+
+        async fn invoke(&self, task: ToolTask) -> Result<ToolOutput, crate::tool::ToolError> {
+            Ok(ToolOutput::new(
+                "creative",
+                task.target,
+                vec![Finding::new(
+                    VulnClass::Idor,
+                    "/api/notes/{{note_id}}",
+                    "candidate idor",
+                    0.9,
+                )],
+            ))
+        }
+    }
+
+    struct SetupVerifier {
+        seen: Arc<std::sync::Mutex<Vec<Option<crate::chain::ChainSetup>>>>,
+    }
+
+    #[async_trait]
+    impl CandidateVerifier for SetupVerifier {
+        async fn verify(
+            &self,
+            hypothesis: &Hypothesis,
+        ) -> Result<Option<VerifiedProof>, HarnessError> {
+            self.seen
+                .lock()
+                .expect("lock")
+                .push(hypothesis.setup.clone());
+            Ok(Some(VerifiedProof {
+                verdict: AttemptResult::Confirmed,
+                kind: Some("chain".to_string()),
+                evidence: "creative chain confirmed".to_string(),
+                steps: vec!["extract -> inject".to_string()],
+                curl: None,
+            }))
+        }
+    }
+
+    struct EmptySweeper;
+
+    #[async_trait]
+    impl SurfaceSweeper for EmptySweeper {
+        async fn sweep(
+            &self,
+            _endpoints: &[Endpoint],
+            _scope: &Scope,
+        ) -> Result<Vec<SweepFinding>, HarnessError> {
+            Ok(Vec::new())
+        }
+    }
+
+    #[tokio::test]
+    async fn subagent_lifecycle_records_stages_and_feeds_creative_chain() {
+        let ledger = Ledger::in_memory().await.expect("ledger");
+        let tokens = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let planner = CreativePlanner {
+            tokens: Arc::clone(&tokens),
+        };
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(CreativeTool));
+        let orchestrator = Orchestrator::new(registry, ledger.clone(), "agent-1")
+            .with_sweeper(Arc::new(EmptySweeper))
+            .with_max_iterations(1)
+            .with_budget(Budget {
+                max_tokens: Some(10),
+                max_tool_invocations: None,
+            })
+            .with_verifier(Arc::new(SetupVerifier {
+                seen: Arc::clone(&seen),
+            }));
+
+        let summary = orchestrator
+            .run(&planner, &scope(), &["creative".to_string()])
+            .await
+            .expect("run");
+
+        assert_eq!(summary.confirmed, 1);
+        assert!(!summary.budget_halted);
+        let seen_setup = {
+            let seen = seen.lock().expect("lock");
+            assert_eq!(seen.len(), 1);
+            seen[0].clone()
+        };
+        let setup = seen_setup
+            .as_ref()
+            .expect("creative setup reached verifier");
+        assert_eq!(setup.role, "user_a");
+        assert_eq!(setup.location, "/api/notes");
+        assert_eq!(
+            setup.extract.get("note_id").map(String::as_str),
+            Some("json:data.id")
+        );
+        let runs = ledger.subagent_runs().await.expect("runs");
+        for role in [
+            "SurfaceMapper",
+            "AuthWeaver",
+            "CreativeExplorer",
+            "VerifierSwarm",
+        ] {
+            assert!(
+                runs.iter().any(|run| run.subagent == role),
+                "missing lifecycle events for {role}: {runs:?}"
+            );
+        }
+        assert!(runs
+            .iter()
+            .all(|run| run.subagent != "CreativeExplorer" || run.tokens_used <= 10));
+        let entries = ledger.entries().await.expect("entries");
+        let setup_entry = entries
+            .iter()
+            .find(|entry| entry.setup.is_some())
+            .expect("setup serialized on ledger entry");
+        assert!(setup_entry
+            .setup
+            .as_deref()
+            .unwrap_or_default()
+            .contains("user_a"));
+    }
+
+    #[tokio::test]
+    async fn creative_subagent_budget_is_bounded_and_halts_dispatch() {
+        let ledger = Ledger::in_memory().await.expect("ledger");
+        let tokens = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let planner = CreativePlanner {
+            tokens: Arc::clone(&tokens),
+        };
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(CreativeTool));
+        let orchestrator = Orchestrator::new(registry, ledger.clone(), "agent-1")
+            .with_sweeper(Arc::new(EmptySweeper))
+            .with_max_iterations(1)
+            .with_budget(Budget {
+                max_tokens: Some(3),
+                max_tool_invocations: None,
+            })
+            .with_verifier(Arc::new(SetupVerifier {
+                seen: Arc::clone(&seen),
+            }));
+
+        let summary = orchestrator
+            .run(&planner, &scope(), &["creative".to_string()])
+            .await
+            .expect("run");
+
+        assert!(summary.budget_halted);
+        assert_eq!(summary.confirmed, 0);
+        assert!(seen.lock().expect("lock").is_empty());
+        let runs = ledger.subagent_runs().await.expect("runs");
+        let creative: u64 = runs
+            .iter()
+            .filter(|run| run.subagent == "CreativeExplorer")
+            .map(|run| run.tokens_used)
+            .sum();
+        assert_eq!(creative, 3);
+        assert!(runs
+            .iter()
+            .any(|run| run.subagent == "CreativeExplorer" && run.status == "budget_halted"));
     }
 }

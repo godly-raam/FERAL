@@ -1,7 +1,10 @@
 #![forbid(unsafe_code)]
 
+pub mod custom_tool;
 pub mod drift;
 pub mod import;
+
+pub use custom_tool::CustomTool;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;

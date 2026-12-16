@@ -1,0 +1,382 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>FERAL // FLOW</title>
+<style>
+:root { color-scheme: dark; --bg:#0B0E11; --panel:#10151A; --line:#1E2730; --line2:#2B3742; --text:#D6DEE6; --muted:#7B8A97; --emerald:#3FD69A; --amber:#F0B44C; --crimson:#E0616B; --steel:#7FA8C9; --accent:#8ED6C9; }
+* { box-sizing: border-box; }
+html, body { margin:0; height:100%; background:var(--bg); color:var(--text); font:12px/1.45 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; overflow:hidden; }
+button, input { font:inherit; color:inherit; }
+#top { height:58px; display:flex; align-items:center; gap:14px; padding:0 14px; background:var(--panel); border-bottom:1px solid var(--line); position:relative; z-index:5; }
+.brand { font-weight:700; letter-spacing:.12em; color:var(--emerald); white-space:nowrap; }
+.brand span { color:var(--muted); font-weight:400; margin-left:5px; }
+.telemetry { display:flex; align-items:stretch; gap:0; height:38px; border:1px solid var(--line); background:#0D1216; overflow:hidden; }
+.metric { min-width:78px; padding:4px 10px; border-right:1px solid var(--line); display:flex; flex-direction:column; justify-content:center; }
+.metric:last-child { border-right:0; }
+.metric b { font-size:15px; line-height:1.05; font-weight:600; }
+.metric span { font-size:9px; letter-spacing:.08em; text-transform:uppercase; color:var(--muted); margin-top:3px; white-space:nowrap; }
+.c-emerald { color:var(--emerald); } .c-amber { color:var(--amber); } .c-crimson { color:var(--crimson); } .c-steel { color:var(--steel); } .c-muted { color:var(--muted); }
+.controls { margin-left:auto; display:flex; align-items:center; gap:7px; flex-wrap:nowrap; }
+.btn { background:#12191F; border:1px solid var(--line2); color:var(--text); padding:6px 10px; cursor:pointer; letter-spacing:.03em; }
+.btn:hover { border-color:var(--accent); color:#fff; }
+.btn.on { border-color:var(--emerald); color:var(--emerald); background:#0E1B17; }
+.btn.f1.on { border-color:var(--emerald); color:var(--emerald); }
+.btn.f2.on { border-color:var(--steel); color:var(--steel); }
+.btn.f3.on { border-color:var(--crimson); color:var(--crimson); }
+.btn.f4.on { border-color:var(--amber); color:var(--amber); }
+.toggle { display:flex; align-items:center; gap:5px; color:var(--muted); padding:0 4px; white-space:nowrap; }
+.toggle input { accent-color:var(--emerald); }
+#wrap { position:relative; height:calc(100% - 58px); display:flex; }
+#stage { position:relative; flex:1; min-width:0; overflow:hidden; background-color:var(--bg); background-image:linear-gradient(var(--line) 1px, transparent 1px), linear-gradient(90deg, var(--line) 1px, transparent 1px), linear-gradient(#121920 1px, transparent 1px), linear-gradient(90deg, #121920 1px, transparent 1px); background-size:96px 96px, 96px 96px, 12px 12px, 12px 12px; background-position:0 0; cursor:grab; }
+#stage.dragging { cursor:grabbing; }
+#graph { width:100%; height:100%; display:block; user-select:none; }
+.edge { fill:none; stroke:#25323D; stroke-width:1.2; }
+.edge.active { stroke:var(--accent); stroke-dasharray:5 5; animation:flow 1s linear infinite; }
+@keyframes flow { to { stroke-dashoffset:-20; } }
+.edge.dim { opacity:.12; }
+.node { cursor:pointer; }
+.node rect.box { fill:#0F151B; stroke:#2A3743; stroke-width:1; }
+.node:hover rect.box { stroke:var(--accent); }
+.node.selected rect.box { stroke:#fff; stroke-width:1.4; }
+.node.dim { opacity:.15; }
+.node .t { fill:var(--text); font-size:10px; font-weight:600; }
+.node .s { fill:var(--muted); font-size:8px; letter-spacing:.05em; text-transform:uppercase; }
+.node .m { fill:var(--muted); font-size:8px; }
+.node .dot { fill:var(--muted); }
+.node.status-success rect.box, .node.status-confirmed rect.box, .node.status-ready rect.box { stroke:#245341; }
+.node.status-success .dot, .node.status-confirmed .dot, .node.status-ready .dot { fill:var(--emerald); }
+.node.status-running rect.box, .node.status-claimed rect.box { stroke:#5A4A24; }
+.node.status-running .dot, .node.status-claimed .dot, .node.status-likely .dot { fill:var(--amber); }
+.node.status-likely rect.box { stroke:#4A4430; }
+.node.status-rejected rect.box, .node.status-error rect.box { stroke:#5B2C31; }
+.node.status-rejected .dot, .node.status-error .dot { fill:var(--crimson); }
+.node.status-inconclusive .dot { fill:var(--steel); }
+.node.status-blocked rect.box, .node.status-budget_halted rect.box { stroke:#5B2C31; }
+.node.status-blocked .dot, .node.status-budget_halted .dot { fill:var(--crimson); }
+.node.status-idle .dot { fill:#44515D; }
+#matrix { position:absolute; inset:0; background:var(--bg); padding:16px; overflow:auto; display:none; }
+#matrix.open { display:block; }
+#matrix h2 { margin:0 0 4px; font-size:13px; letter-spacing:.08em; text-transform:uppercase; color:var(--accent); font-weight:600; }
+#matrix .sub { color:var(--muted); margin-bottom:12px; }
+table { width:100%; border-collapse:collapse; }
+th, td { text-align:left; padding:7px 9px; border-bottom:1px solid var(--line); vertical-align:top; }
+th { color:var(--muted); font-size:10px; letter-spacing:.07em; text-transform:uppercase; font-weight:500; background:var(--panel); position:sticky; top:0; }
+.badge { display:inline-block; border:1px solid currentColor; padding:1px 6px; font-size:9px; letter-spacing:.06em; text-transform:uppercase; }
+.badge.confirmed { color:var(--emerald); } .badge.likely { color:var(--amber); } .badge.rejected { color:var(--crimson); } .badge.partial { color:var(--amber); } .badge.discovered { color:var(--steel); } .badge.tested { color:var(--steel); }
+#drawer { width:390px; flex:0 0 390px; background:var(--panel); border-left:1px solid var(--line); transform:translateX(0); transition:margin-right .18s ease; display:flex; flex-direction:column; overflow:hidden; }
+#drawer.closed { margin-right:-390px; }
+.drawer-head { padding:12px 14px; border-bottom:1px solid var(--line); display:flex; align-items:flex-start; gap:10px; }
+.drawer-head h3 { margin:0; font-size:12px; letter-spacing:.08em; text-transform:uppercase; color:var(--accent); word-break:break-word; }
+.drawer-head .close { margin-left:auto; background:none; border:1px solid var(--line2); color:var(--muted); cursor:pointer; padding:2px 7px; }
+.drawer-body { padding:12px 14px; overflow:auto; flex:1; }
+.sec { margin-bottom:14px; }
+.sec h4 { margin:0 0 5px; font-size:9px; letter-spacing:.1em; text-transform:uppercase; color:var(--muted); font-weight:500; }
+.kv { display:grid; grid-template-columns:110px 1fr; gap:3px 8px; }
+.kv dt { color:var(--muted); } .kv dd { margin:0; overflow-wrap:anywhere; }
+pre { margin:0; padding:8px; background:#0A0E12; border:1px solid var(--line); white-space:pre-wrap; word-break:break-word; font-size:10px; line-height:1.45; max-height:230px; overflow:auto; color:#C4D2DE; }
+.copy { background:#12191F; border:1px solid var(--line2); color:var(--muted); padding:2px 7px; cursor:pointer; font-size:9px; margin-bottom:4px; }
+.copy:hover { color:#fff; border-color:var(--accent); }
+.legend { position:absolute; left:12px; bottom:12px; display:flex; gap:12px; align-items:center; background:rgba(11,14,17,.88); border:1px solid var(--line); padding:5px 9px; color:var(--muted); font-size:9px; letter-spacing:.05em; text-transform:uppercase; pointer-events:none; }
+.legend i { display:inline-block; width:7px; height:7px; margin-right:4px; }
+.legend .g { background:var(--emerald); } .legend .a { background:var(--amber); } .legend .r { background:var(--crimson); } .legend .s { background:var(--steel); }
+#empty { position:absolute; inset:0; display:flex; align-items:center; justify-content:center; color:var(--muted); pointer-events:none; font-size:11px; letter-spacing:.06em; }
+</style>
+</head>
+<body>
+<div id="top">
+  <div class="brand">FERAL<span>// FLOW</span></div>
+  <div class="telemetry" id="telemetry"></div>
+  <div class="controls">
+    <button class="btn f1" data-filter="confirmed" title="hotkey 1">1 Confirmed</button>
+    <button class="btn f2" data-filter="likely" title="hotkey 2">2 Likely</button>
+    <button class="btn f3" data-filter="rejected" title="hotkey 3">3 Rejected</button>
+    <button class="btn f4" data-filter="inconclusive" title="hotkey 4">4 Inconclusive</button>
+    <button class="btn" id="viewBtn" title="toggle Flow Graph / Coverage Matrix">Matrix</button>
+    <button class="btn" id="fitBtn" title="hotkey Space">Fit View</button>
+    <label class="toggle"><input type="checkbox" id="follow"> Auto-follow</label>
+  </div>
+</div>
+<div id="wrap">
+  <div id="stage">
+    <svg id="graph">
+      <g id="world"><g id="edges"></g><g id="nodes"></g></g>
+    </svg>
+    <div id="empty">waiting for ledger snapshots...</div>
+    <div class="legend"><span><i class="g"></i>ok</span><span><i class="a"></i>active</span><span><i class="r"></i>blocked</span><span><i class="s"></i>verdict</span></div>
+  </div>
+  <div id="matrix">
+    <h2>Endpoint coverage</h2>
+    <div class="sub">Live ledger matrix. Switch back to Flow Graph for the DAG canvas.</div>
+    <table><thead><tr><th>method</th><th>route</th><th>target</th><th>status</th><th>classes tested</th><th>probes</th><th>confirmed</th></tr></thead><tbody id="matrixRows"></tbody></table>
+  </div>
+  <aside id="drawer" class="closed">
+    <div class="drawer-head"><h3 id="inspectorTitle">INSPECTOR</h3><button class="close" id="closeDrawer">x</button></div>
+    <div class="drawer-body" id="inspector"><div class="sub">Select a node to inspect request/response differentials, curl PoC, chain setup variables, evidence digest or policy block reason.</div></div>
+  </aside>
+</div>
+<script>
+let graphState = { nodes: [], edges: [], metrics: {}, coverage: { endpoints: [] } };
+let view = { tx: 40, ty: 50, k: 0.82 };
+let selectedId = null;
+let activeFilter = null;
+let matrixOpen = false;
+let lastCentered = '';
+
+const stageEl = document.getElementById('stage');
+const svgEl = document.getElementById('graph');
+const worldEl = document.getElementById('world');
+const edgesEl = document.getElementById('edges');
+const nodesEl = document.getElementById('nodes');
+const drawerEl = document.getElementById('drawer');
+const inspectorEl = document.getElementById('inspector');
+const inspectorTitleEl = document.getElementById('inspectorTitle');
+const matrixEl = document.getElementById('matrix');
+const matrixRowsEl = document.getElementById('matrixRows');
+const followEl = document.getElementById('follow');
+
+function esc(value) {
+  return String(value ?? '').replace(/[&<>"']/g, ch => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
+}
+function pretty(value) {
+  try { return typeof value === 'string' ? value : JSON.stringify(value, null, 2); }
+  catch (err) { return String(value); }
+}
+function applyView() {
+  worldEl.setAttribute('transform', `translate(${view.tx} ${view.ty}) scale(${view.k})`);
+}
+function widthOf(node) { return node.kind === 'verdict' ? 170 : 190; }
+function heightOf(node) { return 58; }
+function edgePath(from, to) {
+  const fx = from.x + widthOf(from);
+  const fy = from.y + heightOf(from) / 2;
+  const tx = to.x < fx ? to.x + widthOf(to) : to.x;
+  const ty = to.y + heightOf(to) / 2;
+  const dx = Math.max(45, Math.abs(tx - fx) * 0.45);
+  return `M ${fx} ${fy} C ${fx + dx} ${fy}, ${tx - dx} ${ty}, ${tx} ${ty}`;
+}
+function nodeVisible(node) {
+  if (!activeFilter) return true;
+  if (node.kind === 'verdict') return node.id === activeFilter;
+  return true;
+}
+function renderGraph() {
+  const nodes = graphState.nodes || [];
+  const edges = graphState.edges || [];
+  const byId = new Map(nodes.map(n => [n.id, n]));
+  document.getElementById('empty').style.display = nodes.length ? 'none' : 'flex';
+  edgesEl.innerHTML = edges.map(e => {
+    const from = byId.get(e.from), to = byId.get(e.to);
+    if (!from || !to) return '';
+    if (!nodeVisible(from) || !nodeVisible(to)) return '';
+    const cls = 'edge' + (e.active ? ' active' : '');
+    return `<path class="${cls}" d="${edgePath(from, to)}"></path>`;
+  }).join('');
+  nodesEl.innerHTML = nodes.map(n => {
+    const w = widthOf(n), h = heightOf(n);
+    const m = n.metrics || {};
+    let bits = [];
+    if (m.count) bits.push(`count ${m.count}`);
+    if (m.tokens) bits.push(`${m.tokens} tok`);
+    if (m.latency_ms) bits.push(`${m.latency_ms} ms`);
+    const selected = n.id === selectedId ? ' selected' : '';
+    const dim = nodeVisible(n) ? '' : ' dim';
+    const status = String(n.status || 'idle').replace(/[^a-z0-9_]/gi, '');
+    const label = n.label.length > 27 ? n.label.slice(0, 26) + '…' : n.label;
+    return `<g class="node status-${status}${selected}${dim}" data-id="${esc(n.id)}" transform="translate(${n.x} ${n.y})">
+      <rect class="box" width="${w}" height="${h}" rx="2"></rect>
+      <rect x="9" y="11" width="7" height="7" class="dot" rx="1"></rect>
+      <text x="22" y="17" class="t">${esc(label)}</text>
+      <text x="9" y="34" class="s">${esc(n.kind)} · stage ${esc(n.stage)}</text>
+      <text x="9" y="48" class="m">${esc(bits.join(' | ') || String(n.status || ''))}</text>
+    </g>`;
+  }).join('');
+  nodesEl.querySelectorAll('.node').forEach(el => {
+    el.addEventListener('click', ev => { ev.stopPropagation(); selectNode(el.getAttribute('data-id')); });
+  });
+  renderTelemetry();
+  renderMatrix();
+  if (followEl.checked) followActive();
+}
+function renderTelemetry() {
+  const m = graphState.metrics || {};
+  const cards = [
+    ['confirmed', m.confirmed ?? 0, 'c-emerald'],
+    ['likely', m.likely ?? 0, 'c-amber'],
+    ['rejected', m.rejected ?? 0, 'c-crimson'],
+    ['inconclusive', m.inconclusive ?? 0, 'c-steel'],
+    ['endpoints', m.endpoints ?? 0, ''],
+    ['coverage', (Number(m.coverage_pct || 0)).toFixed(0) + '%', ''],
+    ['total tokens', m.total_tokens ?? 0, ''],
+    ['tok / confirmed', m.tokens_per_confirmed == null ? 'n/a' : m.tokens_per_confirmed, ''],
+  ];
+  document.getElementById('telemetry').innerHTML = cards.map(([label, value, cls]) =>
+    `<div class="metric"><b class="${cls}">${esc(value)}</b><span>${esc(label)}</span></div>`).join('');
+}
+function renderMatrix() {
+  const rows = graphState.endpoints || (graphState.coverage && graphState.coverage.endpoints) || [];
+  if (!rows.length) {
+    matrixRowsEl.innerHTML = '<tr><td colspan="7" class="c-muted">no endpoints in the ledger yet</td></tr>';
+    return;
+  }
+  matrixRowsEl.innerHTML = rows.map(row => {
+    const classes = (row.classes_tested || []).map(esc).join(', ') || '-';
+    return `<tr><td>${esc(row.method)}</td><td>${esc(row.route)}</td><td>${esc(row.target)}</td><td><span class="badge ${esc(row.status)}">${esc(row.status)}</span></td><td>${classes}</td><td>${esc(row.probes_completed)} / ${esc(row.hypotheses_total)}</td><td>${esc(row.confirmed_count)}</td></tr>`;
+  }).join('');
+}
+function fitView() {
+  const nodes = graphState.nodes || [];
+  if (!nodes.length) { view = { tx: 40, ty: 40, k: 1 }; applyView(); return; }
+  let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+  nodes.forEach(n => {
+    minX = Math.min(minX, n.x); minY = Math.min(minY, n.y);
+    maxX = Math.max(maxX, n.x + widthOf(n)); maxY = Math.max(maxY, n.y + heightOf(n));
+  });
+  const rect = stageEl.getBoundingClientRect();
+  const pad = 40;
+  const k = Math.max(0.28, Math.min(1.25, Math.min((rect.width - pad * 2) / (maxX - minX || 1), (rect.height - pad * 2) / (maxY - minY || 1))));
+  view.k = k;
+  view.tx = (rect.width - (maxX - minX) * k) / 2 - minX * k;
+  view.ty = (rect.height - (maxY - minY) * k) / 2 - minY * k;
+  applyView();
+}
+function centerOn(node) {
+  const rect = stageEl.getBoundingClientRect();
+  view.k = Math.max(view.k, 0.85);
+  view.tx = rect.width / 2 - (node.x + widthOf(node) / 2) * view.k;
+  view.ty = rect.height / 2 - (node.y + heightOf(node) / 2) * view.k;
+  applyView();
+}
+function followActive() {
+  const nodes = graphState.nodes || [];
+  const active = nodes.find(n => n.status === 'running') ||
+    nodes.slice().reverse().find(n => ['confirmed', 'success', 'budget_halted'].includes(n.status));
+  if (active && active.id !== lastCentered) {
+    lastCentered = active.id;
+    centerOn(active);
+  }
+}
+function selectNode(id) {
+  const node = (graphState.nodes || []).find(n => n.id === id);
+  if (!node) return;
+  selectedId = id;
+  renderGraph();
+  drawerEl.classList.remove('closed');
+  inspectorTitleEl.textContent = node.label || id;
+  const detail = node.detail || {};
+  let html = '';
+  html += `<div class="sec"><h4>Node</h4><div class="kv"><dt>id</dt><dd>${esc(node.id)}</dd><dt>stage</dt><dd>${esc(node.stage)} · ${esc(node.kind)}</dd><dt>status</dt><dd>${esc(node.status)}</dd><dt>metrics</dt><dd>count ${esc((node.metrics||{}).count || 0)} · ${esc((node.metrics||{}).tokens || 0)} tokens · ${esc((node.metrics||{}).latency_ms || 0)} ms</dd></div></div>`;
+  const handled = new Set(['summary', 'proofs', 'runs', 'hypotheses', 'endpoints', 'policy_blocks', 'retests']);
+  if (detail.summary) html += `<div class="sec"><h4>Summary</h4><div>${esc(detail.summary)}</div></div>`;
+  if (detail.policy_block_reason) html += `<div class="sec"><h4>Policy block reason</h4><pre>${esc(detail.policy_block_reason)}</pre></div>`;
+  if (detail.curl) html += `<div class="sec"><h4>curl PoC</h4><button class="copy" data-copy="${esc(detail.curl)}">copy curl</button><pre>${esc(detail.curl)}</pre></div>`;
+  if (detail.setup) html += `<div class="sec"><h4>2-step extract -&gt; inject variables</h4><pre>${esc(pretty(detail.setup))}</pre></div>`;
+  if (detail.digest) html += `<div class="sec"><h4>SHA-256 evidence digest</h4><pre>${esc(detail.digest)}</pre></div>`;
+  if (detail.request || detail.response) html += `<div class="sec"><h4>HTTP differential</h4><pre>${esc(pretty({request: detail.request, response: detail.response}))}</pre></div>`;
+  if (Array.isArray(detail.proofs) && detail.proofs.length) {
+    html += `<div class="sec"><h4>Proof artifacts (${detail.proofs.length})</h4>` + detail.proofs.map(p => {
+      let out = `<div class="sec"><div class="badge ${esc(p.outcome)}">${esc(p.outcome)}</div> ${esc(p.kind || '')}
+        <pre>${esc(p.evidence)}</pre>`;
+      if (p.curl) out += `<button class="copy" data-copy="${esc(p.curl)}">copy curl</button><pre>${esc(p.curl)}</pre>`;
+      out += `<div class="c-muted">sha256 ${esc(p.digest || '')}</div>`;
+      if (Array.isArray(p.steps) && p.steps.length) out += `<pre>${esc(p.steps.join('\n'))}</pre>`;
+      out += '</div>';
+      return out;
+    }).join('') + '</div>';
+  }
+  if (Array.isArray(detail.runs) && detail.runs.length) {
+    html += `<div class="sec"><h4>Subagent lifecycle</h4><pre>${esc(detail.runs.map(r => `${r.subagent} · ${r.stage} · ${r.status} · ${r.tokens_used} tok · ${r.detail}`).join('\n'))}</pre></div>`;
+  }
+  if (Array.isArray(detail.hypotheses) && detail.hypotheses.length) {
+    html += `<div class="sec"><h4>Hypotheses (${detail.hypotheses.length})</h4><pre>${esc(detail.hypotheses.map(h => `${h.method} ${h.route} [${h.vuln_class}] ${h.actor_role} -> ${h.status}`).join('\n'))}</pre></div>`;
+  }
+  if (Array.isArray(detail.endpoints) && detail.endpoints.length) {
+    html += `<div class="sec"><h4>Surface</h4><pre>${esc(detail.endpoints.map(e => `${e.method} ${e.target}${e.route} (${e.source})${e.shadow ? ' [shadow]' : ''}`).join('\n'))}</pre></div>`;
+  }
+  if (Array.isArray(detail.policy_blocks) && detail.policy_blocks.length) {
+    html += `<div class="sec"><h4>Policy blocks</h4><pre>${esc(detail.policy_blocks.map(b => `${b.violation} @ ${b.target}`).join('\n'))}</pre></div>`;
+  }
+  if (Array.isArray(detail.retests) && detail.retests.length) {
+    html += `<div class="sec"><h4>Retests</h4><pre>${esc(detail.retests.map(r => `${r.outcome}: ${r.summary}`).join('\n'))}</pre></div>`;
+  }
+  const rest = {};
+  Object.keys(detail).forEach(k => { if (!handled.has(k) && k !== 'summary' && k !== 'curl' && k !== 'setup' && k !== 'digest' && k !== 'request' && k !== 'response' && k !== 'source' && k !== 'policy_block_reason') rest[k] = detail[k]; });
+  if (Object.keys(rest).length) html += `<div class="sec"><h4>Detail</h4><pre>${esc(pretty(rest))}</pre></div>`;
+  if (Array.isArray(detail.error) || detail.error) html += `<div class="sec"><h4>Error</h4><pre>${esc(pretty(detail.error))}</pre></div>`;
+  inspectorEl.innerHTML = html;
+  inspectorEl.querySelectorAll('.copy').forEach(btn => btn.addEventListener('click', () => {
+    const text = btn.getAttribute('data-copy') || '';
+    if (navigator.clipboard) navigator.clipboard.writeText(text).catch(() => {});
+    btn.textContent = 'copied';
+    setTimeout(() => { btn.textContent = 'copy'; }, 900);
+  }));
+}
+function applyFilter(value) {
+  activeFilter = activeFilter === value ? null : value;
+  document.querySelectorAll('[data-filter]').forEach(btn => btn.classList.toggle('on', btn.getAttribute('data-filter') === activeFilter));
+  renderGraph();
+}
+function setView(matrix) {
+  matrixOpen = matrix;
+  matrixEl.classList.toggle('open', matrixOpen);
+  document.getElementById('viewBtn').classList.toggle('on', matrixOpen);
+  document.getElementById('viewBtn').textContent = matrixOpen ? 'Flow Graph' : 'Matrix';
+  if (!matrixOpen) renderGraph();
+}
+document.getElementById('fitBtn').addEventListener('click', fitView);
+document.getElementById('viewBtn').addEventListener('click', () => setView(!matrixOpen));
+document.getElementById('closeDrawer').addEventListener('click', () => { selectedId = null; drawerEl.classList.add('closed'); renderGraph(); });
+document.querySelectorAll('[data-filter]').forEach(btn => btn.addEventListener('click', () => applyFilter(btn.getAttribute('data-filter'))));
+window.addEventListener('keydown', ev => {
+  if (ev.target && ['INPUT', 'TEXTAREA'].includes(ev.target.tagName)) return;
+  if (ev.key === ' ') { ev.preventDefault(); fitView(); }
+  if (ev.key === '1') applyFilter('confirmed');
+  if (ev.key === '2') applyFilter('likely');
+  if (ev.key === '3') applyFilter('rejected');
+  if (ev.key === '4') applyFilter('inconclusive');
+  if (ev.key === 'Escape') { selectedId = null; drawerEl.classList.add('closed'); renderGraph(); }
+});
+let drag = null;
+stageEl.addEventListener('mousedown', ev => {
+  if (ev.target.closest('.node')) return;
+  drag = { x: ev.clientX, y: ev.clientY, tx: view.tx, ty: view.ty };
+  stageEl.classList.add('dragging');
+});
+window.addEventListener('mousemove', ev => {
+  if (!drag) return;
+  view.tx = drag.tx + (ev.clientX - drag.x);
+  view.ty = drag.ty + (ev.clientY - drag.y);
+  applyView();
+});
+window.addEventListener('mouseup', () => { drag = null; stageEl.classList.remove('dragging'); });
+stageEl.addEventListener('wheel', ev => {
+  ev.preventDefault();
+  const rect = stageEl.getBoundingClientRect();
+  const mx = ev.clientX - rect.left, my = ev.clientY - rect.top;
+  const factor = ev.deltaY < 0 ? 1.1 : 0.9;
+  const nextK = Math.max(0.22, Math.min(2.4, view.k * factor));
+  view.tx = mx - (mx - view.tx) * (nextK / view.k);
+  view.ty = my - (my - view.ty) * (nextK / view.k);
+  view.k = nextK;
+  applyView();
+}, { passive: false });
+function update(payload) {
+  if (!payload || !Array.isArray(payload.nodes)) return;
+  graphState = payload;
+  renderGraph();
+  if (selectedId) {
+    const still = (graphState.nodes || []).find(n => n.id === selectedId);
+    if (still) selectNode(selectedId);
+  }
+}
+function refresh() {
+  fetch('/api/graph').then(r => r.json()).then(update).catch(() => {});
+}
+const source = new EventSource('/api/events');
+source.addEventListener('graph', ev => { try { update(JSON.parse(ev.data)); } catch (err) {} });
+source.onerror = () => { refresh(); };
+refresh();
+</script>
+</body>
+</html>
