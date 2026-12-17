@@ -1,0 +1,93 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://feral.local/schemas/feral.attestation.v1.schema.json",
+  "title": "FERAL engagement attestation v1",
+  "description": "Signed engagement receipt produced by feral attest.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "engagement_manifest_sha256",
+    "input_artifacts",
+    "policy_audit",
+    "verdict_summary",
+    "proof_digests",
+    "device_action_count",
+    "attestation_sha256"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "feral.attestation.v1"
+    },
+    "engagement_manifest_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "input_artifacts": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["kind", "path_basename", "sha256"],
+        "properties": {
+          "kind": { "type": "string", "minLength": 1 },
+          "path_basename": { "type": "string", "minLength": 1 },
+          "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+        }
+      }
+    },
+    "policy_audit": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["expired", "outside_testing_window", "disallowed_class"],
+      "properties": {
+        "expired": { "type": "integer", "minimum": 0 },
+        "outside_testing_window": { "type": "integer", "minimum": 0 },
+        "disallowed_class": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "verdict_summary": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "confirmed",
+        "likely",
+        "rejected",
+        "inconclusive",
+        "total_tokens",
+        "tokens_per_confirmed_finding"
+      ],
+      "properties": {
+        "confirmed": { "type": "integer", "minimum": 0 },
+        "likely": { "type": "integer", "minimum": 0 },
+        "rejected": { "type": "integer", "minimum": 0 },
+        "inconclusive": { "type": "integer", "minimum": 0 },
+        "total_tokens": { "type": "integer", "minimum": 0 },
+        "tokens_per_confirmed_finding": { "type": ["integer", "null"], "minimum": 0 }
+      }
+    },
+    "proof_digests": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["proof_id", "class", "target", "verdict", "evidence_sha256"],
+        "properties": {
+          "proof_id": { "type": "string", "minLength": 1 },
+          "class": { "type": "string", "minLength": 1 },
+          "target": { "type": "string", "minLength": 1 },
+          "verdict": { "type": "string", "minLength": 1 },
+          "evidence_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+        }
+      }
+    },
+    "device_action_count": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "attestation_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    }
+  }
+}

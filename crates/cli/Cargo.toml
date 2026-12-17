@@ -26,6 +26,7 @@ harness-adapters-mcp = { path = "../adapters/mcp" }
 harness-auth = { path = "../auth" }
 harness-core = { path = "../core" }
 harness-verify = { path = "../verify" }
+reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 serde_yaml.workspace = true
@@ -40,4 +41,6 @@ schemars = "1.2.3"
 
 [dev-dependencies]
 axum.workspace = true
-reqwest.workspace = true
+
+[lints]
+workspace = true

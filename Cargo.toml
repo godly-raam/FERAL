@@ -33,6 +33,9 @@ debug = "line-tables-only"
 [profile.test.package."*"]
 debug = false
 
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
 [workspace.dependencies]
 aes = "0.8"
 async-trait = "0.1"
@@ -43,6 +46,7 @@ chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive"] }
 dotenvy = "0.15"
 rand = "0.8"
+proptest = "1"
 regex = "1"
 rsa = { version = "0.9", features = ["pem"] }
 sha2 = "0.10"

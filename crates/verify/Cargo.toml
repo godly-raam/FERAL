@@ -31,3 +31,7 @@ uuid.workspace = true
 [dev-dependencies]
 axum.workspace = true
 harness-adapters-semgrep = { path = "../adapters/semgrep" }
+proptest.workspace = true
+
+[lints]
+workspace = true

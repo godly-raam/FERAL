@@ -1,0 +1,33 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://feral.local/schemas/feral.proof.v1.schema.json",
+  "title": "FERAL proof artifact v1",
+  "description": "Serialized proof artifact produced by a FERAL verifier.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["kind", "evidence", "reproducible_steps"],
+  "properties": {
+    "schema_version": {
+      "const": "feral.proof.v1"
+    },
+    "kind": {
+      "type": "string",
+      "enum": ["data_leak", "auth_bypass", "callback", "code_exec", "code_vuln"]
+    },
+    "evidence": {
+      "type": "string",
+      "minLength": 1
+    },
+    "reproducible_steps": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "curl": {
+      "type": ["string", "null"]
+    }
+  }
+}

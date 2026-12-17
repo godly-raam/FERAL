@@ -1,4 +1,6 @@
 use std::collections::HashMap;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -15,6 +17,65 @@ use crate::engine::TargetContext;
 use crate::error::VerifyError;
 
 static CONTAINER_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Debug, Default)]
+pub struct SandboxGuard {
+    container_id: Option<String>,
+    dir: Option<PathBuf>,
+}
+
+impl SandboxGuard {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn container(id: impl Into<String>) -> Self {
+        Self {
+            container_id: Some(id.into()),
+            dir: None,
+        }
+    }
+
+    pub fn dir(path: impl Into<PathBuf>) -> Self {
+        Self {
+            container_id: None,
+            dir: Some(path.into()),
+        }
+    }
+
+    pub fn container_id(&self) -> Option<&str> {
+        self.container_id.as_deref()
+    }
+
+    pub fn dir_path(&self) -> Option<&std::path::Path> {
+        self.dir.as_deref()
+    }
+
+    pub fn disarm_container(&mut self) {
+        self.container_id = None;
+    }
+
+    pub fn disarm_dir(&mut self) {
+        self.dir = None;
+    }
+}
+
+impl Drop for SandboxGuard {
+    fn drop(&mut self) {
+        if let Some(id) = self.container_id.take() {
+            let _ = Command::new("docker")
+                .arg("rm")
+                .arg("-f")
+                .arg(&id)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+        if let Some(dir) = self.dir.take() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
 
 pub struct Sandbox {
     docker: Docker,
@@ -114,24 +175,11 @@ impl Sandbox {
                 "docker create returned no container id".to_string(),
             ));
         }
+        let guard = SandboxGuard::container(id.clone());
 
-        if let Err(err) = self
-            .docker
+        self.docker
             .start_container(&id, None::<StartContainerOptions>)
-            .await
-        {
-            let _ = self
-                .docker
-                .remove_container(
-                    &id,
-                    Some(RemoveContainerOptions {
-                        force: true,
-                        ..Default::default()
-                    }),
-                )
-                .await;
-            return Err(err.into());
-        }
+            .await?;
 
         let inspect = self.docker.inspect_container(&id, None).await?;
         let gateway = inspect
@@ -156,26 +204,14 @@ impl Sandbox {
             })?;
 
         let base_url = format!("http://127.0.0.1:{host_port}");
-        if let Err(err) = wait_until_ready(&base_url, self.startup_timeout).await {
-            let _ = self
-                .docker
-                .remove_container(
-                    &id,
-                    Some(RemoveContainerOptions {
-                        force: true,
-                        ..Default::default()
-                    }),
-                )
-                .await;
-            return Err(err);
-        }
+        wait_until_ready(&base_url, self.startup_timeout).await?;
 
         Ok(SandboxedTarget {
             docker: self.docker.clone(),
             id,
             base_url,
             gateway,
-            stopped: false,
+            guard,
         })
     }
 
@@ -204,7 +240,7 @@ pub struct SandboxedTarget {
     id: String,
     base_url: String,
     gateway: Option<String>,
-    stopped: bool,
+    guard: SandboxGuard,
 }
 
 impl SandboxedTarget {
@@ -225,8 +261,7 @@ impl SandboxedTarget {
     }
 
     pub async fn stop(mut self) -> Result<(), VerifyError> {
-        self.stopped = true;
-        if let Err(err) = self
+        match self
             .docker
             .remove_container(
                 &self.id,
@@ -237,32 +272,12 @@ impl SandboxedTarget {
             )
             .await
         {
-            tracing::warn!(container = %self.id, %err, "failed to remove verification container");
+            Ok(()) => self.guard.disarm_container(),
+            Err(err) => {
+                tracing::warn!(container = %self.id, %err, "failed to remove verification container");
+            }
         }
         Ok(())
-    }
-}
-
-impl Drop for SandboxedTarget {
-    fn drop(&mut self) {
-        if self.stopped {
-            return;
-        }
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            let docker = self.docker.clone();
-            let id = self.id.clone();
-            handle.spawn(async move {
-                let _ = docker
-                    .remove_container(
-                        &id,
-                        Some(RemoveContainerOptions {
-                            force: true,
-                            ..Default::default()
-                        }),
-                    )
-                    .await;
-            });
-        }
     }
 }
 
@@ -292,5 +307,24 @@ async fn wait_until_ready(base_url: &str, timeout: Duration) -> Result<(), Verif
             ));
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sandbox_guard_removes_temp_dir_when_dropped_during_unwind() {
+        let root = std::env::temp_dir().join(format!("feral-guard-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(root.join("nested")).expect("temp dir");
+        std::fs::write(root.join("nested/file.txt"), b"proof").expect("file");
+        let tracked = root.clone();
+        let outcome = std::panic::catch_unwind(move || {
+            let _guard = SandboxGuard::dir(tracked);
+            panic!("simulated verify panic");
+        });
+        assert!(outcome.is_err());
+        assert!(!root.exists(), "guard must remove the temp dir on unwind");
     }
 }
