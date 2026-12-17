@@ -1,0 +1,140 @@
+<svg xmlns="&#104;ttp://www.w3.org/2000/svg" width="960" height="280" viewBox="0 0 960 280">
+<defs>
+<radialGradient id="vignette" cx="50%" cy="50%" r="76%"><stop offset="0%" stop-color="#0d1117" stop-opacity="0"/><stop offset="62%" stop-color="#0d1117" stop-opacity="0.18"/><stop offset="100%" stop-color="#0d1117" stop-opacity="1"/></radialGradient>
+</defs>
+<rect width="960" height="280" fill="#0d1117"/>
+<g opacity="0.78">
+<text x="0" y="13" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="11" letter-spacing="0.2" fill="#1f2933">│   \──  │        1/ 6e ░e9    0 0 \ff  ─  01    0x4d   ── ·  1  0░░   6e  7f  │    / 06e 0x4d  · \│ ░0    /   ─    2b 0x4d     1   6e        9a</text>
+<text x="0" y="30" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="11" letter-spacing="0.2" fill="#2b3847"> ─2b ·│9a │\ ││ e9 1         │  9a   7f │ ││     e9    ff │     0x4d     3c  ░      0 ─        d0     1 6e ─    ff  7f 17f \/░ d0  ──\    ░      \</text>
+<text x="0" y="47" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="11" letter-spacing="0.2" fill="#1f2933">│░7f 1   ─ 3c  ─ 0·1 1│ ─\ 11              ·  d0 │─ \ ·02b ░     2b     │  \─         2b  ─     //│0x4d  6e ─0\·       / 0/      ·░\</text>
+<text x="0" y="64" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="11" letter-spacing="0.2" fill="#2b3847">e9  ·  ░│ \  · 6e  ─d0  1  ─·/d0   /  ·      / ─      │   0·   /a1   \   │  ──     ·    ─   │    ░    ─ 0░    ·   ░·│  0x4d   ·1 │\\</text>
+<text x="0" y="81" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="11" letter-spacing="0.2" fill="#1f2933">  a1 ·ff / \    d0 1        12b    ·1        1   ff 3c │/·   / 1\  2b ·      0x4d   0     ·  0x4d / │·1  │ ·     ─7f  \    \/  7f     \         /</text>
+<text x="0" y="98" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="11" letter-spacing="0.2" fill="#2b3847">   9a        a1 /░ ─\9a   ·  ─0e9 ─9a 00│  \1─           \         1\─\ ░/  9a ─│   0  \0 \1     \01       0x4d /░      / /9a       │0d0   ░</text>
+<text x="0" y="115" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="11" letter-spacing="0.2" fill="#1f2933">/░░ │10 ░      ░│1  │\ ─       ·    a1    \   0│   7f   │─ 3c ─│ e9   \ 2b ─  /  ░       ░  e9 │  ░   │ │      0   1  1░│/</text>
+<text x="0" y="132" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="11" letter-spacing="0.2" fill="#2b3847">·a1 ░     /1      7f  7f 1│\0x4d   ░ · \1     ░ │a1  9a   1 0  /─  9a /·   ░ 2b  ·       ·          d0   7f  \░░1·7f        ·1  ─░0 a1 ░   ─  1  │</text>
+<text x="0" y="149" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="11" letter-spacing="0.2" fill="#1f2933">│  1 │      ░   / \0       7f   ─ff · /    ░─    6e    1ff      7f    ─e9   7f   ·      ░░  │ 0 e9 /░  1   00x4d /9a   │          3c ░│6e  ·│  /</text>
+<text x="0" y="166" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="11" letter-spacing="0.2" fill="#2b3847"> 0   /  0/░  ·      0\\d0      00 0 16e d0  │1│3c 0  ff  1·─0d0   ff    1/6e   · \   · ─  │  a1 \·6e    │1\    ─ 0        7f  1│░  0   0/</text>
+<text x="0" y="183" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="11" letter-spacing="0.2" fill="#1f2933">  ─\   d0 \  /2b 0   │─ 0·  a1   1 1\   9a  7f  ─ 0  1             0   │ 3c   0   1 ·   \2b    0x4d     d0  e9 ░ │· /░0x4d ░│·│ff      ·0 │░│</text>
+<text x="0" y="200" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="11" letter-spacing="0.2" fill="#2b3847">   /   11░ ─   1·░·░     1 │a1 07f ░  │  /─0x4d ─·  \     ░  │ a1      2b  │1   0 // d0     / │1  6e  ─  /1│       7f 3c │ ·  2b   ░ 7f ─    ·  │7f</text>
+<text x="0" y="217" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="11" letter-spacing="0.2" fill="#1f2933">01░ 0── \ ─2b ░    1  0░ \·   e9 ff  0░    ░/│ a1   ░─  ░      1 \  ░  //  9a \       1     a1  ░  \10x4d   0\    ─ │ · 0 1 ─ │1     7f</text>
+<text x="0" y="234" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="11" letter-spacing="0.2" fill="#2b3847">│  1   │d0 ·       9a  d0     2b  ░    6e       a1 │   ·         /e9  ░        │·ff    1  ░  1           1   e9 /   ─    /        ─1   \e9     · ─</text>
+<text x="0" y="251" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="11" letter-spacing="0.2" fill="#1f2933"> 00\─·     ·2b 0      /     7f  ░   │          a1           6e · 0 9a  │2b  ░  \d0 \░0   1  │  9a  0    1       ░     a1      │\  1 /6e 00 \</text>
+<text x="0" y="268" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="11" letter-spacing="0.2" fill="#2b3847">    ░\ \   ─ │ 03c     │ 7f  ─░ ░ \ ─ 16e   1 1│0x4d a1  ─  3c     1─·  ─    2b   │0    \  ░ ░·   \      ░         0x4d  │   ░  1  //·2b ─ / ·</text>
+<text x="0" y="285" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="11" letter-spacing="0.2" fill="#1f2933">   1        ·     d0    /─│e9        9a  0x4d      │       │     ─9a   1│   ──    │/      ░    · ░ 6e   9a     ·  \░·/    ─·  0x4d   ░3c   d0  ░</text>
+</g>
+<path d="M 28 54 L 112 54 L 132 74 L 196 74" fill="none" stroke="#24303d" stroke-width="1" opacity="0.42"/>
+<path d="M 760 48 L 842 48 L 864 70 L 932 70" fill="none" stroke="#24303d" stroke-width="1" opacity="0.42"/>
+<path d="M 44 224 L 116 224 L 138 204 L 208 204" fill="none" stroke="#24303d" stroke-width="1" opacity="0.34"/>
+<path d="M 742 206 L 814 206 L 840 230 L 934 230" fill="none" stroke="#24303d" stroke-width="1" opacity="0.34"/>
+<path d="M 208 168 L 256 140 L 328 140" fill="none" stroke="#24303d" stroke-width="1" opacity="0.28"/>
+<path d="M 628 140 L 690 112 L 752 112" fill="none" stroke="#24303d" stroke-width="1" opacity="0.28"/>
+<rect x="110" y="52" width="4" height="4" fill="#24303d" opacity="0.5"/>
+<rect x="194" y="72" width="4" height="4" fill="#24303d" opacity="0.5"/>
+<rect x="840" y="46" width="4" height="4" fill="#24303d" opacity="0.5"/>
+<rect x="930" y="68" width="4" height="4" fill="#24303d" opacity="0.5"/>
+<rect x="136" y="202" width="4" height="4" fill="#24303d" opacity="0.5"/>
+<rect x="206" y="202" width="4" height="4" fill="#24303d" opacity="0.5"/>
+<rect x="838" y="228" width="4" height="4" fill="#24303d" opacity="0.5"/>
+<rect x="932" y="228" width="4" height="4" fill="#24303d" opacity="0.5"/>
+<rect x="254" y="138" width="4" height="4" fill="#24303d" opacity="0.5"/>
+<rect x="326" y="138" width="4" height="4" fill="#24303d" opacity="0.5"/>
+<rect x="688" y="110" width="4" height="4" fill="#24303d" opacity="0.5"/>
+<rect x="750" y="110" width="4" height="4" fill="#24303d" opacity="0.5"/>
+<rect width="960" height="280" fill="url(#vignette)"/>
+<rect x="280" y="58" width="24" height="4" fill="#3fb950"/>
+<rect x="330" y="58" width="14" height="4" fill="#f0883e"/>
+<rect x="386" y="58" width="28" height="4" fill="#3fb950"/>
+<rect x="462" y="58" width="14" height="4" fill="#f85149"/>
+<rect x="514" y="58" width="22" height="4" fill="#f0883e"/>
+<rect x="584" y="58" width="26" height="4" fill="#3fb950"/>
+<rect x="642" y="58" width="16" height="4" fill="#f0883e"/>
+<rect x="284" y="64" width="4" height="4" fill="#3fb950" opacity="0.9"/>
+<rect x="326" y="65" width="3" height="3" fill="#f0883e" opacity="0.9"/>
+<rect x="436" y="64" width="4" height="4" fill="#3fb950" opacity="0.9"/>
+<rect x="620" y="65" width="3" height="3" fill="#f85149" opacity="0.9"/>
+<rect x="278" y="76" width="12" height="12" fill="#c9d1d9"/>
+<rect x="292" y="76" width="12" height="12" fill="#c9d1d9"/>
+<rect x="306" y="76" width="12" height="12" fill="#c9d1d9"/>
+<rect x="320" y="76" width="12" height="12" fill="#3fb950"/>
+<rect x="334" y="76" width="12" height="12" fill="#c9d1d9"/>
+<rect x="278" y="90" width="12" height="12" fill="#c9d1d9"/>
+<rect x="278" y="104" width="12" height="12" fill="#c9d1d9"/>
+<rect x="278" y="118" width="12" height="12" fill="#c9d1d9"/>
+<rect x="292" y="118" width="12" height="12" fill="#c9d1d9"/>
+<rect x="306" y="118" width="12" height="12" fill="#c9d1d9"/>
+<rect x="320" y="118" width="12" height="12" fill="#c9d1d9"/>
+<rect x="278" y="132" width="12" height="12" fill="#c9d1d9"/>
+<rect x="278" y="146" width="12" height="12" fill="#c9d1d9"/>
+<rect x="278" y="160" width="12" height="12" fill="#c9d1d9"/>
+<rect x="362" y="76" width="12" height="12" fill="#c9d1d9"/>
+<rect x="376" y="76" width="12" height="12" fill="#c9d1d9"/>
+<rect x="390" y="76" width="12" height="12" fill="#c9d1d9"/>
+<rect x="404" y="76" width="12" height="12" fill="#c9d1d9"/>
+<rect x="418" y="76" width="12" height="12" fill="#f0883e"/>
+<rect x="362" y="90" width="12" height="12" fill="#c9d1d9"/>
+<rect x="362" y="104" width="12" height="12" fill="#c9d1d9"/>
+<rect x="362" y="118" width="12" height="12" fill="#c9d1d9"/>
+<rect x="376" y="118" width="12" height="12" fill="#c9d1d9"/>
+<rect x="390" y="118" width="12" height="12" fill="#c9d1d9"/>
+<rect x="404" y="118" width="12" height="12" fill="#c9d1d9"/>
+<rect x="362" y="132" width="12" height="12" fill="#c9d1d9"/>
+<rect x="362" y="146" width="12" height="12" fill="#c9d1d9"/>
+<rect x="362" y="160" width="12" height="12" fill="#c9d1d9"/>
+<rect x="376" y="160" width="12" height="12" fill="#c9d1d9"/>
+<rect x="390" y="160" width="12" height="12" fill="#c9d1d9"/>
+<rect x="404" y="160" width="12" height="12" fill="#c9d1d9"/>
+<rect x="418" y="160" width="12" height="12" fill="#c9d1d9"/>
+<rect x="446" y="76" width="12" height="12" fill="#c9d1d9"/>
+<rect x="460" y="76" width="12" height="12" fill="#c9d1d9"/>
+<rect x="474" y="76" width="12" height="12" fill="#c9d1d9"/>
+<rect x="488" y="76" width="12" height="12" fill="#c9d1d9"/>
+<rect x="446" y="90" width="12" height="12" fill="#c9d1d9"/>
+<rect x="502" y="90" width="12" height="12" fill="#c9d1d9"/>
+<rect x="446" y="104" width="12" height="12" fill="#c9d1d9"/>
+<rect x="502" y="104" width="12" height="12" fill="#c9d1d9"/>
+<rect x="446" y="118" width="12" height="12" fill="#c9d1d9"/>
+<rect x="460" y="118" width="12" height="12" fill="#c9d1d9"/>
+<rect x="474" y="118" width="12" height="12" fill="#c9d1d9"/>
+<rect x="488" y="118" width="12" height="12" fill="#c9d1d9"/>
+<rect x="446" y="132" width="12" height="12" fill="#c9d1d9"/>
+<rect x="474" y="132" width="12" height="12" fill="#c9d1d9"/>
+<rect x="446" y="146" width="12" height="12" fill="#c9d1d9"/>
+<rect x="488" y="146" width="12" height="12" fill="#c9d1d9"/>
+<rect x="446" y="160" width="12" height="12" fill="#c9d1d9"/>
+<rect x="502" y="160" width="12" height="12" fill="#c9d1d9"/>
+<rect x="544" y="76" width="12" height="12" fill="#c9d1d9"/>
+<rect x="558" y="76" width="12" height="12" fill="#c9d1d9"/>
+<rect x="572" y="76" width="12" height="12" fill="#c9d1d9"/>
+<rect x="530" y="90" width="12" height="12" fill="#c9d1d9"/>
+<rect x="586" y="90" width="12" height="12" fill="#c9d1d9"/>
+<rect x="530" y="104" width="12" height="12" fill="#c9d1d9"/>
+<rect x="586" y="104" width="12" height="12" fill="#c9d1d9"/>
+<rect x="530" y="118" width="12" height="12" fill="#c9d1d9"/>
+<rect x="544" y="118" width="12" height="12" fill="#c9d1d9"/>
+<rect x="558" y="118" width="12" height="12" fill="#c9d1d9"/>
+<rect x="572" y="118" width="12" height="12" fill="#c9d1d9"/>
+<rect x="586" y="118" width="12" height="12" fill="#c9d1d9"/>
+<rect x="530" y="132" width="12" height="12" fill="#c9d1d9"/>
+<rect x="586" y="132" width="12" height="12" fill="#c9d1d9"/>
+<rect x="530" y="146" width="12" height="12" fill="#c9d1d9"/>
+<rect x="586" y="146" width="12" height="12" fill="#c9d1d9"/>
+<rect x="530" y="160" width="12" height="12" fill="#c9d1d9"/>
+<rect x="586" y="160" width="12" height="12" fill="#c9d1d9"/>
+<rect x="614" y="76" width="12" height="12" fill="#f85149"/>
+<rect x="614" y="90" width="12" height="12" fill="#c9d1d9"/>
+<rect x="614" y="104" width="12" height="12" fill="#c9d1d9"/>
+<rect x="614" y="118" width="12" height="12" fill="#c9d1d9"/>
+<rect x="614" y="132" width="12" height="12" fill="#c9d1d9"/>
+<rect x="614" y="146" width="12" height="12" fill="#c9d1d9"/>
+<rect x="614" y="160" width="12" height="12" fill="#c9d1d9"/>
+<rect x="628" y="160" width="12" height="12" fill="#c9d1d9"/>
+<rect x="642" y="160" width="12" height="12" fill="#c9d1d9"/>
+<rect x="656" y="160" width="12" height="12" fill="#c9d1d9"/>
+<rect x="670" y="160" width="12" height="12" fill="#c9d1d9"/>
+<rect x="265" y="206" width="430" height="34" fill="#111820" stroke="#2b3847" stroke-width="1"/>
+<rect x="265" y="206" width="4" height="34" fill="#3fb950"/>
+<rect x="691" y="206" width="4" height="34" fill="#f0883e"/>
+<rect x="281" y="220" width="6" height="6" fill="#3fb950"/>
+<rect x="673" y="220" width="6" height="6" fill="#f85149"/>
+<text x="480" y="228" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="13" font-weight="700" letter-spacing="1.1" fill="#e6edf3">12/12 CRATES · ZERO UNSAFE · SINGLE BINARY</text>
+</svg>
