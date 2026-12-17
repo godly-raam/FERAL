@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use chrono::Utc;
+use time::OffsetDateTime;
 
 use harness_core::chain::ChainSetup;
 use harness_core::ledger::{Ledger, ResourceObject};
@@ -94,7 +94,7 @@ impl ObjectBucket {
                 resource_type: resource_type.to_string(),
                 role: role.to_string(),
                 object_id: object_id.to_string(),
-                timestamp: Utc::now(),
+                timestamp: OffsetDateTime::now_utc(),
             })
             .await?;
         Ok(true)
@@ -346,7 +346,7 @@ impl ChainVerifier {
                         resource_type: resource_type.to_string(),
                         role: role.to_string(),
                         object_id: value.clone(),
-                        timestamp: Utc::now(),
+                        timestamp: OffsetDateTime::now_utc(),
                     })
                     .await
                 {

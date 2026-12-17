@@ -3,8 +3,8 @@ use std::net::IpAddr;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use chrono::Utc;
 use serde::Deserialize;
+use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::attestation::sha256_hex;
@@ -82,7 +82,7 @@ impl DeviceExecutor {
         args: &[String],
         ledger: &Ledger,
     ) -> Result<DeviceOutput, HarnessError> {
-        let now = Utc::now();
+        let now = OffsetDateTime::now_utc();
         if let Some(violation) = self.scope.time_violation(now) {
             return Err(HarnessError::Config(format!(
                 "system clearance authorization policy: {violation}"

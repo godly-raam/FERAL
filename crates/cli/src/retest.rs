@@ -45,7 +45,7 @@ pub(crate) async fn run(
         .with_rate_limit(config.scope.max_requests_per_sec)
         .with_authorization(config.scope.authorization().map_err(HarnessError::Config)?)
         .with_destructive(config.scope.allow_destructive);
-    if let Some(violation) = scope.time_violation(chrono::Utc::now()) {
+    if let Some(violation) = scope.time_violation(time::OffsetDateTime::now_utc()) {
         return Err(HarnessError::Config(format!(
             "engagement authorization policy: {violation}"
         )));
@@ -104,7 +104,9 @@ pub(crate) async fn retest_proof(
     rate: &HostRateLimiter,
     item: ConfirmedProof,
 ) -> Result<RetestRecord, HarnessError> {
-    if let Some(violation) = scope.policy_violation(item.finding.hypothesis, chrono::Utc::now()) {
+    if let Some(violation) =
+        scope.policy_violation(item.finding.hypothesis, time::OffsetDateTime::now_utc())
+    {
         ledger
             .record_policy_block(violation.as_str(), &item.finding.endpoint_or_target)
             .await?;
@@ -365,7 +367,7 @@ fn record_json(record: &RetestRecord) -> serde_json::Value {
         "outcome": record.outcome.as_str(),
         "summary": record.summary,
         "error_detail": record.error_detail,
-        "created_at": record.created_at.to_rfc3339(),
+        "created_at": harness_core::ledger::rfc3339(record.created_at),
     })
 }
 

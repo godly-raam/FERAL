@@ -15,6 +15,7 @@ use crate::ledger::{
 };
 use crate::scope::{self, Scope};
 use crate::skills::SkillSet;
+use crate::task_graph::{setup_task_id, task_id, TaskGraph, TaskNode, TaskStatus};
 use crate::tool::{SecurityTool, ToolCapabilities, ToolMode, ToolTask, VulnClass};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -27,6 +28,7 @@ pub struct SweepFinding {
     pub steps: Vec<String>,
     pub curl: Option<String>,
     pub tokens: u64,
+    pub response_summary: Option<String>,
 }
 
 #[async_trait]
@@ -500,7 +502,7 @@ impl Orchestrator {
         scope: &Scope,
         enabled_tools: &[String],
     ) -> Result<EngagementSummary, HarnessError> {
-        if let Some(violation) = scope.time_violation(chrono::Utc::now()) {
+        if let Some(violation) = scope.time_violation(time::OffsetDateTime::now_utc()) {
             return Err(HarnessError::Config(format!(
                 "engagement authorization policy: {violation}"
             )));
@@ -524,9 +526,19 @@ impl Orchestrator {
         let mut claimed: HashSet<String> = HashSet::new();
         let mut skipped: HashSet<String> = HashSet::new();
         let mut swept: HashSet<(String, &'static str)> = HashSet::new();
+        let mut task_graph = TaskGraph::from_nodes(self.ledger.task_nodes().await?);
 
         let mut plan_scope = scope.clone();
         for iteration in 0..self.max_iterations {
+            if iteration > 0 {
+                let changed = task_graph.replan_failed();
+                for id in changed {
+                    let node = task_graph.node(&id).cloned();
+                    if let Some(node) = node {
+                        self.ledger.record_task_node(&node).await?;
+                    }
+                }
+            }
             if iteration == 0 {
                 subagents
                     .begin(
@@ -566,7 +578,8 @@ impl Orchestrator {
                     )
                     .await?;
                 let before_rejected = summary.rejected;
-                self.sweep(scope, &mut summary, &mut swept).await?;
+                self.sweep(scope, &mut summary, &mut swept, &mut task_graph)
+                    .await?;
                 let status = if self.sweeper.is_some() {
                     "success"
                 } else {
@@ -642,15 +655,39 @@ impl Orchestrator {
 
             let mut queue: Vec<Hypothesis> = Vec::new();
             for hypothesis in hypotheses.into_iter().map(normalize_hypothesis) {
+                let key = hypothesis.dedupe_key();
+                let (task, _setup_task, inserted) =
+                    ensure_hypothesis_tasks(&mut task_graph, &hypothesis);
+                let fresh_task = inserted.contains(&task);
+                for id in inserted {
+                    persist_task(&self.ledger, &task_graph, &id).await?;
+                }
                 if swept.contains(&(hypothesis.route.clone(), hypothesis.class.as_str())) {
+                    if fresh_task
+                        && task_graph
+                            .node(&task)
+                            .map(|node| node.status == TaskStatus::Pending)
+                            .unwrap_or(false)
+                        && task_graph.mark_pruned(&task, "already covered by sweep")
+                    {
+                        persist_task(&self.ledger, &task_graph, &task).await?;
+                    }
                     continue;
                 }
-                let key = hypothesis.dedupe_key();
                 let known =
                     !claimed.insert(key.clone()) || self.ledger.hypothesis_seen(&key).await?;
                 if known {
                     if iteration == 0 && skipped.insert(key.clone()) {
                         summary.skipped_duplicates += 1;
+                    }
+                    if fresh_task
+                        && task_graph
+                            .node(&task)
+                            .map(|node| node.status == TaskStatus::Pending)
+                            .unwrap_or(false)
+                        && task_graph.mark_pruned(&task, "duplicate hypothesis")
+                    {
+                        persist_task(&self.ledger, &task_graph, &task).await?;
                     }
                     tracing::info!(
                         key = %key,
@@ -699,6 +736,7 @@ impl Orchestrator {
                     &mut invocations,
                     &mut summary,
                     &plan_scope,
+                    &mut task_graph,
                 )
                 .await?;
             subagents
@@ -738,6 +776,7 @@ impl Orchestrator {
         scope: &Scope,
         summary: &mut EngagementSummary,
         swept: &mut HashSet<(String, &'static str)>,
+        task_graph: &mut TaskGraph,
     ) -> Result<(), HarnessError> {
         let Some(sweeper) = &self.sweeper else {
             return Ok(());
@@ -758,6 +797,36 @@ impl Orchestrator {
                 finding.tokens,
             );
             self.ledger.record(&entry).await?;
+            let route = route_template(&finding.endpoint);
+            let task = task_id(&format!(
+                "matrix:{}:{}:{}",
+                finding.endpoint,
+                finding.class.as_str(),
+                route
+            ));
+            let task_status = match finding.verdict {
+                AttemptResult::Confirmed | AttemptResult::Likely => TaskStatus::Verified,
+                AttemptResult::Rejected | AttemptResult::Inconclusive => TaskStatus::Failed,
+                _ => TaskStatus::Pending,
+            };
+            let node = TaskNode::new(
+                task.clone(),
+                format!("matrix {} {}", finding.class.as_str(), route),
+                finding.endpoint.clone(),
+                "GET",
+                route.clone(),
+                finding.class.as_str(),
+            )
+            .with_status(task_status)
+            .with_detail(finding.evidence.clone());
+            if task_graph.ensure_node(node) {
+                persist_task(&self.ledger, task_graph, &task).await?;
+            }
+            if let Some(summary) = &finding.response_summary {
+                self.ledger
+                    .record_response_digest(&finding.endpoint, &route, summary)
+                    .await?;
+            }
             if finding.verdict != AttemptResult::Tried {
                 let mut proof = ProofRecord::new(
                     entry.id,
@@ -950,6 +1019,7 @@ impl Orchestrator {
         live
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn dispatch(
         &self,
         queue: Vec<Hypothesis>,
@@ -958,6 +1028,7 @@ impl Orchestrator {
         invocations: &mut u64,
         summary: &mut EngagementSummary,
         plan_scope: &Scope,
+        task_graph: &mut TaskGraph,
     ) -> Result<(usize, bool), HarnessError> {
         let permits = Arc::new(Semaphore::new(self.max_concurrency));
         let rate = Arc::new(crate::scope::HostRateLimiter::new(self.requests_per_second));
@@ -968,7 +1039,8 @@ impl Orchestrator {
         loop {
             while agents.len() < self.max_concurrency {
                 let Some(next) = queue.peek() else { break };
-                let violation = plan_scope.policy_violation(next.class, chrono::Utc::now());
+                let violation =
+                    plan_scope.policy_violation(next.class, time::OffsetDateTime::now_utc());
                 if let Some(violation) = violation {
                     let Some(hypothesis) = queue.next() else {
                         break;
@@ -1004,6 +1076,10 @@ impl Orchestrator {
                             status: "error".to_string(),
                         })
                         .await?;
+                    let task = task_id(&hypothesis.dedupe_key());
+                    if task_graph.mark_pruned(&task, &detail) {
+                        persist_task(&self.ledger, task_graph, &task).await?;
+                    }
                     tracing::warn!(
                         target = %hypothesis.target,
                         class = %hypothesis.class,
@@ -1053,12 +1129,26 @@ impl Orchestrator {
                     status: "claimed".to_string(),
                 };
                 self.ledger.record_hypothesis(&record).await?;
+                let key = hypothesis.dedupe_key();
+                let task = task_id(&key);
+                let setup_task = hypothesis.setup.as_ref().map(|_| setup_task_id(&key));
+                if task_graph.mark_running(&task, "dispatched") {
+                    persist_task(&self.ledger, task_graph, &task).await?;
+                }
+                if let Some(setup_id) = &setup_task {
+                    if task_graph.mark_running(setup_id, "dispatched setup") {
+                        persist_task(&self.ledger, task_graph, setup_id).await?;
+                    }
+                }
 
                 agents.spawn(async move {
-                    let Ok(_permit) = permits.acquire_owned().await else {
-                        return TaskOutcome::Error { invoked: false };
+                    let outcome = match permits.acquire_owned().await {
+                        Ok(_permit) => {
+                            run_hypothesis(registry, ledger, agent_id, env, hypothesis).await
+                        }
+                        Err(_) => TaskOutcome::Error { invoked: false },
                     };
-                    run_hypothesis(registry, ledger, agent_id, env, hypothesis).await
+                    (task, setup_task, outcome)
                 });
             }
 
@@ -1066,14 +1156,18 @@ impl Orchestrator {
                 break;
             };
             match joined {
-                Ok(TaskOutcome::Attempted {
-                    pending,
-                    confirmed,
-                    likely,
-                    rejected,
-                    inconclusive,
-                    cost_tokens,
-                }) => {
+                Ok((
+                    task,
+                    setup_task,
+                    TaskOutcome::Attempted {
+                        pending,
+                        confirmed,
+                        likely,
+                        rejected,
+                        inconclusive,
+                        cost_tokens,
+                    },
+                )) => {
                     summary.attempted += 1;
                     tokens.settle(cost_tokens);
                     summary.confirmed += confirmed;
@@ -1081,12 +1175,36 @@ impl Orchestrator {
                     summary.rejected += rejected;
                     summary.inconclusive += inconclusive;
                     summary.candidates += pending + confirmed + likely + rejected + inconclusive;
+                    let status = if confirmed > 0 || likely > 0 {
+                        TaskStatus::Verified
+                    } else {
+                        TaskStatus::Failed
+                    };
+                    let detail = format!(
+                        "confirmed={confirmed}, likely={likely}, rejected={rejected}, inconclusive={inconclusive}, pending={pending}"
+                    );
+                    if task_graph.mark(&task, status, &detail) {
+                        persist_task(&self.ledger, task_graph, &task).await?;
+                    }
+                    if let Some(setup_id) = &setup_task {
+                        if task_graph.mark(setup_id, status, &detail) {
+                            persist_task(&self.ledger, task_graph, setup_id).await?;
+                        }
+                    }
                 }
-                Ok(TaskOutcome::Error { invoked }) => {
+                Ok((task, setup_task, TaskOutcome::Error { invoked })) => {
                     summary.errors += 1;
                     tokens.refund();
                     if !invoked {
                         *invocations = invocations.saturating_sub(1);
+                    }
+                    if task_graph.mark_failed(&task, "task failed before verification") {
+                        persist_task(&self.ledger, task_graph, &task).await?;
+                    }
+                    if let Some(setup_id) = &setup_task {
+                        if task_graph.mark_failed(setup_id, "setup failed before verification") {
+                            persist_task(&self.ledger, task_graph, setup_id).await?;
+                        }
                     }
                 }
                 Err(err) => {
@@ -1100,6 +1218,61 @@ impl Orchestrator {
         let blocked = queue.peek().is_some();
         Ok((ran, blocked))
     }
+}
+
+async fn persist_task(
+    ledger: &Ledger,
+    task_graph: &TaskGraph,
+    id: &str,
+) -> Result<(), HarnessError> {
+    if let Some(node) = task_graph.node(id) {
+        ledger.record_task_node(node).await?;
+    }
+    Ok(())
+}
+
+fn ensure_hypothesis_tasks(
+    task_graph: &mut TaskGraph,
+    hypothesis: &Hypothesis,
+) -> (String, Option<String>, Vec<String>) {
+    let key = hypothesis.dedupe_key();
+    let attack = task_id(&key);
+    let mut inserted = Vec::new();
+    let setup = hypothesis.setup.as_ref().map(|setup| {
+        let id = setup_task_id(&key);
+        let node = TaskNode::new(
+            id.clone(),
+            format!("setup {} {} {}", setup.role, setup.method, setup.location),
+            hypothesis.target.clone(),
+            setup.method.clone(),
+            setup.location.clone(),
+            "setup",
+        );
+        if task_graph.ensure_node(node) {
+            inserted.push(id.clone());
+        }
+        id
+    });
+    let mut node = TaskNode::new(
+        attack.clone(),
+        format!(
+            "{} {} {}",
+            hypothesis.method,
+            hypothesis.route,
+            hypothesis.class.as_str()
+        ),
+        hypothesis.target.clone(),
+        hypothesis.method.clone(),
+        hypothesis.route.clone(),
+        hypothesis.class.as_str(),
+    );
+    if let Some(setup_id) = &setup {
+        node = node.with_parents(vec![setup_id.clone()]);
+    }
+    if task_graph.ensure_node(node) {
+        inserted.push(attack.clone());
+    }
+    (attack, setup, inserted)
 }
 
 fn base_url_of(location: &str) -> Option<String> {

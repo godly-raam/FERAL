@@ -194,22 +194,43 @@ mod tests {
     #[test]
     fn state_diff_ignores_volatile_metadata_fields() {
         let pre = json!({
-            "data": { "id": 2, "total": 42, "updated_at": "2026-01-01T00:00:00Z" },
+            "data": {
+                "id": 2,
+                "total": 42,
+                "created_at": "2026-01-01T00:00:00Z",
+                "updated_at": "2026-01-01T00:00:00Z"
+            },
             "request_id": "abc-1",
             "nonce": 111,
+            "date": "Thu, 01 Jan 2026 00:00:00 GMT",
+            "etag": "\"abc\"",
             "timestamp": 1000
         });
         let post = json!({
-            "data": { "id": 2, "total": 42, "updated_at": "2026-01-01T00:00:05Z" },
+            "data": {
+                "id": 2,
+                "total": 42,
+                "created_at": "2026-01-01T00:00:05Z",
+                "updated_at": "2026-01-01T00:00:05Z"
+            },
             "request_id": "xyz-2",
             "nonce": 999,
+            "date": "Thu, 01 Jan 2026 00:00:05 GMT",
+            "etag": "\"xyz\"",
             "timestamp": 2000
         });
         assert!(!state_changed(&pre, &post));
         let changed = json!({
-            "data": { "id": 2, "total": 43, "updated_at": "2026-01-01T00:00:05Z" },
+            "data": {
+                "id": 2,
+                "total": 43,
+                "created_at": "2026-01-01T00:00:05Z",
+                "updated_at": "2026-01-01T00:00:05Z"
+            },
             "request_id": "xyz-2",
             "nonce": 999,
+            "date": "Thu, 01 Jan 2026 00:00:05 GMT",
+            "etag": "\"xyz\"",
             "timestamp": 2000
         });
         assert!(state_changed(&pre, &changed));

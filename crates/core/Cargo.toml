@@ -8,7 +8,7 @@ description = "Core traits, ledger and orchestrator for the AI security harness"
 
 [dependencies]
 async-trait.workspace = true
-chrono.workspace = true
+time.workspace = true
 regex.workspace = true
 reqwest.workspace = true
 serde.workspace = true

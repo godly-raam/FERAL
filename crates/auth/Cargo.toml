@@ -8,7 +8,7 @@ description = "Auth contexts, request templates, HTTP replay probes and session 
 
 [dependencies]
 base64.workspace = true
-harness-core = { path = "../core" }
+harness-core = { version = "0.1.0", path = "../core" }
 regex.workspace = true
 reqwest.workspace = true
 serde_json.workspace = true

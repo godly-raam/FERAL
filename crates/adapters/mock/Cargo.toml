@@ -8,7 +8,7 @@ description = "Deterministic mock adapter used to prove the orchestrator loop"
 
 [dependencies]
 async-trait.workspace = true
-harness-core = { path = "../../core" }
+harness-core = { version = "0.1.0", path = "../../core" }
 tokio.workspace = true
 
 [lints]

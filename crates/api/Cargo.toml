@@ -8,9 +8,8 @@ description = "Axum control plane and live ledger dashboard"
 
 [dependencies]
 axum.workspace = true
-harness-core = { path = "../core" }
+harness-core = { version = "0.1.0", path = "../core" }
 serde_json.workspace = true
-sha2.workspace = true
 tokio.workspace = true
 tokio-stream.workspace = true
 

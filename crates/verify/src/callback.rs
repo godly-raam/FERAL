@@ -7,10 +7,8 @@ use async_trait::async_trait;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use cfb_mode::Decryptor;
-use rand::rngs::OsRng;
-use rand::RngCore;
 use rsa::pkcs8::{EncodePublicKey, LineEnding};
-use rsa::{Oaep, RsaPrivateKey, RsaPublicKey};
+use rsa::{Generate, PrivateKey, PublicKey};
 use serde_json::{json, Value};
 use sha2::Sha256;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -249,7 +247,7 @@ pub struct InteractshProvider {
     correlation: String,
     secret: String,
     token: Option<String>,
-    private_key: RsaPrivateKey,
+    private_key: PrivateKey,
 }
 
 impl std::fmt::Debug for InteractshProvider {
@@ -287,10 +285,8 @@ impl InteractshProvider {
             )));
         }
 
-        let mut rng = OsRng;
-        let private_key = RsaPrivateKey::new(&mut rng, 2048)
-            .map_err(|err| VerifyError::Response(format!("interactsh keypair failed: {err}")))?;
-        let pem = RsaPublicKey::from(&private_key)
+        let private_key = PrivateKey::generate();
+        let pem = PublicKey::from(&private_key)
             .to_public_key_pem(LineEnding::LF)
             .map_err(|err| {
                 VerifyError::Response(format!("interactsh public key PEM failed: {err}"))
@@ -347,10 +343,7 @@ impl InteractshProvider {
             .and_then(Value::as_str)
             .filter(|key| !key.is_empty())?;
         let encrypted = BASE64.decode(encoded).ok()?;
-        let key = self
-            .private_key
-            .decrypt(Oaep::new::<Sha256>(), &encrypted)
-            .ok()?;
+        let key = self.private_key.oaep_decrypt::<Sha256>(&encrypted).ok()?;
         (key.len() == 32).then_some(key)
     }
 
@@ -394,7 +387,7 @@ fn decrypt_item(payload: &str, key: &[u8]) -> Option<Value> {
 fn correlation_id() -> String {
     const CHARSET: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789";
     let mut bytes = [0u8; 20];
-    OsRng.fill_bytes(&mut bytes);
+    getrandom::fill(&mut bytes).expect("os rng");
     bytes
         .iter()
         .map(|byte| CHARSET[*byte as usize % CHARSET.len()] as char)
@@ -865,14 +858,13 @@ mod tests {
         use axum::routing::{get, post};
         use axum::{Json, Router};
         use cfb_mode::Encryptor;
-        use rand::RngCore;
         use rsa::pkcs8::DecodePublicKey;
-        use rsa::RsaPublicKey;
+        use rsa::PublicKey;
 
         #[derive(Default)]
         struct Mock {
             correlation: Mutex<String>,
-            public_key: Mutex<Option<RsaPublicKey>>,
+            public_key: Mutex<Option<PublicKey>>,
             interactions: Mutex<Vec<Value>>,
             deregistered: Mutex<u32>,
         }
@@ -891,7 +883,7 @@ mod tests {
                 )
                 .expect("base64 public key");
             let pem = String::from_utf8(pem).expect("PEM UTF-8");
-            let public_key = RsaPublicKey::from_public_key_pem(&pem).expect("PKCS#8 PEM");
+            let public_key = PublicKey::from_public_key_pem(&pem).expect("PKCS#8 PEM");
             *mock.public_key.lock().unwrap() = Some(public_key);
             *mock.correlation.lock().unwrap() = correlation.clone();
             assert!(body.get("secret-key").and_then(Value::as_str).is_some());
@@ -925,11 +917,11 @@ mod tests {
                 .expect("registered public key");
 
             let mut aes_key = [0u8; 32];
-            OsRng.fill_bytes(&mut aes_key);
+            getrandom::fill(&mut aes_key).expect("os rng");
             let mut encrypted = Vec::new();
             for record in records {
                 let mut iv = [0u8; 16];
-                OsRng.fill_bytes(&mut iv);
+                getrandom::fill(&mut iv).expect("os rng");
                 let mut buffer = record.to_string().into_bytes();
                 let encryptor =
                     Encryptor::<Aes256>::new_from_slices(&aes_key, &iv).expect("AES-256-CFB init");
@@ -939,7 +931,7 @@ mod tests {
                 encrypted.push(Value::String(BASE64.encode(payload)));
             }
             let wrapped = public_key
-                .encrypt(&mut OsRng, Oaep::new::<Sha256>(), &aes_key)
+                .oaep_encrypt::<Sha256>(&aes_key)
                 .expect("RSA-OAEP wrap");
             Json(json!({
                 "data": encrypted,

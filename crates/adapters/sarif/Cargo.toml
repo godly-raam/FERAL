@@ -8,7 +8,7 @@ description = "SARIF 2.1.0 import adapter (Semgrep, CodeQL, Trivy, Gitleaks, Git
 
 [dependencies]
 async-trait.workspace = true
-harness-core = { path = "../../core" }
+harness-core = { version = "0.1.0", path = "../../core" }
 serde_json.workspace = true
 
 [dev-dependencies]

@@ -4,7 +4,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use chrono::{DateTime, Timelike, Utc};
+use time::format_description::well_known::Rfc3339;
+use time::OffsetDateTime;
 use url::Url;
 
 use crate::tool::{ToolError, ToolMode, VulnClass};
@@ -47,7 +48,7 @@ impl std::fmt::Display for PolicyViolation {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Authorization {
-    pub expires_at: Option<DateTime<Utc>>,
+    pub expires_at: Option<OffsetDateTime>,
     pub testing_window: Option<(u16, u16)>,
     pub allowed_classes: Vec<VulnClass>,
 }
@@ -82,9 +83,8 @@ impl Authorization {
     }
 }
 
-fn parse_timestamp(value: &str) -> Result<DateTime<Utc>, String> {
-    DateTime::parse_from_rfc3339(value.trim())
-        .map(|parsed| parsed.with_timezone(&Utc))
+fn parse_timestamp(value: &str) -> Result<OffsetDateTime, String> {
+    OffsetDateTime::parse(value.trim(), &Rfc3339)
         .map_err(|err| format!("scope.expires_at '{value}' is not an RFC 3339 timestamp: {err}"))
 }
 
@@ -163,7 +163,7 @@ impl Scope {
         Policy::for_scope(self).check_method(method)
     }
 
-    pub fn time_violation(&self, now: DateTime<Utc>) -> Option<PolicyViolation> {
+    pub fn time_violation(&self, now: OffsetDateTime) -> Option<PolicyViolation> {
         if self
             .authorization
             .expires_at
@@ -184,7 +184,7 @@ impl Scope {
     pub fn policy_violation(
         &self,
         class: VulnClass,
-        now: DateTime<Utc>,
+        now: OffsetDateTime,
     ) -> Option<PolicyViolation> {
         self.time_violation(now).or_else(|| {
             (!self.authorization.allowed_classes.is_empty()
@@ -194,7 +194,7 @@ impl Scope {
     }
 
     pub fn policy_check(&self, class: VulnClass) -> Result<(), ToolError> {
-        match self.policy_violation(class, Utc::now()) {
+        match self.policy_violation(class, OffsetDateTime::now_utc()) {
             Some(violation) => Err(ToolError::OutOfScope(format!(
                 "engagement authorization policy: {violation}"
             ))),
@@ -736,10 +736,8 @@ mod tests {
         }
     }
 
-    fn at(value: &str) -> DateTime<Utc> {
-        DateTime::parse_from_rfc3339(value)
-            .expect("timestamp")
-            .with_timezone(&Utc)
+    fn at(value: &str) -> OffsetDateTime {
+        OffsetDateTime::parse(value, &Rfc3339).expect("timestamp")
     }
 
     fn policy_with(

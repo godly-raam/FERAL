@@ -8,7 +8,7 @@ description = "Burp adapter: pulls proxy history from a loopback REST bridge"
 
 [dependencies]
 async-trait.workspace = true
-harness-core = { path = "../../core" }
+harness-core = { version = "0.1.0", path = "../../core" }
 reqwest.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

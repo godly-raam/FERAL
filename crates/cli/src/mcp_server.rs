@@ -2,7 +2,6 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use chrono::Utc;
 use harness_auth::{AuthContext, RequestTemplate};
 use harness_core::config::EngagementConfig;
 use harness_core::ledger::{AttemptResult, Ledger, LedgerEntry, ProofRecord};
@@ -12,12 +11,13 @@ use harness_core::HarnessError;
 use harness_verify::{Candidate, Sandbox, Verdict};
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
-use rmcp::model::{CallToolResult, Implementation, ServerCapabilities, ServerInfo};
+use rmcp::model::{CallToolResult, Implementation, ServerCapabilities, ServerConfig};
 use rmcp::service::{RequestContext, RoleServer};
 use rmcp::{tool, tool_handler, tool_router, ServerHandler};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{json, Value};
+use time::OffsetDateTime;
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct MutationApproval {
@@ -215,7 +215,10 @@ impl FeralServer {
                 format!("unknown vulnerability class '{}'", params.class),
             );
         };
-        if let Some(violation) = self.scope.policy_violation(class, Utc::now()) {
+        if let Some(violation) = self
+            .scope
+            .policy_violation(class, OffsetDateTime::now_utc())
+        {
             let _ = self
                 .ledger
                 .record_policy_block(violation.as_str(), &params.target)
@@ -503,8 +506,8 @@ impl FeralServer {
 
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for FeralServer {
-    fn get_info(&self) -> ServerInfo {
-        ServerInfo::new(ServerCapabilities::builder().enable_tools().build())
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(
                 Implementation::new("feral", env!("CARGO_PKG_VERSION"))
                     .with_description("Scope-guarded web/API exploit verification"),

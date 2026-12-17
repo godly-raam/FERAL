@@ -94,6 +94,10 @@ pub struct PlannerConfig {
     pub api_key_env: Option<String>,
     pub replay_file: Option<PathBuf>,
     pub creativity: Creativity,
+    pub triage_provider: Option<ProviderKind>,
+    pub triage_model: Option<String>,
+    pub triage_api_base: Option<String>,
+    pub triage_api_key_env: Option<String>,
 }
 
 impl Default for PlannerConfig {
@@ -107,7 +111,20 @@ impl Default for PlannerConfig {
             api_key_env: Some(LLM_KEY_ENV.to_string()),
             replay_file: None,
             creativity: Creativity::Balanced,
+            triage_provider: None,
+            triage_model: None,
+            triage_api_base: None,
+            triage_api_key_env: None,
         }
+    }
+}
+
+impl PlannerConfig {
+    pub fn triage_configured(&self) -> bool {
+        self.triage_provider.is_some()
+            || self.triage_model.is_some()
+            || self.triage_api_base.is_some()
+            || self.triage_api_key_env.is_some()
     }
 }
 
@@ -412,6 +429,27 @@ impl EngagementConfig {
                     "planner.model is set but empty".to_string(),
                 ));
             }
+        }
+        if let Some(model) = &self.planner.triage_model {
+            if model.trim().is_empty() {
+                return Err(HarnessError::Config(
+                    "planner.triage_model is set but empty".to_string(),
+                ));
+            }
+        }
+        if let Some(base) = &self.planner.triage_api_base {
+            if base.trim().is_empty() {
+                return Err(HarnessError::Config(
+                    "planner.triage_api_base is set but empty".to_string(),
+                ));
+            }
+        }
+        if self.planner.triage_provider == Some(ProviderKind::Replay)
+            && self.planner.replay_file.is_none()
+        {
+            return Err(HarnessError::Config(
+                "planner.triage_provider = \"replay\" requires planner.replay_file".to_string(),
+            ));
         }
         if self.planner.backend == PlannerKind::Llm
             && self.planner.provider == ProviderKind::Replay

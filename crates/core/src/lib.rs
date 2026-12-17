@@ -13,6 +13,7 @@ pub mod resource_graph;
 pub mod scope;
 pub mod skills;
 pub mod subagent;
+pub mod task_graph;
 pub mod tool;
 
 pub use error::HarnessError;

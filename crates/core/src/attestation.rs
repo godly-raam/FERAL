@@ -2,10 +2,10 @@ use std::collections::BTreeMap;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
-use chrono::SecondsFormat;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use time::format_description::well_known::Rfc3339;
 
 use crate::config::EngagementConfig;
 use crate::error::HarnessError;
@@ -106,9 +106,12 @@ pub fn engagement_manifest(config: &EngagementConfig) -> Result<Value, HarnessEr
         .filter(|target| is_cidr(target))
         .cloned()
         .collect();
-    let expires_at = authorization
-        .expires_at
-        .map(|value| value.to_rfc3339_opts(SecondsFormat::Secs, true));
+    let expires_at = authorization.expires_at.and_then(|value| {
+        value
+            .replace_nanosecond(0)
+            .ok()
+            .and_then(|value| value.format(&Rfc3339).ok())
+    });
     let testing_window = authorization.testing_window.map(|(start, end)| {
         json!({
             "start_utc": format!("{:02}:{:02}", start / 60, start % 60),

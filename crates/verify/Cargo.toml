@@ -12,11 +12,11 @@ async-trait.workspace = true
 base64.workspace = true
 cfb-mode.workspace = true
 bollard = "0.22"
-chrono.workspace = true
+time.workspace = true
 futures-util = "0.3"
-harness-auth = { path = "../auth" }
-harness-core = { path = "../core" }
-rand.workspace = true
+getrandom.workspace = true
+harness-auth = { version = "0.1.0", path = "../auth" }
+harness-core = { version = "0.1.0", path = "../core" }
 regex.workspace = true
 rsa.workspace = true
 sha2.workspace = true
@@ -30,7 +30,7 @@ uuid.workspace = true
 
 [dev-dependencies]
 axum.workspace = true
-harness-adapters-semgrep = { path = "../adapters/semgrep" }
+harness-adapters-semgrep = { version = "0.1.0", path = "../adapters/semgrep" }
 proptest.workspace = true
 
 [lints]

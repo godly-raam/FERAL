@@ -1,4 +1,5 @@
 use harness_core::ledger::{AttemptResult, Endpoint, Ledger, LedgerEntry, ProofRecord};
+use harness_core::task_graph::{TaskNode, TaskStatus};
 use harness_core::tool::VulnClass;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -211,6 +212,84 @@ async fn empty_ledger_renders_zero_coverage_without_panicking() {
     assert!(!graph["nodes"].as_array().expect("nodes").is_empty());
     assert_eq!(graph["metrics"]["confirmed"], 0);
     assert!(graph["metrics"]["tokens_per_confirmed"].is_null());
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn graph_exposes_persisted_ptg_branch_state() {
+    let ledger = Ledger::in_memory().await.expect("ledger");
+    let setup = TaskNode::new(
+        "task-setup",
+        "setup POST /api/orders",
+        "http://127.0.0.1:3000",
+        "POST",
+        "/api/orders",
+        "setup",
+    )
+    .with_status(TaskStatus::Failed);
+    let attack = TaskNode::new(
+        "task-attack",
+        "GET /api/orders/{id} idor",
+        "http://127.0.0.1:3000",
+        "GET",
+        "/api/orders/{id}",
+        "idor",
+    )
+    .with_parents(vec!["task-setup".to_string()])
+    .with_status(TaskStatus::Pending);
+    let verified = TaskNode::new(
+        "task-verified",
+        "GET /api/profile auth_bypass",
+        "http://127.0.0.1:3000",
+        "GET",
+        "/api/profile",
+        "auth_bypass",
+    )
+    .with_status(TaskStatus::Verified);
+    for task in [&setup, &attack, &verified] {
+        ledger.record_task_node(task).await.expect("task");
+    }
+    let (base, server) = serve(ledger).await;
+
+    let graph: serde_json::Value = fetch(format!("{base}/api/graph"))
+        .await
+        .expect("graph")
+        .json()
+        .await
+        .expect("json");
+    let task_graph = &graph["task_graph"];
+    assert_eq!(task_graph["nodes"].as_array().expect("ptg nodes").len(), 3);
+    assert_eq!(task_graph["counts"]["verified"], 1);
+    assert_eq!(task_graph["counts"]["failed"], 1);
+    assert_eq!(task_graph["counts"]["pending"], 1);
+    let branches: Vec<&str> = task_graph["nodes"]
+        .as_array()
+        .expect("ptg nodes")
+        .iter()
+        .map(|node| node["branch"].as_str().unwrap_or_default())
+        .collect();
+    assert!(branches.contains(&"verified"));
+    assert!(branches.contains(&"replan"));
+    assert!(branches.contains(&"active"));
+    let task_edges = task_graph["edges"].as_array().expect("ptg edges");
+    assert!(task_edges.iter().any(|edge| {
+        edge["from"] == "task-setup" && edge["to"] == "task-attack" && edge["active"] == false
+    }));
+    let nodes = graph["nodes"].as_array().expect("nodes");
+    let ptg = nodes
+        .iter()
+        .find(|node| node["id"] == "ptg-task-attack")
+        .expect("ptg node in graph");
+    assert_eq!(ptg["kind"], "task");
+    assert_eq!(ptg["status"], "pending");
+    assert!(graph["edges"]
+        .as_array()
+        .expect("edges")
+        .iter()
+        .any(|edge| edge["from"] == "ptg-task-setup" && edge["to"] == "ptg-task-attack"));
+    assert_eq!(graph["metrics"]["ptg_nodes"], 3);
+    assert_eq!(graph["metrics"]["ptg_verified"], 1);
 
     server.abort();
 }

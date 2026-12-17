@@ -35,6 +35,9 @@ pub use harness_auth::session_import::{
     ImportedSession,
 };
 pub use idor::IdorVerifier;
-pub use matrix::MatrixSweep;
+pub use matrix::{
+    assess_response, score_response, LlmSensitivityTriage, MatrixSweep, SensitivityAssessment,
+    SensitivityScore, SensitivityTriage,
+};
 pub use proof::{ProofArtifact, ProofKind, Verdict};
 pub use sandbox::{Sandbox, SandboxGuard, SandboxedTarget};

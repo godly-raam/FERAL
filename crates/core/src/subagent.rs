@@ -1,4 +1,4 @@
-use chrono::Utc;
+use time::OffsetDateTime;
 use tokio::sync::Mutex;
 
 use crate::chain::{ChainReasoner, ChainStep};
@@ -71,7 +71,7 @@ impl SubagentCoordinator {
         stage: &str,
         detail: &str,
     ) -> Result<(), HarnessError> {
-        if let Some(violation) = self.scope.time_violation(Utc::now()) {
+        if let Some(violation) = self.scope.time_violation(OffsetDateTime::now_utc()) {
             return Err(HarnessError::Config(format!(
                 "subagent authorization policy: {violation}"
             )));

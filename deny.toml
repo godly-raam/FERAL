@@ -9,14 +9,29 @@ db-path = "~/.cargo/advisory-db"
 db-urls = ["https://github.com/rustsec/advisory-db"]
 unmaintained = "workspace"
 yanked = "deny"
-ignore = []
+# Exposure: CVE-2026-119375 triggers only when opening an untrusted SQLite DB beside a mismatched -wal file; fixed in libsqlite3-sys >= 0.39.0 (SQLite 3.54.0). FERAL opens its own local ledger.sqlite (or can use sqlite-unbundled against a patched system SQLite).
+ignore = [
+    { id = "RUSTSEC-2026-0459", reason = "sqlx 0.8 pins libsqlite3-sys 0.30; fixed 0.39 ships only with sqlx 0.9, which needs Rust 1.94 above workspace MSRV 1.89", expiry = "2027-06-30" },
+]
 
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"
+skip = [
+    { crate = "base64@0.23.1", reason = "bollard and hyper-util require 0.23 while reqwest and sqlx pin 0.22" },
+    { crate = "block-buffer@0.10.4", reason = "pulled only by sqlx's sha2 0.10; workspace sha2 0.11 uses 0.12" },
+    { crate = "cpufeatures@0.2.17", reason = "aes 0.8 and sqlx's sha2 0.10 still require the 0.2 series" },
+    { crate = "crypto-common@0.1.7", reason = "cipher 0.4 behind aes 0.8 and sqlx's sha2 0.10 require 0.1" },
+    { crate = "digest@0.10.7", reason = "pulled only by sqlx's sha2 0.10; workspace sha2 0.11 uses digest 0.11" },
+    { crate = "getrandom@0.2.17", reason = "ring inside rustls still pins getrandom 0.2 while rsa uses 0.4" },
+    { crate = "hashbrown@0.15.5", reason = "sqlx hashlink pins hashbrown 0.15 while indexmap uses 0.17" },
+    { crate = "sha2@0.10.9", reason = "sqlx 0.8 pins sha2 0.10 while the workspace uses sha2 0.11" },
+    { crate = "syn@2.0.119", reason = "tracing-attributes requires syn 2 while async-trait and rmcp use syn 3" },
+    { crate = "windows-sys@0.52.0", reason = "transitive Windows socket and process crates still require windows-sys 0.52" },
+]
 deny = [
     { crate = "harness-verify", wrappers = ["harness-cli"], reason = "only the CLI may depend on harness-verify; adapters must stay core-only" },
-    { crate = "harness-cli", wrappers = [], reason = "no workspace crate may depend on harness-cli" },
+    { crate = "harness-cli", wrappers = ["harness-cli"], reason = "no workspace crate may depend on harness-cli" },
 ]
 
 [licenses]
@@ -26,6 +41,7 @@ allow = [
     "BSD-2-Clause",
     "BSD-3-Clause",
     "ISC",
+    "CDLA-Permissive-2.0",
     "Unicode-3.0",
     "Zlib",
 ]

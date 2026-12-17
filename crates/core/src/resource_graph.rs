@@ -535,6 +535,34 @@ mod tests {
     }
 
     #[test]
+    fn recursive_user_post_user_schema_cycle_terminates() {
+        let operations = vec![
+            ResourceOperation::from_endpoint(&endpoint("POST", "/graphql#user"))
+                .with_resource_type("user")
+                .with_types(Some("User".to_string()), Some("Post".to_string())),
+            ResourceOperation::from_endpoint(&endpoint("POST", "/graphql#post"))
+                .with_resource_type("post")
+                .with_types(Some("Post".to_string()), Some("User".to_string())),
+        ];
+        let graph = ResourceGraph::from_operations(operations);
+        assert!(graph
+            .edges()
+            .iter()
+            .any(|edge| edge.from == 0 && edge.to == 1 && edge.resource_type == "user"));
+        assert!(graph
+            .edges()
+            .iter()
+            .any(|edge| edge.from == 1 && edge.to == 0 && edge.resource_type == "post"));
+        let ordered: Vec<&str> = graph
+            .topological_operations()
+            .into_iter()
+            .map(|operation| operation.route.as_str())
+            .collect();
+        assert_eq!(ordered.len(), 2);
+        assert_eq!(graph.passes().ordered().len(), 2);
+    }
+
+    #[test]
     fn unifies_graphql_query_and_mutation_operations_with_typed_edges() {
         let operations = vec![
             ResourceOperation::from_endpoint(&endpoint("POST", "/graphql#createOrder"))

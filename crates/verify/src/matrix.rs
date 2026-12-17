@@ -1,12 +1,15 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use async_trait::async_trait;
-use chrono::Utc;
-use serde_json::Value;
+use serde_json::{json, Value};
+use time::OffsetDateTime;
 
 use harness_core::ledger::{AttemptResult, Endpoint};
 use harness_core::orchestrator::{SurfaceSweeper, SweepFinding};
+use harness_core::planner::{LlmProvider, LlmRequest};
 use harness_core::scope::{guard_in, HostRateLimiter, Scope};
+use harness_core::task_graph::{summarize_response, ResponseSummaryInput};
 use harness_core::tool::VulnClass;
 use harness_core::HarnessError;
 
@@ -115,7 +118,13 @@ fn catalog_objects(body: &Value) -> (bool, bool) {
     (catalog, has_catalog_object)
 }
 
-pub fn score_response(body: &Value) -> SensitivityScore {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SensitivityAssessment {
+    pub score: SensitivityScore,
+    pub ambiguous: bool,
+}
+
+pub fn assess_response(body: &Value) -> SensitivityAssessment {
     let mut sensitive = false;
     fn walk_keys(value: &Value, sensitive: &mut bool) {
         match value {
@@ -137,18 +146,90 @@ pub fn score_response(body: &Value) -> SensitivityScore {
     }
     walk_keys(body, &mut sensitive);
     if sensitive || !ownership_paths(body).is_empty() {
-        return SensitivityScore::SensitivePiiOrOwnerData;
+        return SensitivityAssessment {
+            score: SensitivityScore::SensitivePiiOrOwnerData,
+            ambiguous: false,
+        };
     }
     let (catalog, has_catalog_object) = catalog_objects(body);
     if catalog && has_catalog_object {
-        return SensitivityScore::PublicCatalog;
+        return SensitivityAssessment {
+            score: SensitivityScore::PublicCatalog,
+            ambiguous: false,
+        };
     }
-    SensitivityScore::AuthenticatedMetadata
+    let has_content = match body {
+        Value::Object(map) => !map.is_empty(),
+        Value::Array(items) => !items.is_empty(),
+        _ => false,
+    };
+    SensitivityAssessment {
+        score: SensitivityScore::AuthenticatedMetadata,
+        ambiguous: has_content,
+    }
+}
+
+pub fn score_response(body: &Value) -> SensitivityScore {
+    assess_response(body).score
+}
+
+#[async_trait]
+pub trait SensitivityTriage: Send + Sync {
+    async fn classify(&self, summary: &str) -> Result<Option<SensitivityScore>, HarnessError>;
+}
+
+pub struct LlmSensitivityTriage {
+    provider: Arc<dyn LlmProvider>,
+}
+
+impl LlmSensitivityTriage {
+    pub fn new(provider: Arc<dyn LlmProvider>) -> Self {
+        Self { provider }
+    }
+}
+
+#[async_trait]
+impl SensitivityTriage for LlmSensitivityTriage {
+    async fn classify(&self, summary: &str) -> Result<Option<SensitivityScore>, HarnessError> {
+        let request = LlmRequest {
+            system: "You classify ambiguous authorized-lab HTTP JSON responses. Choose authenticated_metadata when the response contains only non-personal operational metadata, and sensitive_pii_or_owner_data when any field identifies or exposes a person, account, owner or credential. Never confirm a vulnerability; deterministic Rust verification owns confirmation.".to_string(),
+            user: format!("Response digest:\n{summary}"),
+            tool_name: "classify_sensitivity".to_string(),
+            tool_description: "Classify the ambiguous response sensitivity. Call exactly once."
+                .to_string(),
+            tool_schema: json!({
+                "type": "object",
+                "properties": {
+                    "classification": {
+                        "type": "string",
+                        "enum": ["authenticated_metadata", "sensitive_pii_or_owner_data"]
+                    }
+                },
+                "required": ["classification"]
+            }),
+            max_tokens: 128,
+            temperature: Some(0.0),
+        };
+        let completion = self.provider.complete(request).await?;
+        let Some(input) = completion.tool_input else {
+            return Ok(None);
+        };
+        let label = input
+            .get("classification")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        Ok(match label {
+            "authenticated_metadata" => Some(SensitivityScore::AuthenticatedMetadata),
+            "sensitive_pii_or_owner_data" => Some(SensitivityScore::SensitivePiiOrOwnerData),
+            _ => None,
+        })
+    }
 }
 
 pub struct MatrixSweep {
     client: reqwest::Client,
     auth: AuthContext,
+    triage: Option<Arc<dyn SensitivityTriage>>,
 }
 
 impl MatrixSweep {
@@ -156,7 +237,49 @@ impl MatrixSweep {
         Self {
             client: http::client(),
             auth,
+            triage: None,
         }
+    }
+
+    pub fn with_triage(mut self, triage: Arc<dyn SensitivityTriage>) -> Self {
+        self.triage = Some(triage);
+        self
+    }
+
+    async fn resolve_sensitivity(&self, probe: &Probe, marker: Option<&str>) -> SensitivityScore {
+        let assessment = assess_response(&probe.body);
+        if !assessment.ambiguous {
+            return assessment.score;
+        }
+        let Some(triage) = &self.triage else {
+            return assessment.score;
+        };
+        let input = ResponseSummaryInput::new(probe.status, &probe.headers, &probe.text);
+        let input = match marker {
+            Some(marker) => input.with_marker(marker),
+            None => input,
+        };
+        let summary = summarize_response(&input);
+        match triage.classify(&summary).await {
+            Ok(Some(score))
+                if matches!(
+                    score,
+                    SensitivityScore::AuthenticatedMetadata
+                        | SensitivityScore::SensitivePiiOrOwnerData
+                ) =>
+            {
+                score
+            }
+            _ => assessment.score,
+        }
+    }
+
+    fn probe_summary(probe: &Probe) -> String {
+        summarize_response(&ResponseSummaryInput::new(
+            probe.status,
+            &probe.headers,
+            &probe.text,
+        ))
     }
 
     async fn named(
@@ -188,10 +311,10 @@ impl MatrixSweep {
         let method = template.method.clone();
         let url = format!("{}{path}", base.trim_end_matches('/'));
         let auth_allowed = scope
-            .policy_violation(VulnClass::AuthBypass, Utc::now())
+            .policy_violation(VulnClass::AuthBypass, OffsetDateTime::now_utc())
             .is_none();
         let idor_allowed = scope
-            .policy_violation(VulnClass::Idor, Utc::now())
+            .policy_violation(VulnClass::Idor, OffsetDateTime::now_utc())
             .is_none();
         if !auth_allowed && !idor_allowed {
             return None;
@@ -239,8 +362,14 @@ impl MatrixSweep {
                     continue;
                 };
                 if probe.is_success() && shape(&probe.body) == a_shape {
+                    let ambiguous = assess_response(&probe.body).ambiguous;
+                    let sensitivity = if label == "anon" {
+                        self.resolve_sensitivity(probe, None).await
+                    } else {
+                        score_response(&probe.body)
+                    };
                     if label == "anon"
-                        && score_response(&probe.body) == SensitivityScore::PublicCatalog
+                        && sensitivity == SensitivityScore::PublicCatalog
                         && ownership_paths(&probe.body).is_empty()
                     {
                         return Some(SweepFinding {
@@ -255,20 +384,27 @@ impl MatrixSweep {
                             steps,
                             curl: curl.clone(),
                             tokens: 0,
+                            response_summary: Some(Self::probe_summary(probe)),
                         });
                     }
+                    let triage_note = if ambiguous && self.triage.is_some() {
+                        format!("; triage_sensitivity={}", sensitivity_label(sensitivity))
+                    } else {
+                        String::new()
+                    };
                     return Some(SweepFinding {
                         endpoint: url.clone(),
                         class: VulnClass::AuthBypass,
                         verdict: AttemptResult::Confirmed,
                         kind: Some(ProofKind::AuthBypass.as_str().to_string()),
                         evidence: format!(
-                            "API2:2023 broken authentication: {label} received HTTP {} on {path} with the same JSON structure as user_a",
+                            "API2:2023 broken authentication: {label} received HTTP {} on {path} with the same JSON structure as user_a{triage_note}",
                             probe.status
                         ),
                         steps,
                         curl: curl.clone(),
                         tokens: 0,
+                        response_summary: Some(Self::probe_summary(probe)),
                     });
                 }
             }
@@ -299,6 +435,7 @@ impl MatrixSweep {
                         steps,
                         curl: curl.clone(),
                         tokens: 0,
+                        response_summary: Some(Self::probe_summary(probe)),
                     });
                 }
             }
@@ -322,6 +459,7 @@ impl MatrixSweep {
                     steps,
                     curl: curl.clone(),
                     tokens: 0,
+                    response_summary: Some(Self::probe_summary(&a_probe)),
                 });
             }
             return Some(SweepFinding {
@@ -336,6 +474,7 @@ impl MatrixSweep {
                 steps,
                 curl: curl.clone(),
                 tokens: 0,
+                response_summary: Some(Self::probe_summary(&a_probe)),
             });
         }
 
@@ -361,7 +500,16 @@ impl MatrixSweep {
             steps,
             curl,
             tokens: 0,
+            response_summary: Some(Self::probe_summary(&a_probe)),
         })
+    }
+}
+
+fn sensitivity_label(score: SensitivityScore) -> &'static str {
+    match score {
+        SensitivityScore::PublicCatalog => "public_catalog",
+        SensitivityScore::AuthenticatedMetadata => "authenticated_metadata",
+        SensitivityScore::SensitivePiiOrOwnerData => "sensitive_pii_or_owner_data",
     }
 }
 
@@ -567,15 +715,142 @@ mod tests {
             "items": [{ "id": 1, "title": "Widget", "price": 9.99, "category": "tools" }]
         });
         assert_eq!(score_response(&catalog), SensitivityScore::PublicCatalog);
+        assert!(!assess_response(&catalog).ambiguous);
         let metadata = json!({ "status": "ok", "version": "1.2" });
         assert_eq!(
             score_response(&metadata),
             SensitivityScore::AuthenticatedMetadata
         );
+        assert!(assess_response(&metadata).ambiguous);
         let pii = json!({ "data": { "email": "u2@example.test", "owner_id": "2" } });
         assert_eq!(
             score_response(&pii),
             SensitivityScore::SensitivePiiOrOwnerData
+        );
+        assert!(!assess_response(&pii).ambiguous);
+    }
+
+    struct SpyTriage {
+        calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        seen: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        result: SensitivityScore,
+    }
+
+    #[async_trait]
+    impl SensitivityTriage for SpyTriage {
+        async fn classify(&self, summary: &str) -> Result<Option<SensitivityScore>, HarnessError> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.seen.lock().expect("lock").push(summary.to_string());
+            Ok(Some(self.result))
+        }
+    }
+
+    #[tokio::test]
+    async fn llm_triage_parses_classification_tool_call() {
+        use harness_core::planner::ReplayProvider;
+
+        let provider = std::sync::Arc::new(ReplayProvider::from_responses(vec![json!({
+            "classification": "sensitive_pii_or_owner_data"
+        })]));
+        let triage = LlmSensitivityTriage::new(provider);
+        let score = triage
+            .classify("status=200; content_type=application/json; json_keys=preferences,status")
+            .await
+            .expect("classify");
+        assert_eq!(score, Some(SensitivityScore::SensitivePiiOrOwnerData));
+    }
+
+    #[tokio::test]
+    async fn triage_model_resolves_ambiguous_metadata_without_confirming_alone() {
+        async fn meta() -> (StatusCode, axum::Json<Value>) {
+            (
+                StatusCode::OK,
+                axum::Json(json!({ "status": "ok", "preferences": { "theme": "dark" } })),
+            )
+        }
+        async fn private(headers: HeaderMap) -> (StatusCode, axum::Json<Value>) {
+            if headers.contains_key("authorization") {
+                (
+                    StatusCode::OK,
+                    axum::Json(json!({ "status": "ok", "version": "v2" })),
+                )
+            } else {
+                (StatusCode::UNAUTHORIZED, axum::Json(json!({})))
+            }
+        }
+        let app = Router::new()
+            .route("/api/meta", get(meta))
+            .route("/api/private", get(private));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let base = format!("http://{addr}");
+        let auth = AuthContext::default()
+            .with_role(
+                Role::anon()
+                    .named("user_a")
+                    .with_header("Authorization", "Bearer a")
+                    .with_value("uid", "1"),
+            )
+            .with_role(
+                Role::anon()
+                    .named("user_b")
+                    .with_header("Authorization", "Bearer b")
+                    .with_value("uid", "2"),
+            );
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sweeper = MatrixSweep::new(auth).with_triage(std::sync::Arc::new(SpyTriage {
+            calls: std::sync::Arc::clone(&calls),
+            seen: std::sync::Arc::clone(&seen),
+            result: SensitivityScore::SensitivePiiOrOwnerData,
+        }));
+        let scope = Scope::new(vec![base.clone()]);
+        let findings = sweeper
+            .sweep(
+                &[
+                    endpoint(&base, "/api/meta"),
+                    endpoint(&base, "/api/private"),
+                ],
+                &scope,
+            )
+            .await
+            .expect("sweep");
+        let meta_finding = findings
+            .iter()
+            .find(|finding| finding.endpoint.ends_with("/api/meta"))
+            .expect("meta finding");
+        assert_eq!(meta_finding.verdict, AttemptResult::Confirmed);
+        assert!(
+            meta_finding
+                .evidence
+                .contains("triage_sensitivity=sensitive_pii_or_owner_data"),
+            "{}",
+            meta_finding.evidence
+        );
+        let summary = meta_finding
+            .response_summary
+            .as_deref()
+            .expect("response summary");
+        assert!(summary.contains("status=200"), "{summary}");
+        assert!(
+            summary.contains("json_keys=preferences,status"),
+            "{summary}"
+        );
+        let private_finding = findings
+            .iter()
+            .find(|finding| finding.endpoint.ends_with("/api/private"))
+            .expect("private finding");
+        assert_eq!(private_finding.verdict, AttemptResult::Rejected);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let seen = seen.lock().expect("lock");
+        assert!(seen[0].contains("status=200"), "{:?}", seen[0]);
+        assert!(
+            seen[0].contains("json_keys=preferences,status"),
+            "{:?}",
+            seen[0]
         );
     }
 

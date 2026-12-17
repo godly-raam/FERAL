@@ -180,6 +180,7 @@ impl BenchmarkSpec {
                 api_key_env: self.api_key_env.clone(),
                 replay_file: self.replay_file.clone(),
                 creativity: Default::default(),
+                ..PlannerConfig::default()
             },
             agents: AgentsConfig {
                 max_concurrency: self.max_concurrency.unwrap_or(8),
@@ -403,7 +404,7 @@ pub async fn run(
     let raw = std::fs::read_to_string(spec_path).map_err(|err| {
         HarnessError::Config(format!("cannot read {}: {err}", spec_path.display()))
     })?;
-    let spec: BenchmarkSpec = serde_yaml::from_str(&raw).map_err(|err| {
+    let spec: BenchmarkSpec = serde_yaml_ng::from_str(&raw).map_err(|err| {
         HarnessError::Config(format!("invalid benchmark {}: {err}", spec_path.display()))
     })?;
     let config = spec.to_config()?;
@@ -557,7 +558,7 @@ mod tests {
             .join("../../benchmarks")
             .join(name);
         let raw = std::fs::read_to_string(&path).unwrap();
-        serde_yaml::from_str(&raw).unwrap()
+        serde_yaml_ng::from_str(&raw).unwrap()
     }
 
     async fn card_for(name: &str, rows: &[(&str, &str, AttemptResult)]) -> Scorecard {
@@ -659,7 +660,7 @@ mod tests {
                 continue;
             }
             let raw = std::fs::read_to_string(&path).unwrap();
-            let spec: BenchmarkSpec = serde_yaml::from_str(&raw)
+            let spec: BenchmarkSpec = serde_yaml_ng::from_str(&raw)
                 .unwrap_or_else(|err| panic!("{}: {err}", path.display()));
             spec.to_config().unwrap();
             count += 1;

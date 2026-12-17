@@ -322,7 +322,7 @@ pub async fn run(
         .with_rate_limit(config.scope.max_requests_per_sec)
         .with_authorization(config.scope.authorization().map_err(HarnessError::Config)?)
         .with_destructive(config.scope.allow_destructive);
-    if let Some(violation) = scope.time_violation(chrono::Utc::now()) {
+    if let Some(violation) = scope.time_violation(time::OffsetDateTime::now_utc()) {
         return Err(HarnessError::Config(format!(
             "engagement authorization policy: {violation}"
         )));

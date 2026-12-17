@@ -11,10 +11,10 @@ use axum::response::{Html, IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
 use harness_core::ledger::{
-    tokens_per_confirmed, AttemptResult, CoverageSummary, Ledger, LedgerEntry, ProofRecord,
+    rfc3339, tokens_per_confirmed, AttemptResult, CoverageSummary, Ledger, LedgerEntry, ProofRecord,
 };
+use harness_core::task_graph::TaskStatus;
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use tokio_stream::{wrappers::IntervalStream, StreamExt};
 
 #[derive(Clone)]
@@ -158,7 +158,7 @@ fn proof_json(proof: &ProofRecord) -> Value {
         "evidence": proof.evidence,
         "steps": proof.steps,
         "curl": proof.curl,
-        "ts": proof.timestamp.to_rfc3339(),
+        "ts": rfc3339(proof.timestamp),
     })
 }
 
@@ -194,7 +194,7 @@ fn edge(from: &str, to: &str, active: bool) -> Value {
 }
 
 fn proof_digest(proof: &ProofRecord) -> String {
-    format!("{:x}", Sha256::digest(proof.evidence.as_bytes()))
+    harness_core::attestation::sha256_hex(proof.evidence.as_bytes())
 }
 
 async fn graph_payload(ledger: &Ledger) -> Result<Value, harness_core::HarnessError> {
@@ -204,6 +204,7 @@ async fn graph_payload(ledger: &Ledger) -> Result<Value, harness_core::HarnessEr
     let runs = ledger.subagent_runs().await?;
     let hypotheses = ledger.hypotheses().await?;
     let proofs = ledger.proofs().await?;
+    let tasks = ledger.task_nodes().await?;
     let retests = ledger.retests().await?;
     let blocks = ledger.policy_blocks().await?;
     let identities = ledger.identities().await?;
@@ -230,7 +231,7 @@ async fn graph_payload(ledger: &Ledger) -> Result<Value, harness_core::HarnessEr
             json!({
                 "violation": block.violation,
                 "target": block.target,
-                "ts": block.timestamp.to_rfc3339(),
+                "ts": rfc3339(block.timestamp),
             })
         })
         .collect();
@@ -349,7 +350,7 @@ async fn graph_payload(ledger: &Ledger) -> Result<Value, harness_core::HarnessEr
                 "status": run.status,
                 "detail": run.detail,
                 "tokens_used": run.tokens_used,
-                "ts": run.timestamp.to_rfc3339(),
+                "ts": rfc3339(run.timestamp),
             })
         })
         .collect();
@@ -414,7 +415,7 @@ async fn graph_payload(ledger: &Ledger) -> Result<Value, harness_core::HarnessEr
                 "subagent": run.subagent,
                 "stage": run.stage,
                 "tokens_used": run.tokens_used,
-                "ts": run.timestamp.to_rfc3339(),
+                "ts": rfc3339(run.timestamp),
             }),
         ));
         edges.push(edge("creative", &id, status_is_active(&run.status)));
@@ -506,7 +507,7 @@ async fn graph_payload(ledger: &Ledger) -> Result<Value, harness_core::HarnessEr
                     "steps": proof.steps,
                     "curl": proof.curl,
                     "digest": proof_digest(proof),
-                    "ts": proof.timestamp.to_rfc3339(),
+                    "ts": rfc3339(proof.timestamp),
                 })
             })
             .collect();
@@ -539,7 +540,7 @@ async fn graph_payload(ledger: &Ledger) -> Result<Value, harness_core::HarnessEr
                 "outcome": retest.outcome.as_str(),
                 "summary": retest.summary,
                 "error_detail": retest.error_detail,
-                "ts": retest.created_at.to_rfc3339(),
+                "ts": rfc3339(retest.created_at),
             })
         })
         .collect();
@@ -585,7 +586,7 @@ async fn graph_payload(ledger: &Ledger) -> Result<Value, harness_core::HarnessEr
             json!({
                 "summary": block.violation,
                 "target": block.target,
-                "ts": block.timestamp.to_rfc3339(),
+                "ts": rfc3339(block.timestamp),
                 "policy_block_reason": block.violation,
             }),
         ));
@@ -604,6 +605,84 @@ async fn graph_payload(ledger: &Ledger) -> Result<Value, harness_core::HarnessEr
     edges.push(edge("likely", "attest", likely > 0));
     edges.push(edge("rejected", "attest", rejected > 0));
     edges.push(edge("inconclusive", "attest", inconclusive > 0));
+
+    let mut task_counts = serde_json::Map::new();
+    for status in [
+        TaskStatus::Pending,
+        TaskStatus::Running,
+        TaskStatus::Verified,
+        TaskStatus::Failed,
+        TaskStatus::Pruned,
+    ] {
+        task_counts.insert(
+            status.as_str().to_string(),
+            json!(tasks.iter().filter(|task| task.status == status).count()),
+        );
+    }
+    let task_rows: Vec<Value> = tasks
+        .iter()
+        .map(|task| {
+            json!({
+                "id": task.id,
+                "label": task.label,
+                "parents": task.parents,
+                "target": task.target,
+                "method": task.method,
+                "route": task.route,
+                "vuln_class": task.vuln_class,
+                "status": task.status.as_str(),
+                "detail": task.detail,
+                "branch": match task.status {
+                    TaskStatus::Verified => "verified",
+                    TaskStatus::Failed => "replan",
+                    TaskStatus::Pruned => "pruned",
+                    TaskStatus::Running | TaskStatus::Pending => "active",
+                },
+            })
+        })
+        .collect();
+    let mut task_edges = Vec::new();
+    for task in &tasks {
+        for parent in &task.parents {
+            task_edges.push(json!({
+                "from": parent,
+                "to": task.id,
+                "active": matches!(task.status, TaskStatus::Running | TaskStatus::Verified),
+            }));
+        }
+    }
+    for (index, task) in tasks.iter().take(40).enumerate() {
+        let id = format!("ptg-{}", task.id);
+        let active = matches!(task.status, TaskStatus::Running | TaskStatus::Verified);
+        nodes.push(node(
+            &id,
+            &task.label,
+            3,
+            "task",
+            task.status.as_str(),
+            790.0,
+            900.0 + index as f64 * 70.0,
+            0,
+            0,
+            0,
+            json!({
+                "summary": task.detail,
+                "target": task.target,
+                "method": task.method,
+                "route": task.route,
+                "vuln_class": task.vuln_class,
+                "status": task.status.as_str(),
+                "parents": task.parents,
+            }),
+        ));
+        if task.parents.is_empty() {
+            edges.push(edge("creative", &id, active));
+        } else {
+            for parent in &task.parents {
+                edges.push(edge(&format!("ptg-{parent}"), &id, active));
+            }
+        }
+    }
 
     let endpoints_for_matrix: Vec<Value> = coverage
         .endpoints
@@ -643,9 +722,16 @@ async fn graph_payload(ledger: &Ledger) -> Result<Value, harness_core::HarnessEr
             "device_actions": device_actions,
             "subagent_runs": runs.len(),
             "tool_ms": tool_ms,
+            "ptg_nodes": tasks.len(),
+            "ptg_verified": task_counts.get("verified").and_then(Value::as_u64).unwrap_or(0),
         },
         "endpoints": endpoints_for_matrix,
         "coverage": coverage,
+        "task_graph": {
+            "nodes": task_rows,
+            "edges": task_edges,
+            "counts": task_counts,
+        },
     }))
 }
 
@@ -718,7 +804,7 @@ fn entry_json(entry: &LedgerEntry) -> Value {
         "result": entry.result.as_str(),
         "cost_tokens": entry.cost_tokens,
         "duration_ms": entry.duration_ms,
-        "ts": entry.timestamp.to_rfc3339(),
+        "ts": rfc3339(entry.timestamp),
     })
 }
 

@@ -2,10 +2,10 @@ use std::collections::BTreeMap;
 use std::fmt::Write;
 use std::time::Duration;
 
-use chrono::Utc;
 use harness_core::config::EngagementConfig;
 use harness_core::ledger::{tokens_per_confirmed, AttemptResult, LedgerEntry, ProofRecord};
 use harness_core::tool::VulnClass;
+use time::OffsetDateTime;
 
 pub fn render(
     config: &EngagementConfig,
@@ -51,18 +51,21 @@ pub fn render_with_tokens(
         (verified > 0).then(|| rejected.len() as f64 * 100.0 / verified as f64);
 
     let wall = wall_clock.or_else(|| {
-        entries.first().zip(entries.last()).map(|(first, last)| {
-            (last.timestamp - first.timestamp)
-                .to_std()
-                .unwrap_or(Duration::ZERO)
-        })
+        entries
+            .first()
+            .zip(entries.last())
+            .map(|(first, last)| (last.timestamp - first.timestamp).unsigned_abs())
     });
 
     let chains = chains_of(entries);
 
     let mut out = String::new();
     let _ = writeln!(out, "# Security assessment — {}\n", config.name);
-    let _ = writeln!(out, "- Generated: {}", Utc::now().to_rfc3339());
+    let _ = writeln!(
+        out,
+        "- Generated: {}",
+        harness_core::ledger::rfc3339(OffsetDateTime::now_utc())
+    );
     let _ = writeln!(out, "- Scope: {}", config.scope.targets.join(", "));
     let _ = writeln!(
         out,
@@ -448,7 +451,7 @@ pub fn render_json(
     serde_json::to_string_pretty(&serde_json::json!({
         "tool": "feral",
         "engagement": config.name,
-        "generated": Utc::now().to_rfc3339(),
+        "generated": harness_core::ledger::rfc3339(OffsetDateTime::now_utc()),
         "scope": config.scope.targets,
         "summary": {
             "attempts": entries.len(),
@@ -772,7 +775,7 @@ mod tests {
             0,
         )
         .with_chain("chain-1");
-        first.timestamp -= chrono::Duration::seconds(5);
+        first.timestamp -= time::Duration::seconds(5);
         let second = LedgerEntry::new(
             "http://127.0.0.1:3000/api/Users/1",
             VulnClass::Idor,

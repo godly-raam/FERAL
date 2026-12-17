@@ -3,16 +3,18 @@ use std::path::Path;
 use std::str::FromStr;
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
 use serde::Serialize;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteRow};
 use sqlx::{Row, SqlitePool};
 use thiserror::Error;
+use time::format_description::well_known::Rfc3339;
+use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::error::HarnessError;
 use crate::orchestrator::route_template;
 use crate::skills::Signals;
+use crate::task_graph::{TaskNode, TaskStatus};
 use crate::tool::{UnknownVulnClass, VulnClass};
 
 const SCHEMA: &[&str] = &[
@@ -146,9 +148,34 @@ const SCHEMA: &[&str] = &[
         latency_ms      INTEGER NOT NULL,
         ts              TEXT NOT NULL
     )",
+    "CREATE TABLE IF NOT EXISTS task_nodes (
+        id         TEXT PRIMARY KEY,
+        label      TEXT NOT NULL,
+        parents    TEXT NOT NULL,
+        target     TEXT NOT NULL,
+        method     TEXT NOT NULL,
+        route      TEXT NOT NULL,
+        vuln_class TEXT NOT NULL,
+        status     TEXT NOT NULL,
+        detail     TEXT NOT NULL,
+        ts         TEXT NOT NULL
+    )",
+    "CREATE TABLE IF NOT EXISTS response_digests (
+        id     INTEGER PRIMARY KEY AUTOINCREMENT,
+        target TEXT NOT NULL,
+        route  TEXT NOT NULL,
+        digest TEXT NOT NULL,
+        ts     TEXT NOT NULL
+    )",
 ];
 
 pub const MAX_REJECTION_DELTAS: usize = 8;
+
+pub fn rfc3339(timestamp: OffsetDateTime) -> String {
+    timestamp
+        .format(&Rfc3339)
+        .unwrap_or_else(|_| timestamp.to_string())
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AttemptResult {
@@ -219,7 +246,7 @@ pub struct LedgerEntry {
     pub duration_ms: u64,
     pub chain_id: Option<String>,
     pub setup: Option<String>,
-    pub timestamp: DateTime<Utc>,
+    pub timestamp: OffsetDateTime,
 }
 
 impl LedgerEntry {
@@ -242,7 +269,7 @@ impl LedgerEntry {
             duration_ms: 0,
             chain_id: None,
             setup: None,
-            timestamp: Utc::now(),
+            timestamp: OffsetDateTime::now_utc(),
         }
     }
 
@@ -271,7 +298,7 @@ pub struct ProofRecord {
     pub evidence: String,
     pub steps: Vec<String>,
     pub curl: Option<String>,
-    pub timestamp: DateTime<Utc>,
+    pub timestamp: OffsetDateTime,
 }
 
 impl ProofRecord {
@@ -290,7 +317,7 @@ impl ProofRecord {
             evidence: evidence.into(),
             steps,
             curl: None,
-            timestamp: Utc::now(),
+            timestamp: OffsetDateTime::now_utc(),
         }
     }
 
@@ -304,7 +331,7 @@ impl ProofRecord {
 pub struct PolicyBlock {
     pub violation: String,
     pub target: String,
-    pub timestamp: DateTime<Utc>,
+    pub timestamp: OffsetDateTime,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -313,7 +340,7 @@ pub struct DeviceAction {
     pub args: Vec<String>,
     pub exit_status: Option<i32>,
     pub output_sha256: String,
-    pub timestamp: DateTime<Utc>,
+    pub timestamp: OffsetDateTime,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -322,7 +349,7 @@ pub struct ResourceObject {
     pub resource_type: String,
     pub role: String,
     pub object_id: String,
-    pub timestamp: DateTime<Utc>,
+    pub timestamp: OffsetDateTime,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -337,7 +364,7 @@ pub struct LlmTrace {
     pub tokens_in: u64,
     pub tokens_out: u64,
     pub latency_ms: u64,
-    pub timestamp: DateTime<Utc>,
+    pub timestamp: OffsetDateTime,
 }
 
 impl LlmTrace {
@@ -364,7 +391,7 @@ impl LlmTrace {
             tokens_in,
             tokens_out,
             latency_ms,
-            timestamp: Utc::now(),
+            timestamp: OffsetDateTime::now_utc(),
         }
     }
 }
@@ -429,7 +456,7 @@ pub struct SubagentRun {
     pub status: String,
     pub detail: String,
     pub tokens_used: u64,
-    pub timestamp: DateTime<Utc>,
+    pub timestamp: OffsetDateTime,
 }
 
 #[derive(Clone)]
@@ -548,7 +575,7 @@ impl Ledger {
         .bind(entry.duration_ms as i64)
         .bind(entry.chain_id.as_deref())
         .bind(entry.setup.as_deref())
-        .bind(entry.timestamp.to_rfc3339())
+        .bind(rfc3339(entry.timestamp))
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -637,7 +664,7 @@ impl Ledger {
         .bind(&proof.evidence)
         .bind(steps)
         .bind(proof.curl.as_deref())
-        .bind(proof.timestamp.to_rfc3339())
+        .bind(rfc3339(proof.timestamp))
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -675,9 +702,9 @@ impl Ledger {
                         HarnessError::CorruptRow(format!("proof steps '{steps}': {err}"))
                     })?,
                     curl: row.try_get("curl")?,
-                    timestamp: DateTime::parse_from_rfc3339(&ts)
-                        .map_err(|err| HarnessError::CorruptRow(format!("proof ts '{ts}': {err}")))?
-                        .with_timezone(&Utc),
+                    timestamp: OffsetDateTime::parse(&ts, &Rfc3339).map_err(|err| {
+                        HarnessError::CorruptRow(format!("proof ts '{ts}': {err}"))
+                    })?,
                 })
             })
             .collect()
@@ -763,7 +790,7 @@ impl Ledger {
         .bind(record.outcome.as_str())
         .bind(&record.summary)
         .bind(record.error_detail.as_deref())
-        .bind(record.created_at.to_rfc3339())
+        .bind(rfc3339(record.created_at))
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -777,7 +804,7 @@ impl Ledger {
         sqlx::query("INSERT INTO policy_blocks (violation, target, ts) VALUES (?, ?, ?)")
             .bind(violation)
             .bind(target)
-            .bind(Utc::now().to_rfc3339())
+            .bind(rfc3339(OffsetDateTime::now_utc()))
             .execute(&self.pool)
             .await?;
         Ok(())
@@ -795,11 +822,9 @@ impl Ledger {
                 Ok(PolicyBlock {
                     violation: row.try_get("violation")?,
                     target: row.try_get("target")?,
-                    timestamp: DateTime::parse_from_rfc3339(&ts)
-                        .map_err(|err| {
-                            HarnessError::CorruptRow(format!("policy block ts '{ts}': {err}"))
-                        })?
-                        .with_timezone(&Utc),
+                    timestamp: OffsetDateTime::parse(&ts, &Rfc3339).map_err(|err| {
+                        HarnessError::CorruptRow(format!("policy block ts '{ts}': {err}"))
+                    })?,
                 })
             })
             .collect()
@@ -822,7 +847,7 @@ impl Ledger {
         .bind(args)
         .bind(exit_status)
         .bind(output_sha256)
-        .bind(Utc::now().to_rfc3339())
+        .bind(rfc3339(OffsetDateTime::now_utc()))
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -846,11 +871,9 @@ impl Ledger {
                     })?,
                     exit_status: row.try_get("exit_status")?,
                     output_sha256: row.try_get("output_sha256")?,
-                    timestamp: DateTime::parse_from_rfc3339(&ts)
-                        .map_err(|err| {
-                            HarnessError::CorruptRow(format!("device action ts '{ts}': {err}"))
-                        })?
-                        .with_timezone(&Utc),
+                    timestamp: OffsetDateTime::parse(&ts, &Rfc3339).map_err(|err| {
+                        HarnessError::CorruptRow(format!("device action ts '{ts}': {err}"))
+                    })?,
                 })
             })
             .collect()
@@ -880,7 +903,7 @@ impl Ledger {
         .bind(status)
         .bind(detail)
         .bind(tokens_used as i64)
-        .bind(Utc::now().to_rfc3339())
+        .bind(rfc3339(OffsetDateTime::now_utc()))
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -903,11 +926,9 @@ impl Ledger {
                     status: row.try_get("status")?,
                     detail: row.try_get("detail")?,
                     tokens_used: row.try_get::<i64, _>("tokens_used")?.max(0) as u64,
-                    timestamp: DateTime::parse_from_rfc3339(&ts)
-                        .map_err(|err| {
-                            HarnessError::CorruptRow(format!("subagent run ts '{ts}': {err}"))
-                        })?
-                        .with_timezone(&Utc),
+                    timestamp: OffsetDateTime::parse(&ts, &Rfc3339).map_err(|err| {
+                        HarnessError::CorruptRow(format!("subagent run ts '{ts}': {err}"))
+                    })?,
                 })
             })
             .collect()
@@ -1082,7 +1103,7 @@ impl Ledger {
         .bind(&endpoint.target)
         .bind(&endpoint.method)
         .bind(&endpoint.route)
-        .bind(Utc::now().to_rfc3339())
+        .bind(rfc3339(OffsetDateTime::now_utc()))
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -1108,7 +1129,7 @@ impl Ledger {
         .bind(endpoint.parameter.clone().unwrap_or_default())
         .bind(endpoint.technology.as_deref())
         .bind(&endpoint.source)
-        .bind(Utc::now().to_rfc3339())
+        .bind(rfc3339(OffsetDateTime::now_utc()))
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -1146,7 +1167,7 @@ impl Ledger {
         .bind(&identity.target)
         .bind(&identity.role)
         .bind(identifiers)
-        .bind(Utc::now().to_rfc3339())
+        .bind(rfc3339(OffsetDateTime::now_utc()))
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -1190,7 +1211,7 @@ impl Ledger {
         .bind(&hypothesis.technique)
         .bind(hypothesis.priority as f64)
         .bind(&hypothesis.status)
-        .bind(Utc::now().to_rfc3339())
+        .bind(rfc3339(OffsetDateTime::now_utc()))
         .execute(&self.pool)
         .await?
         .rows_affected();
@@ -1261,7 +1282,7 @@ impl Ledger {
         .bind(&verdict.outcome)
         .bind(verdict.kind.as_deref())
         .bind(&verdict.evidence)
-        .bind(Utc::now().to_rfc3339())
+        .bind(rfc3339(OffsetDateTime::now_utc()))
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -1305,7 +1326,7 @@ impl Ledger {
         .bind(&object.resource_type)
         .bind(&object.role)
         .bind(&object.object_id)
-        .bind(object.timestamp.to_rfc3339())
+        .bind(rfc3339(object.timestamp))
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -1326,14 +1347,108 @@ impl Ledger {
                     resource_type: row.try_get("resource_type")?,
                     role: row.try_get("role")?,
                     object_id: row.try_get("object_id")?,
-                    timestamp: DateTime::parse_from_rfc3339(&ts)
-                        .map_err(|err| {
-                            HarnessError::CorruptRow(format!("resource object ts '{ts}': {err}"))
-                        })?
-                        .with_timezone(&Utc),
+                    timestamp: OffsetDateTime::parse(&ts, &Rfc3339).map_err(|err| {
+                        HarnessError::CorruptRow(format!("resource object ts '{ts}': {err}"))
+                    })?,
                 })
             })
             .collect()
+    }
+
+    pub async fn record_task_node(&self, task: &TaskNode) -> Result<(), HarnessError> {
+        let parents = serde_json::to_string(&task.parents)
+            .map_err(|err| HarnessError::CorruptRow(format!("task parents: {err}")))?;
+        sqlx::query(
+            "INSERT INTO task_nodes (id, label, parents, target, method, route, vuln_class, status, detail, ts)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(id) DO UPDATE SET
+                label = excluded.label,
+                parents = excluded.parents,
+                target = excluded.target,
+                method = excluded.method,
+                route = excluded.route,
+                vuln_class = excluded.vuln_class,
+                status = excluded.status,
+                detail = excluded.detail,
+                ts = excluded.ts",
+        )
+        .bind(&task.id)
+        .bind(&task.label)
+        .bind(parents)
+        .bind(&task.target)
+        .bind(&task.method)
+        .bind(&task.route)
+        .bind(&task.vuln_class)
+        .bind(task.status.as_str())
+        .bind(redact_secrets(&task.detail))
+        .bind(rfc3339(OffsetDateTime::now_utc()))
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn task_nodes(&self) -> Result<Vec<TaskNode>, HarnessError> {
+        let rows = sqlx::query(
+            "SELECT id, label, parents, target, method, route, vuln_class, status, detail
+             FROM task_nodes ORDER BY rowid ASC",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter()
+            .map(|row| {
+                let parents: String = row.try_get("parents")?;
+                let status: String = row.try_get("status")?;
+                Ok(TaskNode {
+                    id: row.try_get("id")?,
+                    label: row.try_get("label")?,
+                    parents: serde_json::from_str(&parents).map_err(|err| {
+                        HarnessError::CorruptRow(format!("task parents '{parents}': {err}"))
+                    })?,
+                    target: row.try_get("target")?,
+                    method: row.try_get("method")?,
+                    route: row.try_get("route")?,
+                    vuln_class: row.try_get("vuln_class")?,
+                    status: TaskStatus::parse(&status).ok_or_else(|| {
+                        HarnessError::CorruptRow(format!("task status '{status}'"))
+                    })?,
+                    detail: row.try_get("detail")?,
+                })
+            })
+            .collect()
+    }
+
+    pub async fn record_response_digest(
+        &self,
+        target: &str,
+        route: &str,
+        digest: &str,
+    ) -> Result<(), HarnessError> {
+        sqlx::query("INSERT INTO response_digests (target, route, digest, ts) VALUES (?, ?, ?, ?)")
+            .bind(target)
+            .bind(route)
+            .bind(redact_secrets(digest))
+            .bind(rfc3339(OffsetDateTime::now_utc()))
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn response_digests(&self) -> Result<Vec<String>, HarnessError> {
+        let rows =
+            sqlx::query("SELECT target, route, digest FROM response_digests ORDER BY id ASC")
+                .fetch_all(&self.pool)
+                .await?;
+        let mut digests: Vec<String> = rows
+            .iter()
+            .map(|row| {
+                let target: String = row.try_get("target")?;
+                let route: String = row.try_get("route")?;
+                let digest: String = row.try_get("digest")?;
+                Ok(format!("target={target}; route={route}; {digest}"))
+            })
+            .collect::<Result<Vec<_>, HarnessError>>()?;
+        let start = digests.len().saturating_sub(MAX_REJECTION_DELTAS);
+        Ok(digests.split_off(start))
     }
 
     pub async fn record_llm_trace(&self, trace: &LlmTrace) -> Result<(), HarnessError> {
@@ -1353,7 +1468,7 @@ impl Ledger {
         .bind(trace.tokens_in as i64)
         .bind(trace.tokens_out as i64)
         .bind(trace.latency_ms as i64)
-        .bind(trace.timestamp.to_rfc3339())
+        .bind(rfc3339(trace.timestamp))
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -1381,11 +1496,9 @@ impl Ledger {
                     tokens_in: row.try_get::<i64, _>("tokens_in")?.max(0) as u64,
                     tokens_out: row.try_get::<i64, _>("tokens_out")?.max(0) as u64,
                     latency_ms: row.try_get::<i64, _>("latency_ms")?.max(0) as u64,
-                    timestamp: DateTime::parse_from_rfc3339(&ts)
-                        .map_err(|err| {
-                            HarnessError::CorruptRow(format!("llm trace ts '{ts}': {err}"))
-                        })?
-                        .with_timezone(&Utc),
+                    timestamp: OffsetDateTime::parse(&ts, &Rfc3339).map_err(|err| {
+                        HarnessError::CorruptRow(format!("llm trace ts '{ts}': {err}"))
+                    })?,
                 })
             })
             .collect()
@@ -1436,6 +1549,7 @@ impl Ledger {
             shadow_routes: self.shadow_routes().await?,
             negative_feedback,
             rejection_deltas,
+            response_digests: self.response_digests().await?,
         })
     }
 }
@@ -1523,7 +1637,7 @@ pub struct RetestRecord {
     pub outcome: RetestOutcome,
     pub summary: String,
     pub error_detail: Option<String>,
-    pub created_at: DateTime<Utc>,
+    pub created_at: OffsetDateTime,
 }
 
 impl RetestRecord {
@@ -1540,7 +1654,7 @@ impl RetestRecord {
             outcome,
             summary: summary.into(),
             error_detail: None,
-            created_at: Utc::now(),
+            created_at: OffsetDateTime::now_utc(),
         }
     }
 
@@ -1599,6 +1713,7 @@ pub struct AttackSurface {
     pub shadow_routes: Vec<(String, String)>,
     pub negative_feedback: Vec<String>,
     pub rejection_deltas: Vec<String>,
+    pub response_digests: Vec<String>,
 }
 
 impl AttackSurface {
@@ -1608,6 +1723,7 @@ impl AttackSurface {
             && self.verdicts.is_empty()
             && self.negative_feedback.is_empty()
             && self.rejection_deltas.is_empty()
+            && self.response_digests.is_empty()
     }
 
     pub fn signals(&self) -> Signals {
@@ -1681,6 +1797,12 @@ impl AttackSurface {
                 .saturating_sub(MAX_REJECTION_DELTAS);
             for delta in self.rejection_deltas.iter().skip(start) {
                 out.push_str(&format!("- {delta}\n"));
+            }
+        }
+        if !self.response_digests.is_empty() {
+            out.push_str("response digests for CreativeExplorer:\n");
+            for digest in &self.response_digests {
+                out.push_str(&format!("- {digest}\n"));
             }
         }
         if !self.identities.is_empty() {
@@ -1760,11 +1882,9 @@ fn map_retest(row: &SqliteRow) -> Result<RetestRecord, HarnessError> {
             .map_err(|err: UnknownRetestOutcome| HarnessError::CorruptRow(err.to_string()))?,
         summary: row.try_get("summary")?,
         error_detail: row.try_get("error_detail")?,
-        created_at: DateTime::parse_from_rfc3339(&created_at)
-            .map_err(|err| {
-                HarnessError::CorruptRow(format!("retest created_at '{created_at}': {err}"))
-            })?
-            .with_timezone(&Utc),
+        created_at: OffsetDateTime::parse(&created_at, &Rfc3339).map_err(|err| {
+            HarnessError::CorruptRow(format!("retest created_at '{created_at}': {err}"))
+        })?,
     })
 }
 
@@ -1788,9 +1908,8 @@ fn map_entry(row: &SqliteRow) -> Result<LedgerEntry, HarnessError> {
         duration_ms: row.try_get::<i64, _>("duration_ms")? as u64,
         chain_id: row.try_get("chain_id")?,
         setup: row.try_get("setup")?,
-        timestamp: DateTime::parse_from_rfc3339(&ts)
-            .map_err(|err| HarnessError::CorruptRow(format!("ts '{ts}': {err}")))?
-            .with_timezone(&Utc),
+        timestamp: OffsetDateTime::parse(&ts, &Rfc3339)
+            .map_err(|err| HarnessError::CorruptRow(format!("ts '{ts}': {err}")))?,
     })
 }
 

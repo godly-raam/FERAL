@@ -42,8 +42,8 @@ use harness_core::tool::{Finding, SecurityTool, ToolTask, VulnClass};
 use harness_core::HarnessError;
 use harness_verify::{
     deterministic_chains, AuthBypassVerifier, CallbackVerifier, Candidate, ChainVerifier,
-    CodeExecVerifier, CodeVulnVerifier, IdorVerifier, MatrixSweep, ObjectBucket, Sandbox, Verdict,
-    VerificationEngine,
+    CodeExecVerifier, CodeVulnVerifier, IdorVerifier, LlmSensitivityTriage, MatrixSweep,
+    ObjectBucket, Sandbox, Verdict, VerificationEngine,
 };
 use tracing_subscriber::EnvFilter;
 
@@ -1066,7 +1066,11 @@ pub(crate) async fn run_engagement(
     if attach_sweeper && !config.verify.auth.roles.is_empty() {
         let sweep_auth = AuthContext::from_config(&config.verify.auth)
             .map_err(|err| HarnessError::Config(format!("auth roles: {err}")))?;
-        orchestrator = orchestrator.with_sweeper(Arc::new(MatrixSweep::new(sweep_auth)));
+        let mut sweep = MatrixSweep::new(sweep_auth);
+        if let Some(triage) = build_triage_provider(config)? {
+            sweep = sweep.with_triage(Arc::new(LlmSensitivityTriage::new(triage)));
+        }
+        orchestrator = orchestrator.with_sweeper(Arc::new(sweep));
     }
 
     let scope = Scope::new(config.scope.targets.clone())
@@ -1238,7 +1242,7 @@ pub(crate) async fn verify_config(config: &EngagementConfig) -> Result<VerifySta
         .with_exclude(config.scope.exclude.clone())
         .with_authorization(config.scope.authorization().map_err(HarnessError::Config)?)
         .with_destructive(config.scope.allow_destructive);
-    if let Some(violation) = policy.time_violation(chrono::Utc::now()) {
+    if let Some(violation) = policy.time_violation(time::OffsetDateTime::now_utc()) {
         return Err(HarnessError::Config(format!(
             "engagement authorization policy: {violation}"
         )));
@@ -1289,7 +1293,9 @@ pub(crate) async fn verify_config(config: &EngagementConfig) -> Result<VerifySta
 
     let mut tasks = tokio::task::JoinSet::new();
     for entry in candidates {
-        if let Some(violation) = policy.policy_violation(entry.hypothesis, chrono::Utc::now()) {
+        if let Some(violation) =
+            policy.policy_violation(entry.hypothesis, time::OffsetDateTime::now_utc())
+        {
             ledger
                 .record_policy_block(violation.as_str(), &entry.endpoint_or_target)
                 .await?;
@@ -1621,7 +1627,7 @@ async fn replay(state: &Path) -> Result<(), HarnessError> {
             trace.tokens_in,
             trace.tokens_out,
             trace.latency_ms,
-            trace.timestamp.to_rfc3339()
+            harness_core::ledger::rfc3339(trace.timestamp)
         );
         println!("  prompt: {}", trace.prompt_redacted.replace('\n', " "));
         println!("  response: {}", trace.response_raw.replace('\n', " "));
@@ -1702,7 +1708,12 @@ async fn chain_pass_config(config: &EngagementConfig) -> Result<(), HarnessError
                     .find(|entry| entry.id == *parent_id)
                     .and_then(|entry| entry.chain_id.clone())
             })
-            .unwrap_or_else(|| format!("chain-{}-{index}", chrono::Utc::now().timestamp()));
+            .unwrap_or_else(|| {
+                format!(
+                    "chain-{}-{index}",
+                    time::OffsetDateTime::now_utc().unix_timestamp()
+                )
+            });
 
         for parent_id in &step.depends_on {
             ledger.set_chain(*parent_id, &chain_id).await?;
@@ -1967,6 +1978,64 @@ pub(crate) fn build_provider(
             Arc::new(ReplayProvider::from_file(path)?)
         }
     })
+}
+
+pub(crate) fn build_triage_provider(
+    config: &EngagementConfig,
+) -> Result<Option<Arc<dyn LlmProvider>>, HarnessError> {
+    if !config.planner.triage_configured() {
+        return Ok(None);
+    }
+    let kind = config
+        .planner
+        .triage_provider
+        .unwrap_or(config.planner.provider);
+    let model = config.planner.triage_model.clone();
+    let base_url = config
+        .planner
+        .triage_api_base
+        .clone()
+        .or_else(|| config.planner.base_url.clone());
+    let key_env = config
+        .planner
+        .triage_api_key_env
+        .clone()
+        .or_else(|| config.planner.api_key_env.clone());
+    Ok(Some(match kind {
+        ProviderKind::Anthropic => {
+            let env_var = key_env.unwrap_or_else(|| config::LLM_KEY_ENV.to_string());
+            let api_key = config::llm_api_key_from(&env_var)?;
+            let model = model.unwrap_or_else(|| DEFAULT_CLAUDE_MODEL.to_string());
+            let mut provider = AnthropicProvider::new(api_key, model);
+            if let Some(base_url) = base_url {
+                provider = provider.with_base_url(base_url);
+            }
+            Arc::new(provider)
+        }
+        ProviderKind::OpenaiCompatible => {
+            let base_url = base_url.ok_or_else(|| {
+                HarnessError::Config(
+                    "planner.triage_api_base is required for triage provider = \"openai_compatible\""
+                        .to_string(),
+                )
+            })?;
+            let api_key = key_env
+                .as_deref()
+                .filter(|name| !name.trim().is_empty())
+                .and_then(|name| std::env::var(name).ok())
+                .filter(|value| !value.trim().is_empty());
+            let model = model.unwrap_or_else(|| DEFAULT_OPENAI_MODEL.to_string());
+            Arc::new(OpenAiCompatibleProvider::new(base_url, model, api_key))
+        }
+        ProviderKind::Replay => {
+            let path = config.planner.replay_file.clone().ok_or_else(|| {
+                HarnessError::Config(
+                    "planner.replay_file is required for provider = \"replay\"".to_string(),
+                )
+            })?;
+            Arc::new(ReplayProvider::from_file(path)?)
+        }
+    }))
 }
 
 pub(crate) fn build_planner(config: &EngagementConfig) -> Result<Box<dyn Planner>, HarnessError> {
