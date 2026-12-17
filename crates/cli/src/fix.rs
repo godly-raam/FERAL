@@ -1,6 +1,8 @@
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::Duration;
 
 use harness_auth::AuthContext;
 use harness_core::config::EngagementConfig;
@@ -24,14 +26,223 @@ struct SourceLocation {
     line: usize,
 }
 
+#[derive(Debug, Clone)]
+struct BenignRequest {
+    method: String,
+    url: String,
+    headers: BTreeMap<String, String>,
+    body: Option<serde_json::Value>,
+    label: String,
+}
+
+#[derive(Debug, Clone)]
+struct BenignBaseline {
+    request: BenignRequest,
+    status: u16,
+    keys: BTreeSet<String>,
+}
+
 struct Gate<'a> {
     ledger: &'a Ledger,
     auth: &'a AuthContext,
     scope: &'a Scope,
     limiter: &'a HostRateLimiter,
     item: ConfirmedProof,
+    client: &'a reqwest::Client,
+    benign: &'a [BenignBaseline],
 }
 
+fn json_keys(value: &serde_json::Value) -> BTreeSet<String> {
+    fn walk(path: &str, value: &serde_json::Value, out: &mut BTreeSet<String>) {
+        match value {
+            serde_json::Value::Object(map) => {
+                for (key, child) in map {
+                    let next = format!("{path}.{key}");
+                    out.insert(next.clone());
+                    walk(&next, child, out);
+                }
+            }
+            serde_json::Value::Array(items) => {
+                for item in items {
+                    walk(&format!("{path}[]"), item, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = BTreeSet::new();
+    walk("$", value, &mut out);
+    out
+}
+
+async fn send_benign(
+    client: &reqwest::Client,
+    request: &BenignRequest,
+) -> Result<(u16, BTreeSet<String>), HarnessError> {
+    let method = reqwest::Method::from_bytes(request.method.as_bytes()).map_err(|_| {
+        HarnessError::Config(format!("unsupported benign method {}", request.method))
+    })?;
+    let mut builder = client
+        .request(method, &request.url)
+        .timeout(Duration::from_secs(10));
+    for (name, value) in &request.headers {
+        builder = builder.header(name, value);
+    }
+    if let Some(body) = &request.body {
+        builder = builder.json(body);
+    }
+    let response = builder.send().await.map_err(|err| {
+        HarnessError::Config(format!("benign replay {} failed: {err}", request.label))
+    })?;
+    let status = response.status().as_u16();
+    let text = response.text().await.unwrap_or_default();
+    let keys = serde_json::from_str::<serde_json::Value>(&text)
+        .map(|value| json_keys(&value))
+        .unwrap_or_default();
+    Ok((status, keys))
+}
+
+async fn load_benign_requests(
+    config: &EngagementConfig,
+    benign_har: Option<&Path>,
+    ledger: &Ledger,
+) -> Result<Vec<BenignRequest>, HarnessError> {
+    if let Some(path) = benign_har {
+        let raw = std::fs::read_to_string(path).map_err(|err| {
+            HarnessError::Config(format!("cannot read {}: {err}", path.display()))
+        })?;
+        let har: serde_json::Value = serde_json::from_str(&raw).map_err(|err| {
+            HarnessError::Config(format!("invalid HAR {}: {err}", path.display()))
+        })?;
+        let entries = har
+            .pointer("/log/entries")
+            .and_then(serde_json::Value::as_array)
+            .ok_or_else(|| {
+                HarnessError::Config(format!("{} has no log.entries", path.display()))
+            })?;
+        let mut requests = Vec::new();
+        for (index, entry) in entries.iter().enumerate() {
+            let Some(request) = entry.get("request") else {
+                continue;
+            };
+            let method = request
+                .get("method")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("GET")
+                .to_ascii_uppercase();
+            let Some(url) = request.get("url").and_then(serde_json::Value::as_str) else {
+                continue;
+            };
+            let mut headers = BTreeMap::new();
+            if let Some(items) = request.get("headers").and_then(serde_json::Value::as_array) {
+                for header in items {
+                    if let (Some(name), Some(value)) = (
+                        header.get("name").and_then(serde_json::Value::as_str),
+                        header.get("value").and_then(serde_json::Value::as_str),
+                    ) {
+                        headers.insert(name.to_string(), value.to_string());
+                    }
+                }
+            }
+            let body = request
+                .pointer("/postData/text")
+                .and_then(serde_json::Value::as_str)
+                .and_then(|text| serde_json::from_str(text).ok());
+            requests.push(BenignRequest {
+                method,
+                url: url.to_string(),
+                headers,
+                body,
+                label: format!("har-entry-{index}"),
+            });
+        }
+        return Ok(requests);
+    }
+    let mut headers = BTreeMap::new();
+    if let Some(role) = config
+        .verify
+        .auth
+        .roles
+        .iter()
+        .find(|role| role.name == "admin")
+        .or_else(|| config.verify.auth.roles.first())
+    {
+        headers.extend(role.headers.clone());
+    }
+    let mut requests = Vec::new();
+    for endpoint in ledger.endpoints().await? {
+        let method = endpoint.method.to_ascii_uppercase();
+        if !matches!(method.as_str(), "GET" | "HEAD")
+            || endpoint.route.contains('{')
+            || endpoint.target.trim().is_empty()
+        {
+            continue;
+        }
+        let route = if endpoint.route.starts_with('/') {
+            endpoint.route.clone()
+        } else {
+            format!("/{}", endpoint.route)
+        };
+        requests.push(BenignRequest {
+            method,
+            url: format!("{}{route}", endpoint.target.trim_end_matches('/')),
+            headers: headers.clone(),
+            body: None,
+            label: format!("ledger-{route}"),
+        });
+    }
+    Ok(requests)
+}
+
+async fn capture_benign_baseline(
+    client: &reqwest::Client,
+    requests: &[BenignRequest],
+) -> Vec<BenignBaseline> {
+    let mut baseline = Vec::new();
+    for request in requests {
+        match send_benign(client, request).await {
+            Ok((status, keys)) if (200..300).contains(&status) => baseline.push(BenignBaseline {
+                request: request.clone(),
+                status,
+                keys,
+            }),
+            Ok((status, _)) => println!(
+                "benign baseline skipped: {} {} -> HTTP {status} (not 2xx)",
+                request.method, request.label
+            ),
+            Err(err) => println!("benign baseline skipped: {err}"),
+        }
+    }
+    baseline
+}
+
+async fn check_benign_baseline(
+    client: &reqwest::Client,
+    baseline: &[BenignBaseline],
+) -> Result<(), String> {
+    for expected in baseline {
+        let (status, keys) = send_benign(client, &expected.request)
+            .await
+            .map_err(|err| err.to_string())?;
+        if status != expected.status {
+            return Err(format!(
+                "{} {} returned HTTP {status}, baseline was HTTP {}",
+                expected.request.method, expected.request.label, expected.status
+            ));
+        }
+        if keys != expected.keys {
+            let missing: Vec<&String> = expected.keys.difference(&keys).collect();
+            let added: Vec<&String> = keys.difference(&expected.keys).collect();
+            return Err(format!(
+                "{} {} JSON shape changed (missing {:?}, added {:?})",
+                expected.request.method, expected.request.label, missing, added
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 pub async fn run(
     config_path: &Path,
     repo: &Path,
@@ -40,6 +251,7 @@ pub async fn run(
     rebuild_cmd: &str,
     secondary_provider: Option<&dyn LlmProvider>,
     test_cmd: Option<&str>,
+    benign_har: Option<&Path>,
 ) -> Result<(), HarnessError> {
     if !repo.is_dir() {
         return Err(HarnessError::Config(format!(
@@ -116,12 +328,20 @@ pub async fn run(
         )));
     }
     let limiter = HostRateLimiter::new(rate);
+    let client = harness_auth::http::client();
+    let benign_requests = load_benign_requests(&config, benign_har, &ledger).await?;
+    let benign_baseline = capture_benign_baseline(&client, &benign_requests).await;
+    if !benign_baseline.is_empty() {
+        println!("benign baseline: {} requests", benign_baseline.len());
+    }
     let gate = Gate {
         ledger: &ledger,
         auth: &auth,
         scope: &scope,
         limiter: &limiter,
         item: item.clone(),
+        client: &client,
+        benign: &benign_baseline,
     };
 
     let before = retest::retest_proof(&ledger, &auth, &scope, &limiter, item.clone()).await?;
@@ -201,6 +421,12 @@ async fn evaluate_patch(
     if let Err(err) = run_command(work, rebuild_cmd, "rebuild command") {
         println!("  {err}");
         return None;
+    }
+    if !gate.benign.is_empty() {
+        if let Err(reason) = check_benign_baseline(gate.client, gate.benign).await {
+            println!("  benign regression: {reason}");
+            return None;
+        }
     }
     match retest::retest_proof(
         gate.ledger,

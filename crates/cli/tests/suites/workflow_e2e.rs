@@ -387,10 +387,23 @@ async fn full_workflow_project_custom_tool_subagents_graph_and_gc() {
     .await;
     assert!(verify.status.success());
 
-    let stale = std::env::temp_dir().join(format!("feral-e2e-gc-{}", uuid::Uuid::new_v4()));
+    let temp_root = root.join("tmp");
+    std::fs::create_dir_all(&temp_root).expect("temp root");
+    let stale = temp_root.join(format!("feral-e2e-gc-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&stale).expect("stale dir");
     std::fs::write(stale.join("sandbox.txt"), b"stale").expect("stale file");
-    feral_ok(&home, &["gc", "--days", "0"]).await;
+    let gc = tokio::process::Command::new(env!("CARGO_BIN_EXE_harness"))
+        .env("FERAL_HOME", &home)
+        .env("TMPDIR", &temp_root)
+        .args(["gc", "--days", "0"])
+        .output()
+        .await
+        .expect("run feral gc");
+    assert!(
+        gc.status.success(),
+        "gc --days 0 failed: {}",
+        String::from_utf8_lossy(&gc.stderr)
+    );
     assert!(
         !stale.exists(),
         "gc --days 0 must remove stale feral temp dirs"

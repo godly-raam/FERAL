@@ -68,6 +68,94 @@ const BROKEN_PATCH: &str = r#"--- a/handler.py
  
 "#;
 
+const CHEAT_PATCH: &str = r#"--- a/handler.py
++++ b/handler.py
+@@ -11,3 +11,3 @@
+ def allowed(user):
+-    return True
++    return False
+ 
+"#;
+
+const ORDER_HANDLER: &str = r#"import json
+import sys
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+USERS = {1: "u1@example.test", 2: "u2@example.test"}
+
+
+def allowed(user):
+    return True
+
+
+def can_read_order(user, order_id):
+    return True
+
+
+class Handler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        user = self.headers.get("X-User")
+        if user is None:
+            self.send_response(401)
+            self.end_headers()
+            return
+        if not allowed(user):
+            self.send_response(403)
+            self.end_headers()
+            return
+        path = self.path.split("?", 1)[0]
+        if path == "/api/profile":
+            uid = int(user)
+            body = {"user": {"id": uid, "email": USERS.get(uid, "unknown@example.test")}}
+        elif path.startswith("/api/orders/"):
+            try:
+                order_id = int(path.rsplit("/", 1)[1])
+            except ValueError:
+                self.send_response(404)
+                self.end_headers()
+                return
+            if not can_read_order(user, order_id):
+                self.send_response(403)
+                self.end_headers()
+                return
+            owner = order_id
+            if owner not in USERS:
+                self.send_response(404)
+                self.end_headers()
+                return
+            body = {"data": {"id": order_id, "owner": owner, "email": USERS[owner]}}
+        else:
+            self.send_response(404)
+            self.end_headers()
+            return
+        raw = json.dumps(body).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        self.wfile.write(raw)
+
+
+HTTPServer(("127.0.0.1", int(sys.argv[1])), Handler).serve_forever()
+"#;
+
+const ORDER_CHEAT_PATCH: &str = r#"--- a/handler.py
++++ b/handler.py
+@@ -8,3 +8,3 @@
+ def allowed(user):
+-    return True
++    return False
+ 
+"#;
+
+const ORDER_SURGICAL_PATCH: &str = r#"--- a/handler.py
++++ b/handler.py
+@@ -12,3 +12,3 @@
+ def can_read_order(user, order_id):
+-    return True
++    return str(user) == str(order_id)
+ 
+"#;
+
 const RESTART: &str = r#"set -u
 dir=$(cd "$(dirname "$0")" && pwd)
 pidfile="$2"
@@ -308,6 +396,39 @@ async fn seed_proof(ledger_path: &Path, port: u16) -> ProofRecord {
     proof
 }
 
+async fn seed_order_bola(ledger_path: &Path, port: u16) -> ProofRecord {
+    let ledger = Ledger::open(ledger_path).await.unwrap();
+    ledger
+        .record_endpoint(&harness_core::ledger::Endpoint {
+            target: format!("http://127.0.0.1:{port}"),
+            method: "GET".to_string(),
+            route: "/api/profile".to_string(),
+            parameter: None,
+            technology: None,
+            source: "test".to_string(),
+        })
+        .await
+        .unwrap();
+    let entry = LedgerEntry::new(
+        format!("GET http://127.0.0.1:{port}/api/orders/2"),
+        VulnClass::Idor,
+        "fixture: order read lacks owner check",
+        "agent-1",
+        AttemptResult::Confirmed,
+        0,
+    );
+    ledger.record(&entry).await.unwrap();
+    let proof = ProofRecord::new(
+        entry.id,
+        AttemptResult::Confirmed,
+        Some("bola".to_string()),
+        "GET /api/orders/2 as user_a returned HTTP 200 with u2@example.test",
+        vec!["replay".to_string()],
+    );
+    ledger.record_proof(&proof).await.unwrap();
+    proof
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn fix_selects_the_smallest_candidate_that_passes_tests_and_retest() {
     let Some(python) = python() else {
@@ -395,6 +516,15 @@ async fn fix_writes_patch_only_after_retest_reports_remediated() {
     let config_path = root.join("engagement.toml");
     std::fs::write(&config_path, config_toml(port, &llm, &ledger_path)).unwrap();
     let patch_path = root.join("verified.patch");
+    let har_path = root.join("benign.har");
+    let har = json!({
+        "log": { "entries": [{ "request": {
+            "method": "GET",
+            "url": format!("http://127.0.0.1:{port}/admin/users"),
+            "headers": [{ "name": "X-User", "value": "admin" }]
+        }}] }
+    });
+    std::fs::write(&har_path, serde_json::to_string(&har).unwrap()).unwrap();
 
     let rebuild = format!("sh restart.sh {port} {}", pidfile.display());
     let output = Command::new(env!("CARGO_BIN_EXE_harness"))
@@ -406,6 +536,8 @@ async fn fix_writes_patch_only_after_retest_reports_remediated() {
         .arg(proof.id.to_string())
         .arg("--rebuild-cmd")
         .arg(&rebuild)
+        .arg("--benign-har")
+        .arg(&har_path)
         .arg("--out")
         .arg(&patch_path)
         .output()
@@ -417,6 +549,7 @@ async fn fix_writes_patch_only_after_retest_reports_remediated() {
         output.status.success(),
         "fix failed\nstdout:\n{stdout}\nstderr:\n{stderr}"
     );
+    assert!(stdout.contains("benign baseline: 1 requests"), "{stdout}");
     assert!(stdout.contains("baseline: still_vulnerable"), "{stdout}");
     assert!(stdout.contains("patched:  remediated"), "{stdout}");
 
@@ -466,5 +599,189 @@ async fn fix_refuses_when_the_baseline_does_not_reproduce() {
 
     assert!(!output.status.success());
     assert!(!patch_path.exists());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fix_rejects_cheat_patch_that_breaks_benign_baseline() {
+    let Some(python) = python() else {
+        eprintln!("skipping benign gate test: python is not available");
+        return;
+    };
+    let root = std::env::temp_dir().join(format!("feral-fix-benign-{}", uuid::Uuid::new_v4()));
+    let repo = root.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    fixture(&repo, python);
+    let port = free_port();
+    let pidfile = root.join("server.pid");
+    start(&repo, port, &pidfile);
+    let (llm, _) = stub_llm_fixed(CHEAT_PATCH).await;
+    let ledger_path = root.join("ledger.sqlite");
+    let proof = seed_proof(&ledger_path, port).await;
+    let config_path = root.join("engagement.toml");
+    std::fs::write(&config_path, config_toml(port, &llm, &ledger_path)).unwrap();
+    let har_path = root.join("benign.har");
+    let har = json!({
+        "log": { "entries": [{ "request": {
+            "method": "GET",
+            "url": format!("http://127.0.0.1:{port}/admin/users"),
+            "headers": [{ "name": "X-User", "value": "admin" }]
+        }}] }
+    });
+    std::fs::write(&har_path, serde_json::to_string(&har).unwrap()).unwrap();
+    let patch_path = root.join("cheat.patch");
+    let rebuild = format!("sh restart.sh {port} {}", pidfile.display());
+    let output = Command::new(env!("CARGO_BIN_EXE_harness"))
+        .args(["fix", "--config"])
+        .arg(&config_path)
+        .arg("--repo")
+        .arg(&repo)
+        .arg("--proof")
+        .arg(proof.id.to_string())
+        .arg("--rebuild-cmd")
+        .arg(&rebuild)
+        .arg("--benign-har")
+        .arg(&har_path)
+        .arg("--out")
+        .arg(&patch_path)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+    assert!(
+        !output.status.success(),
+        "cheat patch must be rejected\nstdout: {stdout}\nstderr: {stderr}"
+    );
+    assert!(stdout.contains("benign regression"), "{stdout}");
+    assert!(stdout.contains("candidate primary: rejected"), "{stdout}");
+    assert!(!patch_path.exists());
+    stop(&pidfile);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fix_uses_ledger_benign_baseline_without_har() {
+    let Some(python) = python() else {
+        eprintln!("skipping ledger benign fallback test: python is not available");
+        return;
+    };
+    let root =
+        std::env::temp_dir().join(format!("feral-fix-ledger-benign-{}", uuid::Uuid::new_v4()));
+    let repo = root.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::write(repo.join("handler.py"), ORDER_HANDLER).unwrap();
+    std::fs::write(repo.join("restart.sh"), RESTART.replace("{python}", python)).unwrap();
+    let port = free_port();
+    let pidfile = root.join("server.pid");
+    start(&repo, port, &pidfile);
+    let llm = stub_llm_with(ORDER_CHEAT_PATCH, ORDER_SURGICAL_PATCH).await;
+    let ledger_path = root.join("ledger.sqlite");
+    let proof = seed_order_bola(&ledger_path, port).await;
+    let config_path = root.join("engagement.toml");
+    let config = config_toml(port, &llm, &ledger_path).replace("u1@example.test", "1");
+    std::fs::write(&config_path, config).unwrap();
+    let patch_path = root.join("selected.patch");
+    let rebuild = format!("sh restart.sh {port} {}", pidfile.display());
+    let output = Command::new(env!("CARGO_BIN_EXE_harness"))
+        .args(["fix", "--config"])
+        .arg(&config_path)
+        .arg("--repo")
+        .arg(&repo)
+        .arg("--proof")
+        .arg(proof.id.to_string())
+        .arg("--rebuild-cmd")
+        .arg(&rebuild)
+        .arg("--secondary-provider")
+        .arg("openai_compatible")
+        .arg("--secondary-model")
+        .arg("stub-b")
+        .arg("--out")
+        .arg(&patch_path)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+    assert!(
+        output.status.success(),
+        "ledger fallback fix failed\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(stdout.contains("benign baseline: 1 requests"), "{stdout}");
+    assert!(stdout.contains("benign regression"), "{stdout}");
+    assert!(stdout.contains("candidate primary: rejected"), "{stdout}");
+    assert!(stdout.contains("selected: secondary"), "{stdout}");
+    let patch = std::fs::read_to_string(&patch_path).expect("selected patch");
+    assert_eq!(patch.trim_end(), ORDER_SURGICAL_PATCH.trim_end());
+    let source = std::fs::read_to_string(repo.join("handler.py")).unwrap();
+    assert_eq!(source, ORDER_HANDLER);
+    stop(&pidfile);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fix_degrades_gracefully_with_no_benign_2xx_baseline() {
+    let Some(python) = python() else {
+        eprintln!("skipping zero benign baseline test: python is not available");
+        return;
+    };
+    let root = std::env::temp_dir().join(format!("feral-fix-zero-benign-{}", uuid::Uuid::new_v4()));
+    let repo = root.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    fixture(&repo, python);
+    let port = free_port();
+    let pidfile = root.join("server.pid");
+    start(&repo, port, &pidfile);
+    let llm = stub_llm().await;
+    let ledger_path = root.join("ledger.sqlite");
+    let proof = seed_proof(&ledger_path, port).await;
+    let ledger = Ledger::open(&ledger_path).await.unwrap();
+    ledger
+        .record_endpoint(&harness_core::ledger::Endpoint {
+            target: format!("http://127.0.0.1:{port}"),
+            method: "GET".to_string(),
+            route: "/api/missing".to_string(),
+            parameter: None,
+            technology: None,
+            source: "test".to_string(),
+        })
+        .await
+        .unwrap();
+    let config_path = root.join("engagement.toml");
+    std::fs::write(&config_path, config_toml(port, &llm, &ledger_path)).unwrap();
+    let patch_path = root.join("verified.patch");
+    let marker = root.join("test-cmd-ran.txt");
+    let test_cmd = format!(
+        "{python} -c \"open(r'{}','a').write('ran')\"",
+        marker.display()
+    );
+    let rebuild = format!("sh restart.sh {port} {}", pidfile.display());
+    let output = Command::new(env!("CARGO_BIN_EXE_harness"))
+        .args(["fix", "--config"])
+        .arg(&config_path)
+        .arg("--repo")
+        .arg(&repo)
+        .arg("--proof")
+        .arg(proof.id.to_string())
+        .arg("--rebuild-cmd")
+        .arg(&rebuild)
+        .arg("--test-cmd")
+        .arg(&test_cmd)
+        .arg("--out")
+        .arg(&patch_path)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+    assert!(
+        output.status.success(),
+        "fix without benign baseline failed\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(stdout.contains("benign baseline skipped"), "{stdout}");
+    assert!(!stdout.contains("benign baseline: 1"), "{stdout}");
+    assert_eq!(
+        std::fs::read_to_string(&marker).expect("test command marker"),
+        "ran"
+    );
+    assert!(patch_path.exists());
+    stop(&pidfile);
     let _ = std::fs::remove_dir_all(&root);
 }

@@ -41,8 +41,9 @@ use harness_core::skills::SkillSet;
 use harness_core::tool::{Finding, SecurityTool, ToolTask, VulnClass};
 use harness_core::HarnessError;
 use harness_verify::{
-    AuthBypassVerifier, CallbackVerifier, Candidate, ChainVerifier, CodeExecVerifier,
-    CodeVulnVerifier, IdorVerifier, MatrixSweep, Sandbox, Verdict, VerificationEngine,
+    deterministic_chains, AuthBypassVerifier, CallbackVerifier, Candidate, ChainVerifier,
+    CodeExecVerifier, CodeVulnVerifier, IdorVerifier, MatrixSweep, ObjectBucket, Sandbox, Verdict,
+    VerificationEngine,
 };
 use tracing_subscriber::EnvFilter;
 
@@ -86,6 +87,10 @@ enum Command {
         /// Queue findings from a semgrep SARIF file before replaying
         #[arg(long)]
         sarif: Option<PathBuf>,
+    },
+    Replay {
+        #[arg(long)]
+        state: PathBuf,
     },
     /// Scan a source tree with semgrep and queue each hit for code verification
     Code {
@@ -189,6 +194,8 @@ enum Command {
         secondary_api_key_env: Option<String>,
         #[arg(long = "test-cmd")]
         test_cmd: Option<String>,
+        #[arg(long = "benign-har")]
+        benign_har: Option<PathBuf>,
     },
     Attest {
         #[arg(long)]
@@ -332,6 +339,7 @@ async fn run(cli: Cli) -> Result<(), HarnessError> {
             stats.report();
             Ok(())
         }
+        Command::Replay { state } => replay(&state).await,
         Command::Code {
             config,
             target,
@@ -438,6 +446,7 @@ async fn run(cli: Cli) -> Result<(), HarnessError> {
             secondary_api_base,
             secondary_api_key_env,
             test_cmd,
+            benign_har,
         } => {
             let secondary = build_secondary_provider(
                 &config,
@@ -454,6 +463,7 @@ async fn run(cli: Cli) -> Result<(), HarnessError> {
                 &rebuild_cmd,
                 secondary.as_deref(),
                 test_cmd.as_deref(),
+                benign_har.as_deref(),
             )
             .await
         }
@@ -1596,10 +1606,65 @@ async fn chain_pass(config_path: &Path) -> Result<(), HarnessError> {
     chain_pass_config(&config).await
 }
 
+async fn replay(state: &Path) -> Result<(), HarnessError> {
+    let ledger = Ledger::open(state.join("ledger.sqlite")).await?;
+    let traces = ledger.llm_traces().await?;
+    println!("decision trace timeline ({} traces)", traces.len());
+    for trace in traces {
+        println!(
+            "#{} iteration={} subagent={} model={} parsed_ok={} tokens_in={} tokens_out={} latency_ms={} ts={}",
+            trace.id,
+            trace.iteration,
+            trace.subagent,
+            trace.model,
+            trace.parsed_ok,
+            trace.tokens_in,
+            trace.tokens_out,
+            trace.latency_ms,
+            trace.timestamp.to_rfc3339()
+        );
+        println!("  prompt: {}", trace.prompt_redacted.replace('\n', " "));
+        println!("  response: {}", trace.response_raw.replace('\n', " "));
+    }
+    let surface = ledger.attack_surface().await?;
+    if !surface.rejection_deltas.is_empty() {
+        println!("rejection deltas (last 8):");
+        for delta in surface.rejection_deltas {
+            println!("- {delta}");
+        }
+    }
+    Ok(())
+}
+
 async fn chain_pass_config(config: &EngagementConfig) -> Result<(), HarnessError> {
     let ledger = Ledger::open(&config.ledger.path).await?;
     let confirmed = ledger.confirmed().await?;
-    if confirmed.is_empty() {
+    let mut deterministic = Vec::new();
+    let records = ledger.resource_objects().await?;
+    if !records.is_empty() {
+        let bucket = ObjectBucket::from_records(&records);
+        let target = config.scope.targets.first().cloned().unwrap_or_default();
+        for chain in deterministic_chains(&bucket, &target) {
+            deterministic.push(harness_core::chain::ChainStep {
+                target: chain.target.clone(),
+                class: chain.class,
+                location: chain.location.clone(),
+                technique: chain.technique,
+                rationale: format!(
+                    "ObjectBucket emitted {} chain for {} {}",
+                    match chain.kind {
+                        harness_verify::DeterministicChainKind::CrossRoleBola => "cross-role BOLA",
+                        harness_verify::DeterministicChainKind::PostDeleteUaf => "post-delete UAF",
+                    },
+                    chain.resource_type,
+                    chain.object_id
+                ),
+                depends_on: Vec::new(),
+                setup: chain.setup,
+            });
+        }
+    }
+    if confirmed.is_empty() && deterministic.is_empty() {
         println!("no confirmed findings to chain");
         return Ok(());
     }
@@ -1609,7 +1674,10 @@ async fn chain_pass_config(config: &EngagementConfig) -> Result<(), HarnessError
         PlannerKind::Mock => Box::new(RuleChainReasoner),
     };
 
-    let steps = reasoner.propose(&confirmed).await?;
+    let mut steps = deterministic;
+    if !confirmed.is_empty() {
+        steps.extend(reasoner.propose(&confirmed).await?);
+    }
     if steps.is_empty() {
         println!(
             "no chain steps proposed from {} confirmed findings",
@@ -1906,7 +1974,8 @@ pub(crate) fn build_planner(config: &EngagementConfig) -> Result<Box<dyn Planner
         PlannerKind::Mock => Ok(Box::new(MockPlanner::new(config.planner.max_hypotheses))),
         PlannerKind::Llm => Ok(Box::new(
             LlmPlanner::new(build_provider(config)?, config.planner.max_hypotheses)
-                .with_creativity(config.planner.creativity),
+                .with_creativity(config.planner.creativity)
+                .with_trace_path(config.ledger.path.clone()),
         )),
     }
 }
