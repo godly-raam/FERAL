@@ -124,7 +124,31 @@ const SCHEMA: &[&str] = &[
         tokens_used INTEGER NOT NULL,
         ts          TEXT NOT NULL
     )",
+    "CREATE TABLE IF NOT EXISTS resource_objects (
+        id            INTEGER PRIMARY KEY AUTOINCREMENT,
+        target        TEXT NOT NULL DEFAULT '',
+        resource_type TEXT NOT NULL,
+        role          TEXT NOT NULL,
+        object_id     TEXT NOT NULL,
+        ts            TEXT NOT NULL,
+        UNIQUE(target, resource_type, role, object_id)
+    )",
+    "CREATE TABLE IF NOT EXISTS llm_traces (
+        id              INTEGER PRIMARY KEY AUTOINCREMENT,
+        iteration       INTEGER NOT NULL,
+        subagent        TEXT NOT NULL,
+        model           TEXT NOT NULL,
+        prompt_redacted TEXT NOT NULL,
+        response_raw    TEXT NOT NULL,
+        parsed_ok       INTEGER NOT NULL,
+        tokens_in       INTEGER NOT NULL,
+        tokens_out      INTEGER NOT NULL,
+        latency_ms      INTEGER NOT NULL,
+        ts              TEXT NOT NULL
+    )",
 ];
+
+pub const MAX_REJECTION_DELTAS: usize = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AttemptResult {
@@ -290,6 +314,111 @@ pub struct DeviceAction {
     pub exit_status: Option<i32>,
     pub output_sha256: String,
     pub timestamp: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResourceObject {
+    pub target: String,
+    pub resource_type: String,
+    pub role: String,
+    pub object_id: String,
+    pub timestamp: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LlmTrace {
+    pub id: i64,
+    pub iteration: u64,
+    pub subagent: String,
+    pub model: String,
+    pub prompt_redacted: String,
+    pub response_raw: String,
+    pub parsed_ok: bool,
+    pub tokens_in: u64,
+    pub tokens_out: u64,
+    pub latency_ms: u64,
+    pub timestamp: DateTime<Utc>,
+}
+
+impl LlmTrace {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        iteration: u64,
+        subagent: impl Into<String>,
+        model: impl Into<String>,
+        prompt: impl Into<String>,
+        response: impl Into<String>,
+        parsed_ok: bool,
+        tokens_in: u64,
+        tokens_out: u64,
+        latency_ms: u64,
+    ) -> Self {
+        Self {
+            id: 0,
+            iteration,
+            subagent: subagent.into(),
+            model: model.into(),
+            prompt_redacted: prompt.into(),
+            response_raw: response.into(),
+            parsed_ok,
+            tokens_in,
+            tokens_out,
+            latency_ms,
+            timestamp: Utc::now(),
+        }
+    }
+}
+
+pub fn redact_secrets(text: &str) -> String {
+    let bearer = regex::Regex::new(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+").expect("bearer regex");
+    let jwt = regex::Regex::new(r"\beyJ[A-Za-z0-9_-]*\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b")
+        .expect("jwt regex");
+    let quoted = regex::Regex::new(
+        r#"(?i)"((?:proxy-)?authorization|(?:set-)?cookie|x-api-key|x-api-token|access[_-]?token|refresh[_-]?token|id[_-]?token|password|secret|token)"\s*:\s*"[^"]*""#,
+    )
+    .expect("quoted secret regex");
+    let header = regex::Regex::new(
+        r"(?i)\b((?:proxy-)?authorization|(?:set-)?cookie|x-api-key|x-api-token)\s*:\s*[^\r\n]+",
+    )
+    .expect("header secret regex");
+    let token = regex::Regex::new(
+        r#"(?i)\b((?:access|refresh|id|auth)[_-]?token|token|api[_-]?key|x-api-key|secret|password)=([^&\s"'<>]+)"#,
+    )
+    .expect("token regex");
+    let masked = bearer.replace_all(text, "Bearer <redacted>").into_owned();
+    let masked = jwt.replace_all(&masked, "<redacted-jwt>").into_owned();
+    let masked = quoted
+        .replace_all(&masked, r#""$1":"<redacted>""#)
+        .into_owned();
+    let masked = header.replace_all(&masked, "$1: <redacted>").into_owned();
+    token.replace_all(&masked, "$1=<redacted>").into_owned()
+}
+
+fn summarize_rejection(target: &str, evidence: &str) -> String {
+    let status = evidence
+        .split("HTTP ")
+        .nth(1)
+        .and_then(|rest| {
+            let digits: String = rest.chars().take_while(|ch| ch.is_ascii_digit()).collect();
+            (!digits.is_empty()).then_some(digits)
+        })
+        .unwrap_or_else(|| "none".to_string());
+    let lower = evidence.to_ascii_lowercase();
+    let sanitizer = if lower.contains("sanitiz") {
+        "stripped"
+    } else if lower.contains("escaped") || lower.contains("encoded") {
+        "escaped"
+    } else {
+        "none"
+    };
+    let compact: String = evidence
+        .lines()
+        .next()
+        .unwrap_or(evidence)
+        .chars()
+        .take(140)
+        .collect();
+    format!("target={target}; status={status}; sanitizer={sanitizer}; error={compact}")
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1164,6 +1293,104 @@ impl Ledger {
             .collect()
     }
 
+    pub async fn record_resource_object(
+        &self,
+        object: &ResourceObject,
+    ) -> Result<(), HarnessError> {
+        sqlx::query(
+            "INSERT OR IGNORE INTO resource_objects (target, resource_type, role, object_id, ts)
+             VALUES (?, ?, ?, ?, ?)",
+        )
+        .bind(&object.target)
+        .bind(&object.resource_type)
+        .bind(&object.role)
+        .bind(&object.object_id)
+        .bind(object.timestamp.to_rfc3339())
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn resource_objects(&self) -> Result<Vec<ResourceObject>, HarnessError> {
+        let rows = sqlx::query(
+            "SELECT target, resource_type, role, object_id, ts
+             FROM resource_objects ORDER BY id ASC",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter()
+            .map(|row| {
+                let ts: String = row.try_get("ts")?;
+                Ok(ResourceObject {
+                    target: row.try_get("target")?,
+                    resource_type: row.try_get("resource_type")?,
+                    role: row.try_get("role")?,
+                    object_id: row.try_get("object_id")?,
+                    timestamp: DateTime::parse_from_rfc3339(&ts)
+                        .map_err(|err| {
+                            HarnessError::CorruptRow(format!("resource object ts '{ts}': {err}"))
+                        })?
+                        .with_timezone(&Utc),
+                })
+            })
+            .collect()
+    }
+
+    pub async fn record_llm_trace(&self, trace: &LlmTrace) -> Result<(), HarnessError> {
+        let prompt = redact_secrets(&trace.prompt_redacted);
+        let response = redact_secrets(&trace.response_raw);
+        sqlx::query(
+            "INSERT INTO llm_traces
+             (iteration, subagent, model, prompt_redacted, response_raw, parsed_ok, tokens_in, tokens_out, latency_ms, ts)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(trace.iteration as i64)
+        .bind(&trace.subagent)
+        .bind(&trace.model)
+        .bind(prompt)
+        .bind(response)
+        .bind(i64::from(trace.parsed_ok))
+        .bind(trace.tokens_in as i64)
+        .bind(trace.tokens_out as i64)
+        .bind(trace.latency_ms as i64)
+        .bind(trace.timestamp.to_rfc3339())
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn llm_traces(&self) -> Result<Vec<LlmTrace>, HarnessError> {
+        let rows = sqlx::query(
+            "SELECT id, iteration, subagent, model, prompt_redacted, response_raw, parsed_ok,
+                    tokens_in, tokens_out, latency_ms, ts
+             FROM llm_traces ORDER BY id ASC",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter()
+            .map(|row| {
+                let ts: String = row.try_get("ts")?;
+                Ok(LlmTrace {
+                    id: row.try_get("id")?,
+                    iteration: row.try_get::<i64, _>("iteration")?.max(0) as u64,
+                    subagent: row.try_get("subagent")?,
+                    model: row.try_get("model")?,
+                    prompt_redacted: row.try_get("prompt_redacted")?,
+                    response_raw: row.try_get("response_raw")?,
+                    parsed_ok: row.try_get::<i64, _>("parsed_ok")? != 0,
+                    tokens_in: row.try_get::<i64, _>("tokens_in")?.max(0) as u64,
+                    tokens_out: row.try_get::<i64, _>("tokens_out")?.max(0) as u64,
+                    latency_ms: row.try_get::<i64, _>("latency_ms")?.max(0) as u64,
+                    timestamp: DateTime::parse_from_rfc3339(&ts)
+                        .map_err(|err| {
+                            HarnessError::CorruptRow(format!("llm trace ts '{ts}': {err}"))
+                        })?
+                        .with_timezone(&Utc),
+                })
+            })
+            .collect()
+    }
+
     pub async fn attack_surface(&self) -> Result<AttackSurface, HarnessError> {
         let entries = self.entries().await?;
         let proofs = self.proofs().await?;
@@ -1188,6 +1415,19 @@ impl Ledger {
             .rev()
             .take(8)
             .collect();
+        let mut rejection_deltas: Vec<String> = proofs
+            .iter()
+            .filter(|proof| proof.outcome == AttemptResult::Rejected)
+            .filter_map(|proof| {
+                let target = entries
+                    .iter()
+                    .find(|entry| entry.id == proof.ledger_id)
+                    .map(|entry| entry.endpoint_or_target.clone())?;
+                Some(summarize_rejection(&target, &proof.evidence))
+            })
+            .collect();
+        let start = rejection_deltas.len().saturating_sub(MAX_REJECTION_DELTAS);
+        let rejection_deltas = rejection_deltas.split_off(start);
         Ok(AttackSurface {
             endpoints: self.endpoints().await?,
             identities: self.identities().await?,
@@ -1195,6 +1435,7 @@ impl Ledger {
             verdicts: self.verdicts().await?,
             shadow_routes: self.shadow_routes().await?,
             negative_feedback,
+            rejection_deltas,
         })
     }
 }
@@ -1357,11 +1598,16 @@ pub struct AttackSurface {
     pub verdicts: Vec<VerdictRecord>,
     pub shadow_routes: Vec<(String, String)>,
     pub negative_feedback: Vec<String>,
+    pub rejection_deltas: Vec<String>,
 }
 
 impl AttackSurface {
     pub fn is_empty(&self) -> bool {
-        self.endpoints.is_empty() && self.hypotheses.is_empty() && self.verdicts.is_empty()
+        self.endpoints.is_empty()
+            && self.hypotheses.is_empty()
+            && self.verdicts.is_empty()
+            && self.negative_feedback.is_empty()
+            && self.rejection_deltas.is_empty()
     }
 
     pub fn signals(&self) -> Signals {
@@ -1423,6 +1669,18 @@ impl AttackSurface {
             out.push_str("recent negative controls (pivot away from dead ends):\n");
             for feedback in &self.negative_feedback {
                 out.push_str(&format!("- {feedback}\n"));
+            }
+        }
+        if !self.rejection_deltas.is_empty() {
+            out.push_str(
+                "rejection deltas for CreativeExplorer (pivot away from blocked paths):\n",
+            );
+            let start = self
+                .rejection_deltas
+                .len()
+                .saturating_sub(MAX_REJECTION_DELTAS);
+            for delta in self.rejection_deltas.iter().skip(start) {
+                out.push_str(&format!("- {delta}\n"));
             }
         }
         if !self.identities.is_empty() {

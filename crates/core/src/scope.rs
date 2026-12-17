@@ -618,9 +618,37 @@ pub fn guard(target: &str, mode: ToolMode) -> Result<TargetAddress, ToolError> {
 
 pub fn guard_in(target: &str, scope: &Scope) -> Result<TargetAddress, ToolError> {
     let address = inspect(target)?;
-    if address.origin == TargetOrigin::Public && !scope.allows(target) {
+    if address.origin == TargetOrigin::Public {
+        if !scope.allows(target) {
+            return Err(ToolError::OutOfScope(format!(
+                "{} is a public host that this engagement does not name",
+                address.host
+            )));
+        }
+        return Ok(address);
+    }
+    if address.origin == TargetOrigin::Loopback {
+        let has_loopback_target = scope.targets.iter().any(|candidate| {
+            inspect(candidate)
+                .map(|parsed| parsed.origin == TargetOrigin::Loopback)
+                .unwrap_or(false)
+        });
+        let host_allowed = scope.targets.iter().any(|candidate| {
+            inspect(candidate)
+                .map(|parsed| parsed.host.eq_ignore_ascii_case(&address.host))
+                .unwrap_or(false)
+        });
+        if has_loopback_target && !host_allowed {
+            return Err(ToolError::OutOfScope(format!(
+                "{} is outside the engagement's loopback scope",
+                address.host
+            )));
+        }
+        return Ok(address);
+    }
+    if !scope.allows(target) {
         return Err(ToolError::OutOfScope(format!(
-            "{} is a public host that this engagement does not name",
+            "{} is a lab host that this engagement does not name",
             address.host
         )));
     }
@@ -674,7 +702,39 @@ pub fn host_of(target: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use proptest::prelude::*;
+
     use super::*;
+
+    proptest! {
+        #[test]
+        fn scope_guard_never_permits_out_of_scope_hosts(
+            host in "[A-Za-z0-9.:\\[\\]-]{1,40}",
+            port in 1u16..9000,
+            path in "[A-Za-z0-9_./%-]{0,60}",
+        ) {
+            let scope = Scope::new(vec!["http://127.0.0.1:3000".to_string()]);
+            let target = format!("http://{host}:{port}/{path}");
+            if let Ok(parsed) = Url::parse(&target) {
+                let normalized_host = parsed.host_str().unwrap_or_default();
+                if normalized_host != "127.0.0.1" {
+                    prop_assert!(guard_in(&target, &scope).is_err());
+                }
+            }
+        }
+
+        #[test]
+        fn scope_guard_blocks_loopback_aliases_and_traversal(alias in "[A-Za-z0-9.:\\[\\]-]{1,30}", path in prop::collection::vec(any::<prop::sample::Index>(), 0..8)) {
+            let scope = Scope::new(vec!["http://127.0.0.1:3000".to_string()]);
+            let suffix = path.iter().map(|index| ["..", "%2e%2e", "api", "users"][index.index(4)]).collect::<Vec<_>>().join("/");
+            let target = format!("http://{alias}:3000/{suffix}");
+            if let Ok(parsed) = Url::parse(&target) {
+                if parsed.host_str() != Some("127.0.0.1") {
+                    prop_assert!(guard_in(&target, &scope).is_err());
+                }
+            }
+        }
+    }
 
     fn at(value: &str) -> DateTime<Utc> {
         DateTime::parse_from_rfc3339(value)
@@ -878,6 +938,11 @@ mod tests {
         assert!(guard_in("https://api.example.com", &scope).is_ok());
         assert!(guard_in("https://unlisted.test", &scope).is_err());
         assert!(guard_in("http://127.0.0.1:3000", &scope).is_ok());
+        let loopback = Scope::new(vec!["http://127.0.0.1:3000".to_string()]);
+        assert!(guard_in("http://localhost:3000", &loopback).is_err());
+        assert!(guard_in("http://[::1]:3000", &loopback).is_err());
+        assert!(guard_in("http://127.0.0.1:3000/../admin", &loopback).is_ok());
+        assert!(guard_in("http://127.0.0.1:4000", &loopback).is_ok());
     }
 
     #[tokio::test]

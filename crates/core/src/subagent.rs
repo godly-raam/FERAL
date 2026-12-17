@@ -139,17 +139,50 @@ impl CreativeExplorerSubagent {
                 "creative multi-step chain exploration",
             )
             .await?;
-        let steps = self.reasoner.propose(confirmed).await?;
+        let surface = self.coordinator.ledger().attack_surface().await?;
+        let deltas: Vec<String> = surface
+            .rejection_deltas
+            .into_iter()
+            .rev()
+            .take(crate::ledger::MAX_REJECTION_DELTAS)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        let steps = self
+            .reasoner
+            .propose_with_deltas(confirmed, &deltas)
+            .await?;
         self.coordinator
             .finish(
                 SubagentRole::CreativeExplorer,
                 "chain_proposal",
                 "success",
-                &format!("{} creative chain steps proposed", steps.len()),
+                &format!(
+                    "{} creative chain steps proposed after {} rejection deltas",
+                    steps.len(),
+                    deltas.len()
+                ),
                 0,
             )
             .await?;
         Ok(steps)
+    }
+
+    pub async fn recent_rejection_deltas(&self) -> Result<Vec<String>, HarnessError> {
+        Ok(self
+            .coordinator
+            .ledger()
+            .attack_surface()
+            .await?
+            .rejection_deltas
+            .into_iter()
+            .rev()
+            .take(crate::ledger::MAX_REJECTION_DELTAS)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect())
     }
 }
 

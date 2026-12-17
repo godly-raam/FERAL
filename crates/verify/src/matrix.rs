@@ -11,11 +11,140 @@ use harness_core::tool::VulnClass;
 use harness_core::HarnessError;
 
 use crate::auth::{AuthContext, RequestTemplate, ANON, REQUEST_TIMEOUT};
-use crate::diff::identity_hits;
+use crate::diff::{identity_hits, ownership_paths};
 use crate::http::{self, Probe};
 use crate::proof::ProofKind;
 
 pub const EXPIRED_JWT: &str = "expired_jwt";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SensitivityScore {
+    PublicCatalog,
+    AuthenticatedMetadata,
+    SensitivePiiOrOwnerData,
+}
+
+fn sensitive_key(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    let normalized: String = lower
+        .chars()
+        .filter(|ch| *ch != '_' && *ch != '-')
+        .collect();
+    matches!(
+        normalized.as_str(),
+        "email"
+            | "emailaddress"
+            | "mail"
+            | "token"
+            | "accesstoken"
+            | "refreshtoken"
+            | "password"
+            | "passwd"
+            | "secret"
+            | "ssn"
+            | "phone"
+            | "phonenumber"
+            | "address"
+            | "streetaddress"
+            | "owner"
+            | "ownerid"
+            | "user"
+            | "userid"
+            | "uid"
+            | "account"
+            | "accountid"
+            | "customer"
+            | "customerid"
+            | "privateid"
+            | "session"
+            | "cookie"
+            | "authorization"
+            | "fullname"
+            | "creditcard"
+    ) || (lower.ends_with("_id")
+        && !matches!(
+            lower.as_str(),
+            "product_id" | "item_id" | "category_id" | "catalog_id" | "sku_id"
+        ))
+}
+
+fn catalog_key(key: &str) -> bool {
+    matches!(
+        key.to_ascii_lowercase().as_str(),
+        "title"
+            | "name"
+            | "price"
+            | "category"
+            | "image"
+            | "description"
+            | "sku"
+            | "stock"
+            | "rating"
+            | "author"
+            | "currency"
+    )
+}
+
+fn catalog_objects(body: &Value) -> (bool, bool) {
+    fn visit(value: &Value, catalog: &mut bool, has_catalog_object: &mut bool) {
+        match value {
+            Value::Object(map) => {
+                let mut catalog_fields = 0usize;
+                for (key, child) in map {
+                    if catalog_key(key) {
+                        catalog_fields += 1;
+                        *catalog = true;
+                    }
+                    visit(child, catalog, has_catalog_object);
+                }
+                if catalog_fields >= 2 {
+                    *has_catalog_object = true;
+                }
+            }
+            Value::Array(items) => {
+                for item in items {
+                    visit(item, catalog, has_catalog_object);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut catalog = false;
+    let mut has_catalog_object = false;
+    visit(body, &mut catalog, &mut has_catalog_object);
+    (catalog, has_catalog_object)
+}
+
+pub fn score_response(body: &Value) -> SensitivityScore {
+    let mut sensitive = false;
+    fn walk_keys(value: &Value, sensitive: &mut bool) {
+        match value {
+            Value::Object(map) => {
+                for (key, child) in map {
+                    if sensitive_key(key) {
+                        *sensitive = true;
+                    }
+                    walk_keys(child, sensitive);
+                }
+            }
+            Value::Array(items) => {
+                for item in items {
+                    walk_keys(item, sensitive);
+                }
+            }
+            _ => {}
+        }
+    }
+    walk_keys(body, &mut sensitive);
+    if sensitive || !ownership_paths(body).is_empty() {
+        return SensitivityScore::SensitivePiiOrOwnerData;
+    }
+    let (catalog, has_catalog_object) = catalog_objects(body);
+    if catalog && has_catalog_object {
+        return SensitivityScore::PublicCatalog;
+    }
+    SensitivityScore::AuthenticatedMetadata
+}
 
 pub struct MatrixSweep {
     client: reqwest::Client,
@@ -110,6 +239,24 @@ impl MatrixSweep {
                     continue;
                 };
                 if probe.is_success() && shape(&probe.body) == a_shape {
+                    if label == "anon"
+                        && score_response(&probe.body) == SensitivityScore::PublicCatalog
+                        && ownership_paths(&probe.body).is_empty()
+                    {
+                        return Some(SweepFinding {
+                            endpoint: url.clone(),
+                            class: VulnClass::AuthBypass,
+                            verdict: AttemptResult::Rejected,
+                            kind: None,
+                            evidence: format!(
+                                "public_unauthenticated_surface: anon received HTTP {} on {path} with a public catalog response and no owner-scoped data",
+                                probe.status
+                            ),
+                            steps,
+                            curl: curl.clone(),
+                            tokens: 0,
+                        });
+                    }
                     return Some(SweepFinding {
                         endpoint: url.clone(),
                         class: VulnClass::AuthBypass,
@@ -326,8 +473,21 @@ mod tests {
             StatusCode::UNAUTHORIZED
         }
 
+        async fn catalog() -> (StatusCode, axum::Json<Value>) {
+            (
+                StatusCode::OK,
+                axum::Json(json!({
+                    "items": [
+                        { "id": 1, "title": "Widget", "price": 9.99, "category": "tools" },
+                        { "id": 2, "title": "Gadget", "price": 19.99, "category": "tools" }
+                    ]
+                })),
+            )
+        }
+
         let app = Router::new()
             .route("/api/orders", get(orders))
+            .route("/api/catalog", get(catalog))
             .route("/api/private", get(private));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -399,6 +559,60 @@ mod tests {
             .find(|finding| finding.endpoint.ends_with("/api/private"))
             .expect("private finding");
         assert_eq!(private.verdict, AttemptResult::Rejected);
+    }
+
+    #[test]
+    fn sensitivity_scorer_classifies_catalog_metadata_and_pii() {
+        let catalog = json!({
+            "items": [{ "id": 1, "title": "Widget", "price": 9.99, "category": "tools" }]
+        });
+        assert_eq!(score_response(&catalog), SensitivityScore::PublicCatalog);
+        let metadata = json!({ "status": "ok", "version": "1.2" });
+        assert_eq!(
+            score_response(&metadata),
+            SensitivityScore::AuthenticatedMetadata
+        );
+        let pii = json!({ "data": { "email": "u2@example.test", "owner_id": "2" } });
+        assert_eq!(
+            score_response(&pii),
+            SensitivityScore::SensitivePiiOrOwnerData
+        );
+    }
+
+    #[tokio::test]
+    async fn public_catalog_anonymous_surface_is_rejected() {
+        let base = spawn().await;
+        let token = jwt();
+        let config = AuthConfig {
+            roles: vec![
+                RoleConfig {
+                    name: "user_a".to_string(),
+                    headers: [("Authorization".to_string(), format!("Bearer {token}"))]
+                        .into_iter()
+                        .collect(),
+                    ..RoleConfig::default()
+                },
+                RoleConfig {
+                    name: "user_b".to_string(),
+                    headers: [("Authorization".to_string(), "Bearer b".to_string())]
+                        .into_iter()
+                        .collect(),
+                    ..RoleConfig::default()
+                },
+            ],
+            expired_jwt: None,
+        };
+        let auth = AuthContext::from_config(&config).expect("auth");
+        let sweeper = MatrixSweep::new(auth);
+        let scope = Scope::new(vec![base.clone()]);
+        let findings = sweeper
+            .sweep(&[endpoint(&base, "/api/catalog")], &scope)
+            .await
+            .expect("sweep");
+        let catalog = findings.first().expect("catalog finding");
+        assert_eq!(catalog.verdict, AttemptResult::Rejected);
+        assert!(catalog.evidence.contains("public_unauthenticated_surface"));
+        assert!(catalog.evidence.contains("public catalog"));
     }
 
     #[tokio::test]

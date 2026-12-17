@@ -133,22 +133,56 @@ impl Verifier for IdorVerifier {
             ))));
         }
 
-        let b_view = send_as(self, auth, base, &attack_template, &b, "owner control").await?;
+        let mutating = crate::state_diff::is_mutating(&attack_template, graphql);
+        let read_back = if mutating {
+            crate::state_diff::read_back_template(&attack_template, graphql)
+        } else {
+            None
+        };
+        let owner_template = read_back.as_ref().unwrap_or(&attack_template);
+        let owner_path = owner_template.path.clone();
+        let b_view = send_as(self, auth, base, owner_template, &b, "owner control").await?;
         if !crate::graphql::success(&b_view, graphql)
             || identity_hits(crate::graphql::payload(&b_view, graphql), &b_identifiers).is_empty()
         {
             return Ok(Some(Verdict::rejected(format!(
                 "owner control failed: {} {} as {} returned HTTP {} without the owner's identifiers",
-                attack_template.method, attack_path, b.name, b_view.status
+                owner_template.method, owner_path, b.name, b_view.status
             ))));
         }
+        let pre_state = crate::graphql::payload(&b_view, graphql).clone();
 
         let attack = send_as(self, auth, base, &attack_template, &a, "cross-account").await?;
         if !crate::graphql::success(&attack, graphql) {
             return Ok(Some(Verdict::rejected(format!(
-                "cross-account read denied: {} {} as {} returned HTTP {}",
+                "cross-account denied: {} {} as {} returned HTTP {}",
                 attack_template.method, attack_path, a.name, attack.status
             ))));
+        }
+        let mut state_step = None;
+        if let Some(read) = &read_back {
+            let post_view =
+                send_as(self, auth, base, read, &b, "post-mutation state control").await?;
+            let post_state = if graphql {
+                crate::graphql::payload(&post_view, graphql)
+            } else {
+                &post_view.body
+            };
+            if !crate::state_diff::state_changed(&pre_state, post_state) {
+                return Ok(Some(Verdict::rejected(format!(
+                    "no_state_mutation: {} {} returned HTTP {} to {} but owner state re-read stayed identical (pre HTTP {}, post HTTP {})",
+                    attack_template.method,
+                    attack_path,
+                    attack.status,
+                    a.name,
+                    b_view.status,
+                    post_view.status
+                ))));
+            }
+            state_step = Some(format!(
+                "State differential: owner re-read {} {} before HTTP {} and after HTTP {} changed",
+                read.method, read.path, b_view.status, post_view.status
+            ));
         }
         let attack_payload = crate::graphql::payload(&attack, graphql);
         let leaked = identity_hits(attack_payload, &b_identifiers);
@@ -263,36 +297,38 @@ missing-object control: {}; cross-account parity: response matches {}'s own-obje
             .render(&b.values)
             .with_role_headers(&a)
             .to_curl(base);
-        let proof = ProofArtifact::new(
-            ProofKind::DataLeak,
-            redact_emails(&eval),
-            vec![
-                "Start a fresh isolated target container".to_string(),
-                format!(
-                    "Authenticate roles {} and {} via the configured login flows",
-                    a.name, b.name
-                ),
-                format!(
-                    "{} {} with {} -> HTTP {} (anonymous control HTTP {})",
-                    attack_template.method, attack_path, a.name, attack.status, anon.status
-                ),
-                format!(
-                    "{} {} with {} (owner control) -> HTTP {}",
-                    attack_template.method, attack_path, b.name, b_view.status
-                ),
-                format!(
-                    "{} {} with {} (own-object control) -> HTTP {}",
-                    own_template.method, own_path, a.name, own.status
-                ),
-                format!("Missing-object control {missing_status}"),
-                format!("Replay: {curl}"),
-                format!(
-                    "Candidate technique from the ledger: {}",
-                    candidate.technique
-                ),
-            ],
-        )?
-        .with_curl(curl);
+        let mut steps = vec![
+            "Start a fresh isolated target container".to_string(),
+            format!(
+                "Authenticate roles {} and {} via the configured login flows",
+                a.name, b.name
+            ),
+            format!(
+                "{} {} with {} -> HTTP {} (anonymous control HTTP {})",
+                attack_template.method, attack_path, a.name, attack.status, anon.status
+            ),
+            format!(
+                "{} {} with {} (owner control) -> HTTP {}",
+                owner_template.method, owner_path, b.name, b_view.status
+            ),
+            format!(
+                "{} {} with {} (own-object control) -> HTTP {}",
+                own_template.method, own_path, a.name, own.status
+            ),
+            format!("Missing-object control {missing_status}"),
+        ];
+        if let Some(step) = state_step {
+            steps.push(step);
+        }
+        steps.extend([
+            format!("Replay: {curl}"),
+            format!(
+                "Candidate technique from the ledger: {}",
+                candidate.technique
+            ),
+        ]);
+        let proof =
+            ProofArtifact::new(ProofKind::DataLeak, redact_emails(&eval), steps)?.with_curl(curl);
         Ok(Some(Verdict::Confirmed(proof)))
     }
 }
@@ -648,6 +684,139 @@ mod tests {
             select_own_path(&own_template, &a, &b, &attack_path).as_deref(),
             Some("/users/99")
         );
+    }
+
+    #[derive(Clone)]
+    struct MutateState {
+        orders: Arc<std::sync::Mutex<BTreeMap<u64, u64>>>,
+        noop: bool,
+    }
+
+    async fn mutate_order(
+        State(state): State<MutateState>,
+        Path(id): Path<u64>,
+        headers: HeaderMap,
+        Json(body): Json<Value>,
+    ) -> (StatusCode, Json<Value>) {
+        let Some(_uid) = user(&headers) else {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({ "error": "login required" })),
+            );
+        };
+        let new_total = body.get("total").and_then(Value::as_u64).unwrap_or(0);
+        if !state.noop {
+            state.orders.lock().unwrap().insert(id, new_total);
+        }
+        let total = *state.orders.lock().unwrap().get(&id).unwrap_or(&0);
+        (
+            StatusCode::OK,
+            Json(json!({
+                "data": {
+                    "id": id,
+                    "owner": id,
+                    "email": format!("u{id}@example.test"),
+                    "total": total
+                }
+            })),
+        )
+    }
+
+    async fn read_order_state(
+        State(state): State<MutateState>,
+        Path(id): Path<u64>,
+        headers: HeaderMap,
+    ) -> (StatusCode, Json<Value>) {
+        let Some(_uid) = user(&headers) else {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({ "error": "login required" })),
+            );
+        };
+        let total = *state.orders.lock().unwrap().get(&id).unwrap_or(&0);
+        (
+            StatusCode::OK,
+            Json(json!({
+                "data": {
+                    "id": id,
+                    "owner": id,
+                    "email": format!("u{id}@example.test"),
+                    "total": total
+                }
+            })),
+        )
+    }
+
+    async fn spawn_mutating(noop: bool) -> String {
+        let state = MutateState {
+            orders: Arc::new(std::sync::Mutex::new(
+                [(1u64, 10u64), (2, 42)].into_iter().collect(),
+            )),
+            noop,
+        };
+        let router = Router::new()
+            .route("/orders/{id}", get(read_order_state).patch(mutate_order))
+            .with_state(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr: SocketAddr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+        format!("http://{addr}")
+    }
+
+    fn mutating_candidate() -> Candidate {
+        Candidate {
+            target: "http://127.0.0.1".to_string(),
+            location: "/orders/2".to_string(),
+            class: VulnClass::Idor,
+            technique: "mutate another account's order".to_string(),
+            request: Some(RequestTemplate {
+                method: "PATCH".to_string(),
+                path: "/orders/2".to_string(),
+                headers: BTreeMap::new(),
+                body: Some(json!({ "total": 99 })),
+            }),
+            setup: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn mutating_bola_with_unchanged_state_is_rejected() {
+        let base = spawn_mutating(true).await;
+        let context = TargetContext::new(&base, None).with_auth(auth());
+        let verdict = IdorVerifier::new()
+            .verify(&context, &mutating_candidate())
+            .await
+            .expect("verify")
+            .expect("idor recipe");
+        match verdict {
+            Verdict::Rejected { reason } => {
+                assert!(reason.contains("no_state_mutation"), "got {reason}");
+            }
+            other => panic!("200 OK without state change must be rejected, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn mutating_bola_with_changed_state_is_confirmed() {
+        let base = spawn_mutating(false).await;
+        let context = TargetContext::new(&base, None).with_auth(auth());
+        let verdict = IdorVerifier::new()
+            .verify(&context, &mutating_candidate())
+            .await
+            .expect("verify")
+            .expect("idor recipe");
+        match verdict {
+            Verdict::Confirmed(proof) => {
+                assert!(proof.evidence.contains("cross-account"));
+                assert!(proof
+                    .reproducible_steps
+                    .iter()
+                    .any(|step| step.contains("State differential")));
+            }
+            other => panic!("state-changing BOLA must confirm, got {other:?}"),
+        }
     }
 
     #[tokio::test]

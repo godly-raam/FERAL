@@ -40,6 +40,14 @@ pub struct ChainStep {
 #[async_trait]
 pub trait ChainReasoner: Send + Sync {
     async fn propose(&self, confirmed: &[LedgerEntry]) -> Result<Vec<ChainStep>, HarnessError>;
+
+    async fn propose_with_deltas(
+        &self,
+        confirmed: &[LedgerEntry],
+        _rejection_deltas: &[String],
+    ) -> Result<Vec<ChainStep>, HarnessError> {
+        self.propose(confirmed).await
+    }
 }
 
 #[derive(Debug, Default)]
@@ -108,7 +116,7 @@ fn system_prompt() -> String {
         .to_string()
 }
 
-fn user_prompt(confirmed: &[LedgerEntry]) -> String {
+fn user_prompt(confirmed: &[LedgerEntry], rejection_deltas: &[String]) -> String {
     let mut listing = String::new();
     for (index, entry) in confirmed.iter().enumerate() {
         listing.push_str(&format!(
@@ -119,7 +127,18 @@ fn user_prompt(confirmed: &[LedgerEntry]) -> String {
             entry.technique
         ));
     }
-    format!("Confirmed findings:\n{listing}\nPropose at most 3 next steps.")
+    let mut prompt = format!("Confirmed findings:\n{listing}\nPropose at most 3 next steps.");
+    if !rejection_deltas.is_empty() {
+        prompt.push_str("\n\nRecent rejection deltas (status, error and sanitizer behavior; pivot away from blocked paths):\n");
+        for delta in rejection_deltas
+            .iter()
+            .rev()
+            .take(crate::ledger::MAX_REJECTION_DELTAS)
+        {
+            prompt.push_str(&format!("- {delta}\n"));
+        }
+    }
+    prompt
 }
 
 fn tool_schema() -> Value {
@@ -283,9 +302,17 @@ impl LlmChainReasoner {
 #[async_trait]
 impl ChainReasoner for LlmChainReasoner {
     async fn propose(&self, confirmed: &[LedgerEntry]) -> Result<Vec<ChainStep>, HarnessError> {
+        self.propose_with_deltas(confirmed, &[]).await
+    }
+
+    async fn propose_with_deltas(
+        &self,
+        confirmed: &[LedgerEntry],
+        rejection_deltas: &[String],
+    ) -> Result<Vec<ChainStep>, HarnessError> {
         let request = LlmRequest {
             system: system_prompt(),
-            user: user_prompt(confirmed),
+            user: user_prompt(confirmed, rejection_deltas),
             tool_name: TOOL_NAME.to_string(),
             tool_description: TOOL_DESCRIPTION.to_string(),
             tool_schema: tool_schema(),

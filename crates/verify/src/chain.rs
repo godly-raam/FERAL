@@ -1,8 +1,12 @@
 use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
+use chrono::Utc;
 
 use harness_core::chain::ChainSetup;
+use harness_core::ledger::{Ledger, ResourceObject};
+use harness_core::resource_graph::resource_type_of;
 use harness_core::scope::{guard_in, Scope};
 use harness_core::tool::VulnClass;
 
@@ -15,10 +19,274 @@ use crate::error::VerifyError;
 use crate::http::{self, Probe};
 use crate::proof::{redact_emails, ProofArtifact, ProofKind, Verdict};
 
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BucketObject {
+    pub resource_type: String,
+    pub role: String,
+    pub object_id: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ObjectBucket {
+    objects: Vec<BucketObject>,
+}
+
+impl ObjectBucket {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn record(
+        &mut self,
+        resource_type: impl Into<String>,
+        role: impl Into<String>,
+        object_id: impl Into<String>,
+    ) -> bool {
+        let object = BucketObject {
+            resource_type: resource_type.into(),
+            role: role.into(),
+            object_id: object_id.into(),
+        };
+        if object.resource_type.trim().is_empty()
+            || object.role.trim().is_empty()
+            || object.object_id.trim().is_empty()
+            || self.objects.contains(&object)
+        {
+            return false;
+        }
+        self.objects.push(object);
+        true
+    }
+
+    pub fn objects(&self) -> &[BucketObject] {
+        &self.objects
+    }
+
+    pub fn for_role(&self, role: &str) -> Vec<&BucketObject> {
+        self.objects
+            .iter()
+            .filter(|object| object.role == role)
+            .collect()
+    }
+
+    pub fn from_records(records: &[ResourceObject]) -> Self {
+        let mut bucket = Self::new();
+        for record in records {
+            bucket.record(&record.resource_type, &record.role, &record.object_id);
+        }
+        bucket
+    }
+
+    pub async fn record_persisted(
+        &mut self,
+        ledger: &Ledger,
+        target: &str,
+        resource_type: &str,
+        role: &str,
+        object_id: &str,
+    ) -> Result<bool, harness_core::HarnessError> {
+        if !self.record(resource_type, role, object_id) {
+            return Ok(false);
+        }
+        ledger
+            .record_resource_object(&ResourceObject {
+                target: target.to_string(),
+                resource_type: resource_type.to_string(),
+                role: role.to_string(),
+                object_id: object_id.to_string(),
+                timestamp: Utc::now(),
+            })
+            .await?;
+        Ok(true)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeterministicChainKind {
+    CrossRoleBola,
+    PostDeleteUaf,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChainAction {
+    pub role: String,
+    pub method: String,
+    pub location: String,
+    pub body: Option<String>,
+    pub extract: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeterministicChain {
+    pub kind: DeterministicChainKind,
+    pub target: String,
+    pub class: VulnClass,
+    pub resource_type: String,
+    pub object_id: String,
+    pub location: String,
+    pub technique: String,
+    pub steps: Vec<ChainAction>,
+    pub setup: Option<ChainSetup>,
+}
+
+fn resource_collection(resource_type: &str) -> String {
+    if resource_type.ends_with('s') {
+        format!("/api/{resource_type}")
+    } else {
+        format!("/api/{resource_type}s")
+    }
+}
+
+fn resource_item(resource_type: &str) -> String {
+    format!("{}/{{{{object_id}}}}", resource_collection(resource_type))
+}
+
+pub fn cross_role_bola_chains(bucket: &ObjectBucket, target: &str) -> Vec<DeterministicChain> {
+    let mut out = Vec::new();
+    for object in bucket.objects() {
+        if object.role != "user_b" {
+            continue;
+        }
+        let collection = resource_collection(&object.resource_type);
+        let item = resource_item(&object.resource_type);
+        let setup = ChainSetup {
+            role: object.role.clone(),
+            method: "POST".to_string(),
+            location: collection.clone(),
+            body: Some("{}".to_string()),
+            extract: [("object_id".to_string(), "json:id".to_string())]
+                .into_iter()
+                .collect(),
+        };
+        let steps = vec![
+            ChainAction {
+                role: object.role.clone(),
+                method: "POST".to_string(),
+                location: collection,
+                body: Some("{}".to_string()),
+                extract: setup.extract.clone(),
+            },
+            ChainAction {
+                role: "user_a".to_string(),
+                method: "GET".to_string(),
+                location: item.clone(),
+                body: None,
+                extract: BTreeMap::new(),
+            },
+            ChainAction {
+                role: "user_a".to_string(),
+                method: "PATCH".to_string(),
+                location: item.clone(),
+                body: Some("{}".to_string()),
+                extract: BTreeMap::new(),
+            },
+            ChainAction {
+                role: "user_a".to_string(),
+                method: "DELETE".to_string(),
+                location: item.clone(),
+                body: None,
+                extract: BTreeMap::new(),
+            },
+        ];
+        out.push(DeterministicChain {
+            kind: DeterministicChainKind::CrossRoleBola,
+            target: target.to_string(),
+            class: VulnClass::Idor,
+            resource_type: object.resource_type.clone(),
+            object_id: object.object_id.clone(),
+            location: format!("GET {item}"),
+            technique: format!(
+                "deterministic BOLA chain: user_b {} {} -> user_a reads/updates/deletes",
+                object.resource_type, object.object_id
+            ),
+            steps,
+            setup: Some(setup),
+        });
+    }
+    out
+}
+
+pub fn post_delete_uaf_chains(bucket: &ObjectBucket, target: &str) -> Vec<DeterministicChain> {
+    let mut out = Vec::new();
+    for object in bucket.objects() {
+        if object.role != "user_a" {
+            continue;
+        }
+        let collection = resource_collection(&object.resource_type);
+        let item = resource_item(&object.resource_type);
+        let mut extract = BTreeMap::new();
+        extract.insert("object_id".to_string(), "json:id".to_string());
+        let steps = vec![
+            ChainAction {
+                role: object.role.clone(),
+                method: "POST".to_string(),
+                location: collection.clone(),
+                body: Some("{}".to_string()),
+                extract: extract.clone(),
+            },
+            ChainAction {
+                role: object.role.clone(),
+                method: "DELETE".to_string(),
+                location: item.clone(),
+                body: None,
+                extract: BTreeMap::new(),
+            },
+            ChainAction {
+                role: object.role.clone(),
+                method: "GET".to_string(),
+                location: item.clone(),
+                body: None,
+                extract: BTreeMap::new(),
+            },
+            ChainAction {
+                role: object.role.clone(),
+                method: "PATCH".to_string(),
+                location: item.clone(),
+                body: Some("{}".to_string()),
+                extract: BTreeMap::new(),
+            },
+        ];
+        out.push(DeterministicChain {
+            kind: DeterministicChainKind::PostDeleteUaf,
+            target: target.to_string(),
+            class: VulnClass::Idor,
+            resource_type: object.resource_type.clone(),
+            object_id: object.object_id.clone(),
+            location: format!("GET {item}"),
+            technique: format!(
+                "deterministic post-delete UAF chain: create {} -> delete -> read/update dangling object",
+                object.resource_type
+            ),
+            steps,
+            setup: Some(ChainSetup {
+                role: object.role.clone(),
+                method: "POST".to_string(),
+                location: collection,
+                body: Some("{}".to_string()),
+                extract,
+            }),
+        });
+    }
+    out
+}
+
+pub fn deterministic_chains(bucket: &ObjectBucket, target: &str) -> Vec<DeterministicChain> {
+    let mut chains = cross_role_bola_chains(bucket, target);
+    chains.extend(post_delete_uaf_chains(bucket, target));
+    chains
+}
+
 pub struct ChainVerifier {
     client: reqwest::Client,
     scope: Option<Scope>,
+    ledger: Option<Ledger>,
+    bucket: Arc<Mutex<ObjectBucket>>,
+}
+
+impl Default for ChainVerifier {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl ChainVerifier {
@@ -26,12 +294,66 @@ impl ChainVerifier {
         Self {
             client: http::client(),
             scope: None,
+            ledger: None,
+            bucket: Arc::new(Mutex::new(ObjectBucket::new())),
         }
     }
 
     pub fn with_scope(mut self, scope: Scope) -> Self {
         self.scope = Some(scope);
         self
+    }
+
+    pub fn with_ledger(mut self, ledger: Ledger) -> Self {
+        self.ledger = Some(ledger);
+        self
+    }
+
+    pub fn with_bucket(mut self, bucket: Arc<Mutex<ObjectBucket>>) -> Self {
+        self.bucket = bucket;
+        self
+    }
+
+    pub fn bucket_snapshot(&self) -> ObjectBucket {
+        self.bucket
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    async fn record_objects(
+        &self,
+        target: &str,
+        resource_type: &str,
+        role: &str,
+        values: &BTreeMap<String, String>,
+    ) {
+        for value in values.values() {
+            let ledger = {
+                let mut bucket = self
+                    .bucket
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if !bucket.record(resource_type, role, value) {
+                    continue;
+                }
+                self.ledger.clone()
+            };
+            if let Some(ledger) = ledger {
+                if let Err(err) = ledger
+                    .record_resource_object(&ResourceObject {
+                        target: target.to_string(),
+                        resource_type: resource_type.to_string(),
+                        role: role.to_string(),
+                        object_id: value.clone(),
+                        timestamp: Utc::now(),
+                    })
+                    .await
+                {
+                    tracing::warn!(%err, "failed to persist resource object");
+                }
+            }
+        }
     }
 
     async fn send(
@@ -161,6 +483,9 @@ impl Verifier for ChainVerifier {
             Ok(values) => values,
             Err(err) => return Ok(Some(Verdict::inconclusive(err.to_string()))),
         };
+        let resource_type = resource_type_of(&setup_template.path);
+        self.record_objects(base, &resource_type, &owner.name, &values)
+            .await;
 
         let mut rendered = attacker.values.clone();
         rendered.extend(values.clone());
@@ -190,15 +515,23 @@ impl Verifier for ChainVerifier {
             ))));
         }
 
+        let graphql_request = crate::graphql::is_graphql(&attack_template);
+        let read_back = if crate::state_diff::is_mutating(&attack_template, graphql_request) {
+            crate::state_diff::read_back_template(&attack_template, graphql_request)
+        } else {
+            None
+        };
+        let owner_template = read_back.as_ref().unwrap_or(&attack_template);
         let owner_view = self
-            .send(auth, base, &attack_template, &owner.name, "owner control")
+            .send(auth, base, owner_template, &owner.name, "owner control")
             .await?;
         if !owner_view.is_success() || owner_view.is_empty() {
             return Ok(Some(Verdict::inconclusive(format!(
                 "owner control failed: {} {} as {} returned HTTP {}",
-                attack_template.method, attack_template.path, owner.name, owner_view.status
+                owner_template.method, owner_template.path, owner.name, owner_view.status
             ))));
         }
+        let pre_state = owner_view.body.clone();
 
         let attack = self
             .send(
@@ -214,6 +547,27 @@ impl Verifier for ChainVerifier {
                 "step 2 denied: {} {} as {} returned HTTP {}",
                 attack_template.method, attack_template.path, attacker.name, attack.status
             ))));
+        }
+        let mut state_step = None;
+        if let Some(read) = &read_back {
+            let post_view = self
+                .send(auth, base, read, &owner.name, "post-mutation state control")
+                .await?;
+            if !crate::state_diff::state_changed(&pre_state, &post_view.body) {
+                return Ok(Some(Verdict::rejected(format!(
+                    "no_state_mutation: {} {} returned HTTP {} to {} but owner state re-read stayed identical (pre HTTP {}, post HTTP {})",
+                    attack_template.method,
+                    attack_template.path,
+                    attack.status,
+                    attacker.name,
+                    owner_view.status,
+                    post_view.status
+                ))));
+            }
+            state_step = Some(format!(
+                "State differential: owner re-read {} {} before HTTP {} and after HTTP {} changed",
+                read.method, read.path, owner_view.status, post_view.status
+            ));
         }
         if attack.is_empty() {
             return Ok(Some(Verdict::inconclusive(format!(
@@ -333,6 +687,9 @@ anonymous request -> HTTP {}; owner control -> HTTP {}",
             ),
         ];
         if let Some(step) = own_step {
+            steps.push(step);
+        }
+        if let Some(step) = state_step {
             steps.push(step);
         }
         steps.push(format!("Step 1 replay: {setup_curl}"));
@@ -627,5 +984,76 @@ mod tests {
             1,
             "only the setup request may leave the process"
         );
+    }
+
+    #[tokio::test]
+    async fn setup_extraction_persists_resource_objects_and_bucket_emits_chains() {
+        let (base, _requests) = spawn().await;
+        let scope = Scope::new(vec![base.clone()]);
+        let context = TargetContext::new(&base, None).with_auth(auth());
+        let ledger = Ledger::in_memory().await.expect("ledger");
+        let bucket = Arc::new(Mutex::new(ObjectBucket::new()));
+        let candidate = candidate(
+            "GET /api/notes/{{note_id}}",
+            None,
+            setup("/api/notes", &[("note_id", "json:data.id")]),
+        );
+        let verdict = ChainVerifier::new()
+            .with_scope(scope)
+            .with_ledger(ledger.clone())
+            .with_bucket(Arc::clone(&bucket))
+            .verify(&context, &candidate)
+            .await
+            .expect("verify")
+            .expect("chain recipe");
+        assert!(matches!(verdict, Verdict::Confirmed(_)));
+
+        let snapshot = bucket
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        assert_eq!(snapshot.objects().len(), 1);
+        assert_eq!(snapshot.objects()[0].resource_type, "note");
+        assert_eq!(snapshot.objects()[0].role, "user_a");
+        let persisted = ledger.resource_objects().await.expect("resource objects");
+        assert_eq!(persisted.len(), 1);
+        assert_eq!(persisted[0].object_id, snapshot.objects()[0].object_id);
+        assert_eq!(persisted[0].target, base);
+
+        let mut combined = ObjectBucket::new();
+        combined.record("note", "user_b", "note-b-1");
+        combined.record("note", "user_a", "note-a-1");
+        let bola = cross_role_bola_chains(&combined, &base);
+        assert_eq!(bola.len(), 1);
+        assert_eq!(bola[0].kind, DeterministicChainKind::CrossRoleBola);
+        assert_eq!(bola[0].object_id, "note-b-1");
+        assert_eq!(bola[0].steps[0].role, "user_b");
+        assert_eq!(bola[0].steps[0].extract["object_id"], "json:id");
+        assert!(bola[0]
+            .steps
+            .iter()
+            .skip(1)
+            .all(|step| step.role == "user_a" && step.location.contains("{{object_id}}")));
+        assert!(bola[0].steps.iter().any(|step| step.method == "DELETE"));
+
+        let uaf = post_delete_uaf_chains(&combined, &base);
+        assert_eq!(uaf.len(), 1);
+        assert_eq!(uaf[0].kind, DeterministicChainKind::PostDeleteUaf);
+        assert_eq!(uaf[0].steps[0].role, "user_a");
+        assert_eq!(uaf[0].steps[1].method, "DELETE");
+        assert_eq!(uaf[0].steps[2].method, "GET");
+        assert_eq!(uaf[0].steps[3].method, "PATCH");
+        assert!(uaf[0]
+            .steps
+            .iter()
+            .skip(1)
+            .all(|step| step.location.contains("{{object_id}}")));
+        let all = deterministic_chains(&combined, &base);
+        assert!(all
+            .iter()
+            .any(|chain| chain.kind == DeterministicChainKind::CrossRoleBola));
+        assert!(all
+            .iter()
+            .any(|chain| chain.kind == DeterministicChainKind::PostDeleteUaf));
     }
 }

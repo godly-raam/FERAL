@@ -13,12 +13,16 @@ pub mod error;
 pub mod graphql;
 pub mod idor;
 pub mod matrix;
+pub mod oracle;
 pub mod proof;
 pub mod sandbox;
+pub mod state_diff;
 
 pub use auth_bypass::AuthBypassVerifier;
 pub use callback::CallbackVerifier;
-pub use chain::ChainVerifier;
+pub use chain::{
+    deterministic_chains, ChainVerifier, DeterministicChain, DeterministicChainKind, ObjectBucket,
+};
 pub use code_exec::CodeExecVerifier;
 pub use code_vuln::CodeVulnVerifier;
 pub use diff::{diff_json, identity_hits, JsonDiff};
@@ -33,4 +37,4 @@ pub use harness_auth::session_import::{
 pub use idor::IdorVerifier;
 pub use matrix::MatrixSweep;
 pub use proof::{ProofArtifact, ProofKind, Verdict};
-pub use sandbox::{Sandbox, SandboxedTarget};
+pub use sandbox::{Sandbox, SandboxGuard, SandboxedTarget};

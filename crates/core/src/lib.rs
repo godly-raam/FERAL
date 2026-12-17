@@ -9,6 +9,7 @@ pub mod fsutil;
 pub mod ledger;
 pub mod orchestrator;
 pub mod planner;
+pub mod resource_graph;
 pub mod scope;
 pub mod skills;
 pub mod subagent;

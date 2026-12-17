@@ -11,6 +11,7 @@ use harness_core::tool::VulnClass;
 use crate::engine::{Candidate, TargetContext, Verifier};
 use crate::error::VerifyError;
 use crate::proof::{ProofArtifact, ProofKind, Verdict};
+use crate::sandbox::SandboxGuard;
 
 const RULE_MARKER: &str = "#semgrep:";
 const RUN_TIMEOUT: Duration = Duration::from_secs(60);
@@ -147,7 +148,7 @@ impl Verifier for CodeVulnVerifier {
         let fix = fix_of(&spec);
 
         let base = scratch_dir();
-        let _guard = TempTree(base.clone());
+        let _guard = SandboxGuard::dir(base.clone());
         let source = base.join("source");
         let patched = base.join("patched");
         copy_tree(&self.root, &source)
@@ -424,14 +425,6 @@ fn scratch_dir() -> PathBuf {
         "harness-code-{}-{unique}-{sequence}",
         std::process::id()
     ))
-}
-
-struct TempTree(PathBuf);
-
-impl Drop for TempTree {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
 }
 
 #[cfg(test)]

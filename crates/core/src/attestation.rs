@@ -13,6 +13,16 @@ use crate::ledger::{AttemptResult, Ledger};
 use crate::scope::PolicyViolation;
 
 pub const SCHEMA_VERSION: &str = "feral.attestation.v1";
+pub const PROOF_SCHEMA_VERSION: &str = "feral.proof.v1";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Proof {
+    pub kind: String,
+    pub evidence: String,
+    pub reproducible_steps: Vec<String>,
+    pub curl: Option<String>,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -64,6 +74,8 @@ pub struct EngagementAttestation {
     pub device_action_count: u64,
     pub attestation_sha256: String,
 }
+
+pub type AttestationReceipt = EngagementAttestation;
 
 pub fn sha256_hex(bytes: &[u8]) -> String {
     let digest = Sha256::digest(bytes);
@@ -433,6 +445,130 @@ sarif = ["{}"]
         assert!(!artifact.verify());
 
         assert!(attestation.verify());
+    }
+
+    fn validate(instance: &Value, schema: &Value, path: &str) {
+        if let Some(expected) = schema.get("const") {
+            assert_eq!(instance, expected, "{path}: const mismatch");
+        }
+        if let Some(values) = schema.get("enum").and_then(Value::as_array) {
+            assert!(values.contains(instance), "{path}: value not in enum");
+        }
+        if let Some(kinds) = schema.get("type") {
+            let kinds: Vec<&str> = match kinds {
+                Value::String(kind) => vec![kind.as_str()],
+                Value::Array(items) => items.iter().filter_map(Value::as_str).collect(),
+                _ => Vec::new(),
+            };
+            let matches = kinds.iter().any(|kind| match *kind {
+                "object" => instance.is_object(),
+                "array" => instance.is_array(),
+                "string" => instance.is_string(),
+                "integer" => instance.is_i64() || instance.is_u64(),
+                "number" => instance.is_number(),
+                "boolean" => instance.is_boolean(),
+                "null" => instance.is_null(),
+                _ => false,
+            });
+            assert!(matches, "{path}: expected type {kinds:?}");
+        }
+        if let Some(text) = instance.as_str() {
+            if let Some(min) = schema.get("minLength").and_then(Value::as_u64) {
+                assert!(text.chars().count() as u64 >= min, "{path}: too short");
+            }
+            if let Some(pattern) = schema.get("pattern").and_then(Value::as_str) {
+                let re = regex::Regex::new(pattern).expect("schema pattern");
+                assert!(re.is_match(text), "{path}: pattern mismatch");
+            }
+        }
+        if let Some(number) = instance.as_i64() {
+            if let Some(min) = schema.get("minimum").and_then(Value::as_i64) {
+                assert!(number >= min, "{path}: below minimum");
+            }
+        }
+        if let Some(array) = instance.as_array() {
+            if let Some(min) = schema.get("minItems").and_then(Value::as_u64) {
+                assert!(array.len() as u64 >= min, "{path}: too few items");
+            }
+            if let Some(items) = schema.get("items") {
+                for (index, item) in array.iter().enumerate() {
+                    validate(item, items, &format!("{path}[{index}]"));
+                }
+            }
+        }
+        if let Some(object) = instance.as_object() {
+            if let Some(required) = schema.get("required").and_then(Value::as_array) {
+                for field in required.iter().filter_map(Value::as_str) {
+                    assert!(
+                        object.contains_key(field),
+                        "{path}: missing required field {field}"
+                    );
+                }
+            }
+            if let Some(properties) = schema.get("properties").and_then(Value::as_object) {
+                for (key, value) in object {
+                    if let Some(property) = properties.get(key) {
+                        validate(value, property, &format!("{path}.{key}"));
+                    } else if schema.get("additionalProperties") == Some(&Value::Bool(false)) {
+                        panic!("{path}: unexpected field {key}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn serialized_proof_and_attestation_receipt_conform_to_schemas() {
+        let proof_schema: Value =
+            serde_json::from_str(include_str!("../../../schemas/feral.proof.v1.schema.json"))
+                .expect("proof schema");
+        let proof = Proof {
+            kind: "data_leak".to_string(),
+            evidence: "cross-account read of basket 7".to_string(),
+            reproducible_steps: vec!["GET /rest/basket/7 as user_b".to_string()],
+            curl: Some("curl -H 'Authorization: Bearer test' /rest/basket/7".to_string()),
+        };
+        validate(
+            &serde_json::to_value(&proof).expect("proof json"),
+            &proof_schema,
+            "$",
+        );
+
+        let receipt_schema: Value = serde_json::from_str(include_str!(
+            "../../../schemas/feral.attestation.v1.schema.json"
+        ))
+        .expect("attestation schema");
+        let receipt = AttestationReceipt {
+            schema_version: SCHEMA_VERSION.to_string(),
+            engagement_manifest_sha256: "a".repeat(64),
+            input_artifacts: vec![InputArtifact {
+                kind: "openapi".to_string(),
+                path_basename: "api.json".to_string(),
+                sha256: "c".repeat(64),
+            }],
+            policy_audit: PolicyAudit::default(),
+            verdict_summary: VerdictSummary {
+                confirmed: 1,
+                total_tokens: 42,
+                tokens_per_confirmed_finding: Some(42),
+                ..Default::default()
+            },
+            proof_digests: vec![ProofDigest {
+                proof_id: "proof-1".to_string(),
+                class: "idor".to_string(),
+                target: "http://127.0.0.1:3000/api/users/2".to_string(),
+                verdict: "confirmed".to_string(),
+                evidence_sha256: "d".repeat(64),
+            }],
+            device_action_count: 1,
+            attestation_sha256: "b".repeat(64),
+        };
+        validate(
+            &serde_json::to_value(&receipt).expect("receipt json"),
+            &receipt_schema,
+            "$",
+        );
+        assert_eq!(PROOF_SCHEMA_VERSION, "feral.proof.v1");
     }
 
     #[tokio::test]

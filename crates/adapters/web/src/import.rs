@@ -4,6 +4,8 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use serde_json::Value;
 
+use crate::graphql::GraphqlOperation;
+
 const STATIC_EXTENSIONS: [&str; 11] = [
     "css", "js", "png", "jpg", "jpeg", "gif", "svg", "ico", "woff", "woff2", "map",
 ];
@@ -16,6 +18,7 @@ pub struct ImportedEndpoint {
     pub target: Option<String>,
     pub source: String,
     pub summary: Option<String>,
+    pub graphql: Option<GraphqlOperation>,
 }
 
 impl ImportedEndpoint {
@@ -27,14 +30,31 @@ impl ImportedEndpoint {
         source: &str,
         summary: Option<String>,
     ) -> Self {
+        Self::with_graphql(method, route, parameter, target, source, summary, None)
+    }
+
+    pub(crate) fn with_graphql(
+        method: &str,
+        route: &str,
+        parameter: Option<String>,
+        target: Option<String>,
+        source: &str,
+        summary: Option<String>,
+        graphql: Option<GraphqlOperation>,
+    ) -> Self {
         let parameter = parameter.filter(|value| !value.trim().is_empty());
         Self {
             method: method.to_ascii_uppercase(),
-            route: harness_core::orchestrator::route_template(route),
+            route: if source == "graphql" {
+                route.to_string()
+            } else {
+                harness_core::orchestrator::route_template(route)
+            },
             parameter,
             target,
             source: source.to_string(),
             summary,
+            graphql,
         }
     }
 }
@@ -90,10 +110,14 @@ pub fn import_file(path: &Path) -> Result<Vec<ImportedEndpoint>, String> {
         return Ok(parse_burp_xml(&raw));
     }
     if matches!(extension.as_str(), "graphql" | "gql") {
-        return Err(format!(
-            "{} is GraphQL SDL; export the __schema introspection JSON instead",
-            path.display()
-        ));
+        let endpoints = crate::graphql::parse_graphql_sdl(&raw);
+        if endpoints.is_empty() {
+            return Err(format!(
+                "{} has no GraphQL Query or Mutation fields",
+                path.display()
+            ));
+        }
+        return Ok(endpoints);
     }
 
     let json: Value = serde_json::from_str(&raw)
@@ -240,17 +264,57 @@ pub fn parse_graphql_introspection(document: &Value) -> Vec<ImportedEndpoint> {
                 }
                 None => format!("graphql {kind} {name}"),
             };
-            endpoints.push(ImportedEndpoint {
-                method: "POST".to_string(),
-                route,
+            let arguments = field
+                .get("args")
+                .and_then(Value::as_array)
+                .map(|args| {
+                    args.iter()
+                        .filter_map(|arg| {
+                            let name = arg.get("name")?.as_str()?.to_string();
+                            let type_ref = graphql_type_name(arg.get("type")?);
+                            Some(crate::graphql::GraphqlArgument { name, type_ref })
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            let return_type = field.get("type").map(graphql_type_name).unwrap_or_default();
+            let meta = crate::graphql::operation_meta(kind, name, &return_type, arguments);
+            endpoints.push(ImportedEndpoint::with_graphql(
+                "POST",
+                &route,
                 parameter,
-                target: None,
-                source: "graphql".to_string(),
-                summary: Some(summary),
-            });
+                None,
+                "graphql",
+                Some(summary),
+                Some(meta),
+            ));
         }
     }
     endpoints
+}
+
+fn graphql_type_name(value: &Value) -> String {
+    let kind = value
+        .get("kind")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let mut rendered = if let Some(name) = value.get("name").and_then(Value::as_str) {
+        name.to_string()
+    } else {
+        let inner = value
+            .get("ofType")
+            .map(graphql_type_name)
+            .unwrap_or_default();
+        if kind == "LIST" {
+            format!("[{inner}]")
+        } else {
+            inner
+        }
+    };
+    if kind == "NON_NULL" && !rendered.ends_with('!') {
+        rendered.push('!');
+    }
+    rendered
 }
 
 fn is_identifier_name(name: &str) -> bool {

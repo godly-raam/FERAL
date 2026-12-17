@@ -1,14 +1,14 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::error::HarnessError;
-use crate::ledger::AttackSurface;
+use crate::ledger::{AttackSurface, Ledger, LlmTrace};
 use crate::orchestrator::{route_template, Hypothesis, Planner};
 use crate::scope::Scope;
 use crate::skills::SkillSet;
@@ -739,6 +739,10 @@ pub struct LlmPlanner {
     provider: std::sync::Arc<dyn LlmProvider>,
     max_hypotheses: usize,
     creativity: Creativity,
+    ledger: Option<Ledger>,
+    trace_path: Option<PathBuf>,
+    subagent: String,
+    iteration: AtomicU64,
 }
 
 impl LlmPlanner {
@@ -747,12 +751,66 @@ impl LlmPlanner {
             provider,
             max_hypotheses: max_hypotheses.max(1),
             creativity: Creativity::Balanced,
+            ledger: None,
+            trace_path: None,
+            subagent: "CreativeExplorer".to_string(),
+            iteration: AtomicU64::new(0),
         }
     }
 
     pub fn with_creativity(mut self, creativity: Creativity) -> Self {
         self.creativity = creativity;
         self
+    }
+
+    pub fn with_trace(mut self, ledger: Ledger) -> Self {
+        self.ledger = Some(ledger);
+        self
+    }
+
+    pub fn with_trace_path(mut self, path: impl Into<PathBuf>) -> Self {
+        self.trace_path = Some(path.into());
+        self
+    }
+
+    pub fn with_subagent(mut self, subagent: impl Into<String>) -> Self {
+        self.subagent = subagent.into();
+        self
+    }
+
+    async fn record_trace(
+        &self,
+        iteration: u64,
+        prompt: &str,
+        response: &str,
+        parsed_ok: bool,
+        tokens: u64,
+        latency_ms: u64,
+    ) {
+        let trace = LlmTrace::new(
+            iteration,
+            self.subagent.clone(),
+            self.provider.name().to_string(),
+            prompt,
+            response,
+            parsed_ok,
+            tokens,
+            0,
+            latency_ms,
+        );
+        let result = if let Some(ledger) = &self.ledger {
+            ledger.record_llm_trace(&trace).await
+        } else if let Some(path) = &self.trace_path {
+            match Ledger::open(path).await {
+                Ok(ledger) => ledger.record_llm_trace(&trace).await,
+                Err(err) => Err(err),
+            }
+        } else {
+            return;
+        };
+        if let Err(err) = result {
+            tracing::warn!(%err, "failed to persist LLM decision trace");
+        }
     }
 
     pub fn provider_name(&self) -> &str {
@@ -775,8 +833,41 @@ impl LlmPlanner {
             self.creativity,
         );
 
-        let completion = self.provider.complete(request).await?;
+        let prompt = format!("{}\n\n{}", request.system, request.user);
+        let started = Instant::now();
+        let iteration = self.iteration.fetch_add(1, Ordering::SeqCst) + 1;
+        let completion = match self.provider.complete(request).await {
+            Ok(completion) => completion,
+            Err(err) => {
+                self.record_trace(
+                    iteration,
+                    &prompt,
+                    &err.to_string(),
+                    false,
+                    0,
+                    started.elapsed().as_millis() as u64,
+                )
+                .await;
+                return Err(err);
+            }
+        };
+        let latency_ms = started.elapsed().as_millis() as u64;
+        let response_raw = completion
+            .tool_input
+            .as_ref()
+            .map(Value::to_string)
+            .or_else(|| completion.text.clone())
+            .unwrap_or_default();
         let Some(input) = completion.tool_input else {
+            self.record_trace(
+                iteration,
+                &prompt,
+                &response_raw,
+                false,
+                completion.tokens,
+                latency_ms,
+            )
+            .await;
             return Err(HarnessError::Planner(format!(
                 "{} did not produce a tool call: {}",
                 self.provider.name(),
@@ -784,13 +875,45 @@ impl LlmPlanner {
             )));
         };
 
-        let hypotheses = parse_hypotheses(&input, self.max_hypotheses)?;
+        let hypotheses = match parse_hypotheses(&input, self.max_hypotheses) {
+            Ok(hypotheses) => hypotheses,
+            Err(err) => {
+                self.record_trace(
+                    iteration,
+                    &prompt,
+                    &response_raw,
+                    false,
+                    completion.tokens,
+                    latency_ms,
+                )
+                .await;
+                return Err(err);
+            }
+        };
         let hypotheses = retain_in_scope(hypotheses, scope);
         if hypotheses.is_empty() {
+            self.record_trace(
+                iteration,
+                &prompt,
+                &response_raw,
+                false,
+                completion.tokens,
+                latency_ms,
+            )
+            .await;
             return Err(HarnessError::Planner(
                 "planner produced no in-scope hypotheses".to_string(),
             ));
         }
+        self.record_trace(
+            iteration,
+            &prompt,
+            &response_raw,
+            true,
+            completion.tokens,
+            latency_ms,
+        )
+        .await;
         Ok(hypotheses)
     }
 }
@@ -818,10 +941,76 @@ impl Planner for LlmPlanner {
 
 #[cfg(test)]
 mod tests {
+    use proptest::prelude::*;
+
     use super::*;
+
+    proptest! {
+        #[test]
+        fn malformed_llm_parsers_never_panic(
+            input in "\\PC{0,300}",
+            depth in 0usize..80,
+        ) {
+            let nested = format!("{}{}", "{".repeat(depth % 40), input);
+            let candidate = serde_json::from_str::<Value>(&input)
+                .unwrap_or_else(|_| json!({ "hypotheses": input }));
+            let _ = parse_hypotheses(&candidate, 5);
+            let _ = decode_tool_call(&nested, TOOL_NAME);
+            let _ = crate::chain::parse_setup(Some(&json!({
+                "role": input,
+                "method": input,
+                "location": input,
+                "body": nested,
+                "extract": { "x": input }
+            })));
+            let _ = crate::chain::parse_setup(Some(&json!({
+                "role": "user_a",
+                "method": "POST",
+                "location": "/api/notes",
+                "body": { "value": nested },
+                "extract": { "id": "json:data.id" }
+            })));
+        }
+
+        #[test]
+        fn parsed_hypotheses_stay_scope_checked(target in "[A-Za-z0-9:/._-]{0,80}") {
+            let scope = scope();
+            let input = json!({
+                "hypotheses": [{
+                    "target": target,
+                    "vuln_class": "idor",
+                    "technique": "property probe",
+                    "priority": 1.0,
+                    "rationale": "scope guard property"
+                }]
+            });
+            if let Ok(hypotheses) = parse_hypotheses(&input, 3) {
+                let kept = retain_in_scope(hypotheses, &scope);
+                prop_assert!(kept
+                    .iter()
+                    .all(|hypothesis| hypothesis.target.trim_end_matches('/') == "http://127.0.0.1:3000"));
+            }
+        }
+    }
 
     fn scope() -> Scope {
         Scope::new(vec!["http://127.0.0.1:3000".to_string()])
+    }
+
+    #[test]
+    fn request_carries_last_rejection_deltas_for_creative_explorer() {
+        let surface = AttackSurface {
+            rejection_deltas: (0..12)
+                .map(|index| {
+                    format!("target=/api/{index}; status=403; sanitizer=stripped; error=blocked")
+                })
+                .collect(),
+            ..AttackSurface::default()
+        };
+        let request = build_request(5, &scope(), &surface, "", Creativity::Creative);
+        assert!(request.user.contains("rejection deltas"));
+        assert!(request.user.contains("target=/api/11"));
+        assert!(request.user.contains("sanitizer=stripped"));
     }
 
     #[test]
@@ -887,6 +1076,30 @@ mod tests {
 
         let second = planner.decompose(&scope()).await;
         assert!(second.is_err(), "exhausted cassette must fail loudly");
+    }
+
+    #[tokio::test]
+    async fn planner_persists_redacted_llm_trace_when_tracing_enabled() {
+        let ledger = Ledger::in_memory().await.expect("ledger");
+        let provider = ReplayProvider::from_responses(vec![json!({
+            "hypotheses": [{
+                "target": "http://127.0.0.1:3000",
+                "vuln_class": "recon",
+                "technique": "trace probe",
+                "priority": 0.5,
+                "rationale": "recorded"
+            }]
+        })]);
+        let planner = LlmPlanner::new(std::sync::Arc::new(provider), 5)
+            .with_trace(ledger.clone())
+            .with_subagent("CreativeExplorer");
+        let planned = planner.decompose(&scope()).await.expect("plan");
+        assert_eq!(planned.len(), 1);
+        let traces = ledger.llm_traces().await.expect("traces");
+        assert_eq!(traces.len(), 1);
+        assert!(traces[0].parsed_ok);
+        assert_eq!(traces[0].subagent, "CreativeExplorer");
+        assert!(traces[0].response_raw.contains("trace probe"));
     }
 
     #[test]

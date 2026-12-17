@@ -2,6 +2,7 @@
 
 pub mod custom_tool;
 pub mod drift;
+pub mod graphql;
 pub mod import;
 
 pub use custom_tool::CustomTool;
@@ -19,6 +20,7 @@ use harness_core::tool::{
     Finding, SecurityTool, ToolCapabilities, ToolError, ToolMode, ToolOutput, ToolTask, VulnClass,
 };
 
+pub use graphql::{parse_graphql_sdl, GraphqlArgument, GraphqlOperation};
 pub use import::{
     import_file, parse_burp_xml, parse_graphql_introspection, parse_har, parse_openapi,
     ImportedEndpoint,
