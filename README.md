@@ -1,42 +1,39 @@
-<div align="center">
-<pre>
-┌────────────────────────────────────────────────────────┐
-│  ███████╗███████╗██████╗  █████╗ ██╗                     │
-│  ██╔════╝██╔════╝██╔══██╗██╔══██╗██║                     │
-│  █████╗  █████╗  ██████╔╝███████║██║                     │
-│  ██╔══╝  ██╔══╝  ██╔══██╗██╔══██║██║                     │
-│  ██║     ███████╗██║  ██║██║  ██║███████╗                │
-│  ╚═╝     ╚══════╝╚═╝  ╚═╝╚═╝  ╚═╝╚══════╝                │
-│                                                          │
-│  scope ──▶ hunt ──▶ replay ──▶ proof or reason           │
-│  leash     candidates  controls      rejection logged    │
-└────────────────────────────────────────────────────────┘
-</pre>
-</div>
-
-<h3 align="center">Security findings need independent proof, not LLM self-report.</h3>
-
 <p align="center">
-  <a href="schemas/feral.proof.v1.schema.json">Schemas</a> ·
-  <a href="benchmarks/reports/">Reports</a> ·
-  <a href="schemas/feral.attestation.v1.schema.json">Attestation Spec</a> ·
-  <a href="docs/adr/README.md">Architecture</a> ·
-  <a href="https://github.com/godly-raam">@godly-raam</a>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/feral-hero-dark.svg">
+    <img alt="FERAL: a pixel feral cat on a scope leash beside the scope, hunt, replay, proof or reason pipeline" src="assets/feral-hero-light.svg" width="880">
+  </picture>
 </p>
 
-FERAL is a single Rust binary that takes candidates from an LLM, scanner, or agent and confirms them only when deterministic replay produces a proof artifact. If replay does not produce one, the candidate is rejected, marked likely, or left inconclusive with a reason in the ledger.
+<h3 align="center">Security findings need independent proof, not LLM self-report.</h3>
+<p align="center">
+  One Rust binary. Candidates go in; a proof artifact or a written reason comes out.<br>
+  The wildcat stays on a leash.
+</p>
+
+<p align="center">
+  <a href="#install">Install</a> ·
+  <a href="#try-it">Try it</a> ·
+  <a href="#how-it-works">How it works</a> ·
+  <a href="#results">Results</a> ·
+  <a href="#status-at-a-glance">Limits</a> ·
+  <a href="#learn-more">Docs</a>
+</p>
+
+FERAL takes candidates from an LLM, scanner, or agent and confirms them only when deterministic replay produces a proof artifact. If replay does not produce one, the candidate is rejected, marked likely, or left inconclusive with a reason in the ledger.
 
 ## Install
 
-Requires Rust 1.89 or newer and Docker for disposable verification containers.
+Needs Rust 1.89 or newer and Docker. Build the one binary from source and put it on `PATH` as `feral`:
 
 ```bash
-cargo build --release --locked -p harness-cli && install -m 0755 target/release/harness ~/.local/bin/feral
+cargo build --release --locked -p harness-cli
+install -m 0755 target/release/harness ~/.local/bin/feral
 ```
 
-Cargo names the binary `harness`; this command places it on `PATH` as `feral`. The source build was verified on Linux x86_64. No public release asset was available to verify for this README, so source build is the checked install path. See [Platform support](#platform-support).
+Cargo names the binary `harness`; this command installs it as `feral`. The source build was verified on Linux x86_64. No public release asset exists to verify yet, so source build is the checked path. See [Platform support](#platform-support).
 
-## Quickstart
+## Try it
 
 Run two seeded Juice Shop checks and print the confirmed and rejected sections. No API key is needed.
 
@@ -46,18 +43,32 @@ sed -n '/^## Confirmed findings/,/^## Rejected candidates/p' reports/juice-shop.
 sed -n '/^## Rejected candidates/,/^## Attempts/p' reports/juice-shop.md
 ```
 
-Docker must be running; the first run pulls `bkimminich/juice-shop:v17.1.1`. Checked-in output from the same benchmark is [juice-shop-demo.md](benchmarks/reports/juice-shop-demo.md). For your own target, start from [configs/engagement.example.toml](configs/engagement.example.toml), set `[scope]`, `[planner]`, and roles, then use `feral project add`, `feral use`, `feral engage`, `feral verify`, and `feral report`.
+Docker must be running; the first run pulls `bkimminich/juice-shop:v17.1.1`. Checked-in output from the same benchmark is [juice-shop-demo.md](benchmarks/reports/juice-shop-demo.md).
 
-## Status at a glance
+For your own target, start from [configs/engagement.example.toml](configs/engagement.example.toml), set `[scope]`, `[planner]`, and roles, then use `feral project add`, `feral use`, `feral engage`, `feral verify`, and `feral report`.
 
-- **Version 0.1.0, 12 workspace crates, one binary.** The workspace lint sets `unsafe_code = "forbid"` and no workspace source contains an unsafe block. See [Cargo.toml](Cargo.toml).
-- **What ran live:** IDOR and auth-bypass verification against Juice Shop; matrix sweep checks against crAPI and DVGA; code-exec, loopback SSRF callback, and code-vuln verification against local fixture targets. See [Live-verified confirmations](#live-verified-confirmations).
-- **LLM planner:** one checked-in live run used local Ollama `llama3.2:3b` through the OpenAI-compatible provider. Its hypotheses stopped because the HTTP adapter had no verifier for their classes; the confirmed findings came from seeded lab candidates, not model discovery. No checked-in live run uses the Anthropic provider.
-- **Implemented but not live-tested in checked-in runs:** the Anthropic planner path, LLM sensitivity triage, the Interactsh OAST provider, and the stateful chain verifier.
-- **Not implemented:** crash, XSS, and deserialization verifiers. There is no crash proof kind or crash verifier module. Those candidate classes stay pending or skipped.
-- **Code-vuln limit:** semgrep findings in Python are reproduced only when `.harness/probes.json` supplies a recipe and a proposed fix. Rules without a recipe stay pending. There is no general automatic SAST reproduction.
+## How it works
 
-## Live-verified confirmations
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/feral-flow-dark.svg">
+    <img alt="Animated FERAL proof gate: scope, hunt, replay, then proof or reason" src="assets/feral-flow-light.svg" width="880">
+  </picture>
+</p>
+
+The wildcat is the planner: it can propose anything. The leash is the scope policy: it cannot leave the named targets. The proof gate is the only way a candidate becomes `confirmed`.
+
+1. **Propose:** a planner, scanner, imported spec, SARIF file, or MCP client supplies a candidate target, class, and technique.
+2. **Guard:** Rust scope and policy checks run before any adapter or verifier. They enforce named targets and exclusions, disallowed classes, authorization expiry, testing window, destructive-method blocking, and per-host rate limits. See [ADR 0009](docs/adr/0009-rust-enforced-scope-policy.md).
+3. **Replay:** each candidate gets a fresh disposable container on a random loopback port, with capabilities dropped, `no-new-privileges`, and memory/PID caps. The container is removed on every exit path. See [ADR 0007](docs/adr/0007-disposable-sandbox-per-candidate.md).
+4. **Prove or reject:** a verifier compares named roles and negative controls, or requires the exact callback nonce and a silent control, or reproduces a source finding and then checks that a fix clears it. Empty or ambiguous results never become confirmations. See [ADR 0002](docs/adr/0002-differential-verification-with-negative-controls.md), [ADR 0008](docs/adr/0008-oast-attribution-and-interactsh-envelope.md), and [ADR 0012](docs/adr/0012-evidence-redaction.md).
+5. **Record:** the ledger keeps the proof artifacts and rejection reasons. `feral attest` writes a tamper-evident receipt with SHA-256 digests for the manifest, input artifacts, and proofs, over a receipt that includes the verdict summary and policy audit; `feral attest --verify` fails if the receipt was changed.
+
+`#![forbid(unsafe_code)]` and the workspace lint forbid unsafe Rust. [deny.toml](deny.toml) enforces version, source, and layering policy with `cargo-deny`. Proof and attestation artifacts have published Draft 2020-12 schemas: [feral.proof.v1](schemas/feral.proof.v1.schema.json) and [feral.attestation.v1](schemas/feral.attestation.v1.schema.json).
+
+## Results
+
+### Live-verified confirmations
 
 This is not an autonomous discovery benchmark. Each row comes from a checked-in report or integration test and names the target and verifier. A confirmation means a proof artifact was produced; a rejection means a control failed or the precondition was not met.
 
@@ -88,6 +99,15 @@ The Juice Shop live report records its command and setup: run `docker run -d --n
 ```
 
 The crAPI and DVGA reports do not record their original command lines. Their specs are [benchmarks/crapi.yaml](benchmarks/crapi.yaml) and [benchmarks/dvga.yaml](benchmarks/dvga.yaml); re-run them with `feral benchmark --benchmark benchmarks/crapi.yaml --out benchmarks/reports/crapi-live.md` and `feral benchmark --benchmark benchmarks/dvga.yaml --out benchmarks/reports/dvga-live.md`. The Juice Shop report emits no precision score (`n/a`). Cost in currency was not recorded; only planner tokens are counted in the reports. The crAPI and DVGA attestation receipts are checked in at [crapi-attestation.json](benchmarks/reports/crapi-attestation.json) and [dvga-attestation.json](benchmarks/reports/dvga-attestation.json).
+
+## Status at a glance
+
+- **Version 0.1.0, 12 workspace crates, one binary.** The workspace lint sets `unsafe_code = "forbid"` and no workspace source contains an unsafe block. See [Cargo.toml](Cargo.toml).
+- **What ran live:** IDOR and auth-bypass verification against Juice Shop; matrix sweep checks against crAPI and DVGA; code-exec, loopback SSRF callback, and code-vuln verification against local fixture targets. See [Live-verified confirmations](#live-verified-confirmations).
+- **LLM planner:** one checked-in live run used local Ollama `llama3.2:3b` through the OpenAI-compatible provider. Its hypotheses stopped because the HTTP adapter had no verifier for their classes; the confirmed findings came from seeded lab candidates, not model discovery. No checked-in live run uses the Anthropic provider.
+- **Implemented but not live-tested in checked-in runs:** the Anthropic planner path, LLM sensitivity triage, the Interactsh OAST provider, and the stateful chain verifier.
+- **Not implemented:** crash, XSS, and deserialization verifiers. There is no crash proof kind or crash verifier module. Those candidate classes stay pending or skipped.
+- **Code-vuln limit:** semgrep findings in Python are reproduced only when `.harness/probes.json` supplies a recipe and a proposed fix. Rules without a recipe stay pending. There is no general automatic SAST reproduction.
 
 ## Platform support
 
@@ -137,17 +157,16 @@ Larger multi-service agent platforms such as ARTEX and PentAGI cover much broade
 
 The property worth comparing is what makes a finding "confirmed." Systems that mark a finding verified by correlating scanner output, model reasoning, or several tool signals rely on an evidence claim. FERAL writes a confirmed verdict only when an independent replay returns a proof artifact: a structured differential with negative controls, a callback nonce with a silent control, or a code-reproduction marker that disappears after a proposed fix. Otherwise the ledger records `rejected`, `likely`, or `inconclusive` with a reason. That boundary lives in Rust in [`crates/verify`](crates/verify) and is specified in [ADR 0002](docs/adr/0002-differential-verification-with-negative-controls.md). A team that needs broad orchestration should compare scope and integrations; a team that needs a small, inspectable confirmation layer should compare this proof boundary.
 
-## How it works
+## Learn more
 
-1. **Propose:** a planner, scanner, imported spec, SARIF file, or MCP client supplies a candidate target, class, and technique.
-2. **Guard:** Rust scope and policy checks run before any adapter or verifier. They enforce named targets and exclusions, disallowed classes, authorization expiry, testing window, destructive-method blocking, and per-host rate limits. See [ADR 0009](docs/adr/0009-rust-enforced-scope-policy.md).
-3. **Replay:** each candidate gets a fresh disposable container on a random loopback port, with capabilities dropped, `no-new-privileges`, and memory/PID caps. The container is removed on every exit path. See [ADR 0007](docs/adr/0007-disposable-sandbox-per-candidate.md).
-4. **Prove or reject:** a verifier compares named roles and negative controls, or requires the exact callback nonce and a silent control, or reproduces a source finding and then checks that a fix clears it. Empty or ambiguous results never become confirmations. See [ADR 0002](docs/adr/0002-differential-verification-with-negative-controls.md), [ADR 0008](docs/adr/0008-oast-attribution-and-interactsh-envelope.md), and [ADR 0012](docs/adr/0012-evidence-redaction.md).
-5. **Record:** the ledger keeps the proof artifacts and rejection reasons. `feral attest` writes a tamper-evident receipt with SHA-256 digests for the manifest, input artifacts, and proofs, over a receipt that includes the verdict summary and policy audit; `feral attest --verify` fails if the receipt was changed.
+- [Config example](configs/engagement.example.toml): scope, planner, roles, and adapters
+- [Proof schema](schemas/feral.proof.v1.schema.json) and [attestation schema](schemas/feral.attestation.v1.schema.json)
+- [Architecture decision records](docs/adr/README.md)
+- [Benchmark reports](benchmarks/reports/)
+- [Security policy](SECURITY.md)
+- [Research notes](#research-notes): related work and FERAL's contribution
 
-`#![forbid(unsafe_code)]` and the workspace lint forbid unsafe Rust. [deny.toml](deny.toml) enforces version, source, and layering policy with `cargo-deny`. Proof and attestation artifacts have published Draft 2020-12 schemas: [feral.proof.v1](schemas/feral.proof.v1.schema.json) and [feral.attestation.v1](schemas/feral.attestation.v1.schema.json).
-
-<details>
+<details id="agent-integration">
 <summary><code>feral mcp</code> — agent integration and mutation approval</summary>
 
 `feral mcp` serves stdio JSON-RPC tools for `feral_verify_candidate`, `feral_retest_proof`, `feral_endpoint_coverage`, and `feral_ingest_sarif`. Scope, authorization window, and allowed classes are re-checked on every call; an out-of-scope target returns a tool error. State-changing replays require operator approval through MCP elicitation. Without a capable client they are refused unless `--allow-mutations` is passed explicitly.
@@ -165,7 +184,7 @@ The property worth comparing is what makes a finding "confirmed." Systems that m
 
 </details>
 
-<details>
+<details id="ingest-verify-report-chain">
 <summary><code>feral ingest</code>, <code>verify</code>, <code>report</code>, and <code>chain</code></summary>
 
 ```bash
@@ -179,7 +198,7 @@ feral chain --config configs/lab.toml
 
 </details>
 
-<details>
+<details id="attest-retest-fix-serve-drift">
 <summary><code>feral attest</code>, <code>retest</code>, <code>fix</code>, <code>serve</code>, and <code>drift</code></summary>
 
 ```bash
@@ -193,11 +212,11 @@ feral drift --openapi specs/openapi.json --har captures/session.har --state .fer
 
 `retest` replays confirmed proofs and exits non-zero if any still reproduce or error. `fix` proposes a patch, rebuilds, runs an optional `--test-cmd`, and writes the patch only after the proof retests as remediated. The optional benign-HAR gate rejects patches that break legitimate traffic. `serve` is a read-only loopback dashboard; `GET /api/graph` returns the task graph and `GET /api/events` streams one-second snapshots. The embedded [flow_ui.html](crates/api/src/flow_ui.html) has no CDN or npm dependency. `drift` compares documented OpenAPI routes with observed HAR traffic and can tag shadow endpoints in the ledger.
 
-Host tools under `[[tools.custom]]` stay off until `[system_clearance]` enables an allowlist. Every invocation is scope-checked, persisted in `device_actions`, and counted in the attestation. No Rust change is needed to add a CLI adapter. See [configs/engagement.example.toml](configs/engagement.example.toml) for the config surface.
+Host tools under `[[tools.custom]]` stay off until `[system_clearance]` enables an allowlist. Every invocation is scope-checked, persisted in `device_actions`, and counted in the attestation. No Rust change is needed to add a CLI adapter.
 
 </details>
 
-<details>
+<details id="research-notes">
 <summary>Research notes</summary>
 
 FERAL's verification-first design draws on ideas explored by GraphQLer (graph-aware API exploration), PoC-Adapt (adaptive proof-of-concept generation), PATCHAGENT (LLM-assisted vulnerability patching), VulnBot (agentic vulnerability discovery), Red-MIRROR (multi-agent red teaming), and DAST-AI (LLM-guided dynamic testing). FERAL's contribution is the truth gate: deterministic differential replay, negative controls, and a tamper-evident receipt. Scope stays on web/API verification and deterministic SAST-to-DAST; there is no binary exploitation or fuzzing engine.
