@@ -1,82 +1,156 @@
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/feral-hero-dark.svg">
-    <source media="(prefers-color-scheme: light)" srcset="assets/feral-hero-light.svg">
-    <img alt="FERAL — 12/12 crates · zero unsafe · single binary" src="assets/feral-hero-light.svg" width="960">
-  </picture>
-</p>
+<div align="center">
+<pre>
+┌────────────────────────────────────────────────────────┐
+│  ███████╗███████╗██████╗  █████╗ ██╗                     │
+│  ██╔════╝██╔════╝██╔══██╗██╔══██╗██║                     │
+│  █████╗  █████╗  ██████╔╝███████║██║                     │
+│  ██╔══╝  ██╔══╝  ██╔══██╗██╔══██║██║                     │
+│  ██║     ███████╗██║  ██║██║  ██║███████╗                │
+│  ╚═╝     ╚══════╝╚═╝  ╚═╝╚═╝  ╚═╝╚══════╝                │
+│                                                          │
+│  scope ──▶ hunt ──▶ replay ──▶ proof or reason           │
+│  leash     candidates  controls      rejection logged    │
+└────────────────────────────────────────────────────────┘
+</pre>
+</div>
 
-<h1 align="center">The proof-backed security verification harness built for AI agents.</h1>
-
-<p align="center">Give any LLM, scanner, or IDE agent a finding. FERAL replays it with deterministic differential oracles, refuses false positives, and signs a tamper-evident receipt.</p>
+<h3 align="center">Security findings need independent proof, not LLM self-report.</h3>
 
 <p align="center">
   <a href="schemas/feral.proof.v1.schema.json">Schemas</a> ·
-  <a href="benchmarks/reports/">Benchmarks</a> ·
+  <a href="benchmarks/reports/">Reports</a> ·
   <a href="schemas/feral.attestation.v1.schema.json">Attestation Spec</a> ·
   <a href="docs/adr/README.md">Architecture</a> ·
   <a href="https://github.com/godly-raam">@godly-raam</a>
 </p>
 
-<p align="center"><img src="assets/feral-divider.svg" alt="" width="960" height="12"></p>
+FERAL is a single Rust binary that takes candidates from an LLM, scanner, or agent and confirms them only when deterministic replay produces a proof artifact. If replay does not produce one, the candidate is rejected, marked likely, or left inconclusive with a reason in the ledger.
 
-## ⚡ Install
+## Install
+
+Requires Rust 1.89 or newer and Docker for disposable verification containers.
 
 ```bash
-curl -fsSLO https://github.com/godly-raam/feral/releases/latest/download/SHA256SUMS \
-  && curl -fsSLO https://github.com/godly-raam/feral/releases/latest/download/feral-v0.1.0-x86_64-unknown-linux-gnu.tar.gz \
-  && sha256sum -c SHA256SUMS --ignore-missing \
-  && tar -xzf feral-v0.1.0-x86_64-unknown-linux-gnu.tar.gz harness \
-  && mkdir -p ~/.local/bin && install -m 0755 harness ~/.local/bin/feral
+cargo build --release --locked -p harness-cli && install -m 0755 target/release/harness ~/.local/bin/feral
 ```
 
-The release archive ships the `harness` binary; the install step places it on your `PATH` as `feral`.
+Cargo names the binary `harness`; this command places it on `PATH` as `feral`. The source build was verified on Linux x86_64. No public release asset was available to verify for this README, so source build is the checked install path. See [Platform support](#platform-support).
+
+## Quickstart
+
+Run two seeded Juice Shop checks and print the confirmed and rejected sections. No API key is needed.
+
+```bash
+feral benchmark --benchmark benchmarks/juice-shop.yaml --out reports/juice-shop.md
+sed -n '/^## Confirmed findings/,/^## Rejected candidates/p' reports/juice-shop.md
+sed -n '/^## Rejected candidates/,/^## Attempts/p' reports/juice-shop.md
+```
+
+Docker must be running; the first run pulls `bkimminich/juice-shop:v17.1.1`. Checked-in output from the same benchmark is [juice-shop-demo.md](benchmarks/reports/juice-shop-demo.md). For your own target, start from [configs/engagement.example.toml](configs/engagement.example.toml), set `[scope]`, `[planner]`, and roles, then use `feral project add`, `feral use`, `feral engage`, `feral verify`, and `feral report`.
+
+## Status at a glance
+
+- **Version 0.1.0, 12 workspace crates, one binary.** The workspace lint sets `unsafe_code = "forbid"` and no workspace source contains an unsafe block. See [Cargo.toml](Cargo.toml).
+- **What ran live:** IDOR and auth-bypass verification against Juice Shop; matrix sweep checks against crAPI and DVGA; code-exec, loopback SSRF callback, and code-vuln verification against local fixture targets. See [Live-verified confirmations](#live-verified-confirmations).
+- **LLM planner:** one checked-in live run used local Ollama `llama3.2:3b` through the OpenAI-compatible provider. Its hypotheses stopped because the HTTP adapter had no verifier for their classes; the confirmed findings came from seeded lab candidates, not model discovery. No checked-in live run uses the Anthropic provider.
+- **Implemented but not live-tested in checked-in runs:** the Anthropic planner path, LLM sensitivity triage, the Interactsh OAST provider, and the stateful chain verifier.
+- **Not implemented:** crash, XSS, and deserialization verifiers. There is no crash proof kind or crash verifier module. Those candidate classes stay pending or skipped.
+- **Code-vuln limit:** semgrep findings in Python are reproduced only when `.harness/probes.json` supplies a recipe and a proposed fix. Rules without a recipe stay pending. There is no general automatic SAST reproduction.
+
+## Live-verified confirmations
+
+This is not an autonomous discovery benchmark. Each row comes from a checked-in report or integration test and names the target and verifier. A confirmation means a proof artifact was produced; a rejection means a control failed or the precondition was not met.
+
+| target | verifier / proof kind | confirmed / rejected | reproduction |
+| --- | --- | ---: | --- |
+| Juice Shop `v17.1.1`, live report | IDOR / BOLA (`data_leak`) | 1 / 1 | `/rest/basket/7` confirmed against `user_a`; `/api/Products/1` rejected as a public catalog. [report](benchmarks/reports/juice-shop-live.md) · [test](crates/verify/tests/suites/juice_shop_idor.rs) |
+| Juice Shop `v17.1.1`, live report | auth bypass (`auth_bypass`) | 1 / 0 | `/api/Users` returned HTTP 200 to `user_a` with `user_b` identifiers and HTTP 401 without a session. The integration test also rejects protected `/api/SecurityAnswers`. [report](benchmarks/reports/juice-shop-live.md) · [test](crates/verify/tests/suites/juice_shop_auth_bypass.rs) |
+| OWASP crAPI, replay run | auth bypass (`auth_bypass`) | 3 / 4 | Two community post routes and `mechanic_report?report_id=6` confirmed; the run rejected four candidates, including one matrix sweep and one IDOR seed. [report](benchmarks/reports/crapi-live.md) |
+| DVGA, mock run | GraphQL / auth sweep | 0 / 6 | Five seeded GraphQL operations rejected because anonymous access was public; root path rejected by matrix sweep; GraphQL introspection recorded as one `likely` lead, not a confirmation. [report](benchmarks/reports/dvga-live.md) |
+| `cmd_lab` fixture | code execution (`code_exec`) | 1 / 1 | `/run?cmd=localhost` confirmed by an out-of-band callback; `/safe?cmd=localhost` rejected. [test](crates/verify/tests/suites/cmd_lab_code_exec.rs) · [fixture](crates/verify/tests/fixtures/cmd_lab/server.py) |
+| `ssrf_lab` fixture | callback / SSRF (`callback`) | 1 / 1 | `POST /fetch {"target":"{callback}"}` confirmed; `GET /safe?url={callback}` rejected. [test](crates/verify/tests/suites/ssrf_lab_callback.rs) · [fixture](crates/verify/tests/fixtures/ssrf_lab/server.py) |
+| `semgrep_lab` fixture | code vulnerability (`code_vuln`) | 2 / 1 | `vuln_app.py` shell injection and hardcoded API token confirmed; `fp_app.py` rejected; an unmapped rule stayed pending in a separate test. [test](crates/verify/tests/suites/semgrep_code_vuln.rs) · [recipes](crates/verify/tests/fixtures/semgrep_lab/.harness/probes.json) |
+
+There is no crash row because no crash verifier is shipped. Confirmed findings in the Juice Shop live report came from three seeded candidates; its three live planner hypotheses stopped at planning time because their classes had no HTTP verifier. The report therefore measures the verification pipeline end to end with a live planner call, not autonomous bug discovery.
+
+### Recorded run scorecards
+
+| run | date | planner / provider | wall clock | confirmed | rejected / likely | tokens | tokens / confirmed | precision / recall | report |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| Juice Shop · live | 2026-12-11 | `llama3.2:3b` on local Ollama (`openai_compatible`) | 100.3 s | 2 | 1 / 0 | 2,590 | 1,295 | `n/a` | [juice-shop-live.md](benchmarks/reports/juice-shop-live.md) |
+| OWASP crAPI · replay | 2026-12-15 | `llm` planner + recorded `replay` provider, HTTP adapter | 6.0 s | 3 | 4 / 0 | 0 | 0 | 100.00% / 50.00% | [crapi-live.md](benchmarks/reports/crapi-live.md) |
+| DVGA · mock | 2026-12-15 | deterministic mock planner, HTTP adapter | 20.2 s | 0 | 6 / 1 | 0 | `n/a` | 0.00% / 0.00% | [dvga-live.md](benchmarks/reports/dvga-live.md) |
+
+The Juice Shop live report records its command and setup: run `docker run -d --name feral-juice-live -p 127.0.0.1:3000:3000 bkimminich/juice-shop:v17.1.1`, run local Ollama with `llama3.2:3b` pulled, then:
+
+```bash
+./target/debug/harness benchmark --benchmark benchmarks/juice-shop-live.yaml --out benchmarks/reports/juice-shop-live.md
+```
+
+The crAPI and DVGA reports do not record their original command lines. Their specs are [benchmarks/crapi.yaml](benchmarks/crapi.yaml) and [benchmarks/dvga.yaml](benchmarks/dvga.yaml); re-run them with `feral benchmark --benchmark benchmarks/crapi.yaml --out benchmarks/reports/crapi-live.md` and `feral benchmark --benchmark benchmarks/dvga.yaml --out benchmarks/reports/dvga-live.md`. The Juice Shop report emits no precision score (`n/a`). Cost in currency was not recorded; only planner tokens are counted in the reports. The crAPI and DVGA attestation receipts are checked in at [crapi-attestation.json](benchmarks/reports/crapi-attestation.json) and [dvga-attestation.json](benchmarks/reports/dvga-attestation.json).
+
+## Platform support
+
+| platform | Rust target | status |
+| --- | --- | --- |
+| Linux x86_64 | `x86_64-unknown-linux-gnu` | Source build verified here; GitHub release workflow target |
+| macOS Apple Silicon | `aarch64-apple-darwin` | GitHub release workflow target; not verified here |
+| macOS Intel | `x86_64-apple-darwin` | GitHub release workflow target; not verified here |
+| Windows | — | Not supported; no release target |
+
+The [release workflow](.github/workflows/release.yml) builds `feral-${VERSION}-${TARGET}.tar.gz` and a `SHA256SUMS` file on a version tag. The archive contains the `harness` binary, `README.md`, `LICENSE`, and `SECURITY.md`. No public release asset was available to verify during this rewrite.
+
+## Capability support
+
+Status key: **Done** means implemented and covered by a checked-in test or report; **Partial** means implemented with a stated limit or without a checked-in live run; **Deferred** means absent.
+
+| verifier or planner | status | evidence and limit |
+| --- | --- | --- |
+| IDOR / BOLA | Done | Live Juice Shop and crAPI runs; [integration test](crates/verify/tests/suites/juice_shop_idor.rs). Requires two configured roles and captured identifiers. |
+| Auth bypass | Done | Live Juice Shop and crAPI runs; [integration test](crates/verify/tests/suites/juice_shop_auth_bypass.rs). Rejects when the anonymous control is not denied or no other account's identifiers appear. |
+| Callback / SSRF, loopback OAST | Done | [SSRF lab test](crates/verify/tests/suites/ssrf_lab_callback.rs). Requires the sent nonce and a silent control token. |
+| Interactsh OAST provider | Partial | Provider implements the interaction protocol, but no checked-in live run uses it; loopback is the tested provider. |
+| Code execution | Done | [Command-injection lab test](crates/verify/tests/suites/cmd_lab_code_exec.rs); payload must produce a callback and the control token must stay silent. |
+| Code vulnerability | Partial | [Semgrep lab test](crates/verify/tests/suites/semgrep_code_vuln.rs). Python reproduction needs a `.harness/probes.json` recipe with a proposed fix; unmapped rules stay pending. |
+| Stateful chain | Partial | Local fixture tests cover a dynamic create/read chain and deterministic post-delete chain proposals; no checked-in live target run. Applies to IDOR/auth-bypass candidates with a `setup`. |
+| Crash, XSS, deserialization | Deferred | No verifier modules or proof kinds exist in the current tree. |
+| Mock planner | Done | Deterministic baseline planner; used by the Juice Shop and DVGA benchmarks. |
+| Replay planner | Done | Recorded responses; used by the crAPI run and end-to-end tests. |
+| OpenAI-compatible LLM planner | Partial | Live only in the Juice Shop run with local Ollama `llama3.2:3b`; confirmed findings there came from seeded candidates, not the model. |
+| Anthropic LLM planner | Partial | Provider and request path exist; no checked-in live Anthropic run. |
+| LLM sensitivity triage | Partial | Unit test with the replay provider; no checked-in live model run. It only classifies ambiguous matrix results and never confirms alone. |
+| MatrixSweep role differential | Done | crAPI and DVGA reports show matrix sweep rejections; unit tests cover confirmation and catalog rejection. |
+
+| adapter or interface | status | evidence and limit |
+| --- | --- | --- |
+| HTTP (`http`) | Done | Used in the live Juice Shop, crAPI, and DVGA reports; role login, CSRF injection, session refresh, and rate limiting are in [crates/auth](crates/auth) and [crates/adapters/web](crates/adapters/web). |
+| Mock, semgrep, SARIF, and OpenAPI/HAR/Burp XML/GraphQL import | Done | Registered in [`build_registry`](crates/cli/src/main.rs); fixture/unit tests cover each parser or adapter. CI installs real semgrep for the code-vuln test. |
+| Nuclei and Burp REST bridge | Partial | CLI and passive proxy-history adapters are implemented and fixture-tested; no checked-in confirmed finding came from either adapter. |
+| Custom CLI tools with `[system_clearance]` | Done | [End-to-end test](crates/cli/tests/suites/workflow_e2e.rs) runs `sh` under an allowlist and records device actions. Host execution is off by default. |
+| External MCP servers (`[[mcp.servers]]`) | Partial | Adapter is registered; no checked-in live run against an external MCP server. |
+| `feral mcp` stdio server | Done | [Stdio test](crates/cli/tests/suites/mcp_stdio.rs) covers tool listing, scope refusal, and mutation approval. |
+| `feral auth import` | Partial | Imports Playwright `storageState`, Netscape cookies, or a DevTools header block into a role snippet; parser tests exist, console output redacts secret values, but there is no dedicated CLI integration test. |
+
+## How FERAL compares
+
+Larger multi-service agent platforms such as ARTEX and PentAGI cover much broader workflows, with more services, integrations, deployment surface, and maturity. FERAL is a v0.1.0, 12-crate harness; it does not claim to match their scope, feature breadth, or operational maturity.
+
+The property worth comparing is what makes a finding "confirmed." Systems that mark a finding verified by correlating scanner output, model reasoning, or several tool signals rely on an evidence claim. FERAL writes a confirmed verdict only when an independent replay returns a proof artifact: a structured differential with negative controls, a callback nonce with a silent control, or a code-reproduction marker that disappears after a proposed fix. Otherwise the ledger records `rejected`, `likely`, or `inconclusive` with a reason. That boundary lives in Rust in [`crates/verify`](crates/verify) and is specified in [ADR 0002](docs/adr/0002-differential-verification-with-negative-controls.md). A team that needs broad orchestration should compare scope and integrations; a team that needs a small, inspectable confirmation layer should compare this proof boundary.
+
+## How it works
+
+1. **Propose:** a planner, scanner, imported spec, SARIF file, or MCP client supplies a candidate target, class, and technique.
+2. **Guard:** Rust scope and policy checks run before any adapter or verifier. They enforce named targets and exclusions, disallowed classes, authorization expiry, testing window, destructive-method blocking, and per-host rate limits. See [ADR 0009](docs/adr/0009-rust-enforced-scope-policy.md).
+3. **Replay:** each candidate gets a fresh disposable container on a random loopback port, with capabilities dropped, `no-new-privileges`, and memory/PID caps. The container is removed on every exit path. See [ADR 0007](docs/adr/0007-disposable-sandbox-per-candidate.md).
+4. **Prove or reject:** a verifier compares named roles and negative controls, or requires the exact callback nonce and a silent control, or reproduces a source finding and then checks that a fix clears it. Empty or ambiguous results never become confirmations. See [ADR 0002](docs/adr/0002-differential-verification-with-negative-controls.md), [ADR 0008](docs/adr/0008-oast-attribution-and-interactsh-envelope.md), and [ADR 0012](docs/adr/0012-evidence-redaction.md).
+5. **Record:** the ledger keeps the proof artifacts and rejection reasons. `feral attest` writes a tamper-evident receipt with SHA-256 digests for the manifest, input artifacts, and proofs, over a receipt that includes the verdict summary and policy audit; `feral attest --verify` fails if the receipt was changed.
+
+`#![forbid(unsafe_code)]` and the workspace lint forbid unsafe Rust. [deny.toml](deny.toml) enforces version, source, and layering policy with `cargo-deny`. Proof and attestation artifacts have published Draft 2020-12 schemas: [feral.proof.v1](schemas/feral.proof.v1.schema.json) and [feral.attestation.v1](schemas/feral.attestation.v1.schema.json).
 
 <details>
-<summary>Build from source & Docker prerequisites</summary>
+<summary><code>feral mcp</code> — agent integration and mutation approval</summary>
 
-Requires Rust 1.89+ and Docker for disposable verification sandboxes. macOS users can verify the manifest with `shasum -a 256 -c SHA256SUMS --ignore-missing`.
-
-```bash
-cargo build --release --locked -p harness-cli
-mkdir -p ~/.local/bin && install -m 0755 target/release/harness ~/.local/bin/feral
-```
-
-Offline end-to-end demo with the deterministic mock planner (no API key):
-
-```bash
-docker compose up --build
-cat reports/juice-shop.md
-```
-
-Copy and edit the real engagement config at [configs/engagement.example.toml](configs/engagement.example.toml).
-
-</details>
-
-## 🔁 The verification loop
-
-```bash
-# 1. register the engagement and make it active
-cp configs/engagement.example.toml configs/lab.toml
-feral project add lab --config configs/lab.toml --state .feral --workflow full
-feral use lab
-
-# 2. run discover -> plan -> execute -> verify
-feral engage
-
-# 3. write and independently verify the signed receipt
-feral attest --out attestation.json && feral attest --verify attestation.json
-
-# 4. turn one confirmed proof into a retested source patch
-feral fix --repo ./src --proof <proof-id> --rebuild-cmd "make"
-```
-
-The Rust scope guard sits below the model, so out-of-scope hosts, destructive methods and rate limits are enforced before any adapter runs. A zero-token five-state `MatrixSweep` filters role differentials, a three-point state-differential oracle confirms survivors inside a fresh RAII `SandboxGuard` container, and every unproven lead gets a recorded rejection reason.
-
-<details>
-<summary><code>feral mcp</code> — Claude Code / Cursor integration + elicitation gating</summary>
-
-`feral mcp` serves stdio JSON-RPC for `feral_verify_candidate`, `feral_retest_proof`, `feral_endpoint_coverage` and `feral_ingest_sarif`. Scope, authorization window and allowed classes are re-checked on every call; an out-of-scope target returns a tool error, not a protocol error.
+`feral mcp` serves stdio JSON-RPC tools for `feral_verify_candidate`, `feral_retest_proof`, `feral_endpoint_coverage`, and `feral_ingest_sarif`. Scope, authorization window, and allowed classes are re-checked on every call; an out-of-scope target returns a tool error. State-changing replays require operator approval through MCP elicitation. Without a capable client they are refused unless `--allow-mutations` is passed explicitly.
 
 ```json
 {
@@ -89,112 +163,43 @@ The Rust scope guard sits below the model, so out-of-scope hosts, destructive me
 }
 ```
 
-State-changing replays require operator approval through MCP elicitation; without a capable client they are refused unless `--allow-mutations` is passed explicitly.
-
 </details>
 
 <details>
-<summary><code>[system_clearance]</code> &amp; declarative <code>[[tools.custom]]</code> plugins</summary>
-
-Host tools are off by default. Enabling an allowlist lets local binaries run only inside scope, with a runtime cap, device-action logging and inclusion in `feral attest`:
-
-```toml
-[system_clearance]
-level = "allowlist"            # none | allowlist | interactive | full_device
-allowed_binaries = ["sh", "curl"]
-max_runtime_secs = 60
-
-[[tools.custom]]
-name = "local-recon"
-binary = "sh"
-args = ["-c", "printf '%s\\n' '{{target}}/api/internal/orders/42'"]
-parser = "line_url"            # jsonl_url | line_url | regex:<PATTERN>
-default_class = "idor"
-```
-
-Every invocation is scope-checked through `scope::guard_in`, persisted in `device_actions`, and counted in the attestation. No Rust change is needed to add a CLI adapter.
-
-</details>
-
-<details>
-<summary><code>feral serve</code> — 23.5 KB zero-CDN live DAG flow UI</summary>
+<summary><code>feral ingest</code>, <code>verify</code>, <code>report</code>, and <code>chain</code></summary>
 
 ```bash
+feral ingest --config configs/lab.toml --file specs/openapi.json --file captures/session.har
+feral verify --config configs/lab.toml --state .feral
+feral report --config configs/lab.toml --state .feral --format json --out report.json
+feral chain --config configs/lab.toml
+```
+
+`ingest` imports OpenAPI, HAR, Burp XML, and GraphQL endpoints. `verify` re-runs pending ledger rows in isolated containers. `report` renders Markdown, JSON, or SARIF. `chain` proposes a second-pass chain from confirmed findings; each step still has to survive its own verifier.
+
+</details>
+
+<details>
+<summary><code>feral attest</code>, <code>retest</code>, <code>fix</code>, <code>serve</code>, and <code>drift</code></summary>
+
+```bash
+feral attest --config configs/lab.toml --state .feral --out attestation.json
+feral attest --verify attestation.json
+feral retest --config configs/lab.toml --state .feral --all
+feral fix --config configs/lab.toml --repo ./src --proof <proof-id> --rebuild-cmd "make"
 feral serve --config configs/lab.toml --state .feral --bind 127.0.0.1:8081
-```
-
-Read-only, loopback-only dashboard. `GET /api/graph` returns manifest, ingestion, MatrixSweep, subagent, verdict and attestation nodes; `GET /api/events` streams one-second graph snapshots over SSE. The self-contained [flow_ui.html](crates/api/src/flow_ui.html) (23,553 bytes) embeds all HTML/CSS/JS with no CDN or npm dependencies, and supports pan/zoom, Fit View (`Space`), node evidence drawers and verdict filters.
-
-</details>
-
-<details>
-<summary><code>feral drift</code>, <code>feral replay</code>, and <code>feral gc</code></summary>
-
-```bash
 feral drift --openapi specs/openapi.json --har captures/session.har --state .feral
-feral replay --state .feral
-feral gc --days 7
 ```
 
-`drift` classifies documented versus observed API routes and can tag shadow endpoints in the ledger. `replay` prints the recorded LLM decision timeline and rejection deltas for an engagement. `gc` removes old FERAL temp directories and build caches; add `--dry-run` to preview.
+`retest` replays confirmed proofs and exits non-zero if any still reproduce or error. `fix` proposes a patch, rebuilds, runs an optional `--test-cmd`, and writes the patch only after the proof retests as remediated. The optional benign-HAR gate rejects patches that break legitimate traffic. `serve` is a read-only loopback dashboard; `GET /api/graph` returns the task graph and `GET /api/events` streams one-second snapshots. The embedded [flow_ui.html](crates/api/src/flow_ui.html) has no CDN or npm dependency. `drift` compares documented OpenAPI routes with observed HAR traffic and can tag shadow endpoints in the ledger.
 
-</details>
-
-## 📊 Measured runs
-
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/feral-metrics-dark.svg">
-    <source media="(prefers-color-scheme: light)" srcset="assets/feral-metrics-light.svg">
-    <img alt="Measured FERAL verification runs: Juice Shop live 100.3 s, 2 confirmed, 1 rejected, 1295 tokens per confirmed finding; OWASP crAPI replay 6.0 s, 3 confirmed, 4 rejected, 100.00% precision, 0 tokens; DVGA mock 20.2 s, 0 confirmed, 6 rejected, 1 likely, 0 tokens. Engineering footprint: 12 workspace crates, 308 transitive deps, 0 unsafe code, 38 comment-ratchet lines, 23.5 KB embedded DAG UI." src="assets/feral-metrics-light.svg" width="960">
-  </picture>
-</p>
-
-**Methodology:** local loopback Docker labs on 2026-12-11 (Juice Shop, live `llama3.2:3b` on Ollama, 2,590 tokens / 1,295 per confirmed finding) and 2026-12-15 (OWASP crAPI with `llm` planner + recorded `replay` provider, 0 tokens; DVGA with deterministic `mock` planner, 0 tokens). Precision is `n/a` for Juice Shop because its report does not emit a precision score; host CPU/RAM is not recorded in the reports. The live run used local Ollama; Anthropic and OpenAI-compatible planner paths are covered by request/parsing tests only.
-
-<details>
-<summary>Full scorecard table &amp; raw reports</summary>
-
-| run | planner / provider | wall clock | confirmed | rejected | likely / inconclusive | precision / recall | total tokens | tokens / confirmed | report | receipt |
-| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- |
-| Juice Shop · live | `llama3.2:3b` on Ollama (`openai_compatible`) | 100.3 s | 2 | 1 | 0 / 0 | n/a | 2,590 | 1,295 | [juice-shop-live.md](benchmarks/reports/juice-shop-live.md) | — |
-| OWASP crAPI · replay | `llm` planner + recorded `replay` provider, HTTP adapter | 6.0 s | 3 | 4 | 0 / 0 | 100.00% / 50.00% | 0 | 0 | [crapi-live.md](benchmarks/reports/crapi-live.md) | [crapi-attestation.json](benchmarks/reports/crapi-attestation.json) |
-| DVGA · mock | mock planner, HTTP adapter | 20.2 s | 0 | 6 | 1 / 0 | 0.00% / 0.00% | 0 | n/a | [dvga-live.md](benchmarks/reports/dvga-live.md) | [dvga-attestation.json](benchmarks/reports/dvga-attestation.json) |
-
-Both attestation receipts verify with `feral attest --verify`. The deterministic demo and local report are also checked in: [juice-shop-demo.md](benchmarks/reports/juice-shop-demo.md), [juice-shop-local.md](benchmarks/reports/juice-shop-local.md).
-
-</details>
-
-## 🧱 Supply-chain & architectural invariants
-
-| invariant | enforcement | proof |
-| --- | --- | --- |
-| `#![forbid(unsafe_code)]` | Workspace Rust lint `unsafe_code = "forbid"`; no unsafe blocks in workspace source. | [Cargo.toml](Cargo.toml) |
-| Layering + dependency ceiling | `cargo-deny` bans wildcard versions, unknown registries/git and workspace layer leaks; only `harness-cli` may depend on `harness-verify`. | [deny.toml](deny.toml) |
-| RAII `Drop` sandboxes | Every candidate replays in a fresh auto-removed container on a random loopback port with cap-drop, no-new-privileges and memory/PID caps. | [sandbox.rs](crates/verify/src/sandbox.rs) · [ADR 0007](docs/adr/0007-disposable-sandbox-per-candidate.md) |
-| Open Draft 2020-12 schemas | Proof and attestation artifacts are published as versioned JSON Schema documents with no proprietary wire format. | [feral.proof.v1](schemas/feral.proof.v1.schema.json) · [feral.attestation.v1](schemas/feral.attestation.v1.schema.json) |
-
-## 🖥️ Platform support
-
-| platform | Rust target | release artifact | status |
-| --- | --- | --- | --- |
-| Linux x86_64 | `x86_64-unknown-linux-gnu` | `feral-v0.1.0-x86_64-unknown-linux-gnu.tar.gz` | Prebuilt archive + `SHA256SUMS` |
-| macOS Apple Silicon | `aarch64-apple-darwin` | `feral-v0.1.0-aarch64-apple-darwin.tar.gz` | Prebuilt archive + `SHA256SUMS` |
-| macOS Intel | `x86_64-apple-darwin` | `feral-v0.1.0-x86_64-apple-darwin.tar.gz` | Prebuilt archive + `SHA256SUMS` |
-| Windows | — | — | Not published; no target in the release workflow |
-
-Archives ship the `harness` binary, `README.md`, `LICENSE` and `SECURITY.md`; see [release.yml](.github/workflows/release.yml).
-
-<details>
-<summary>How FERAL compares to multi-service AI pentest stacks</summary>
-
-Multi-service AI pentest stacks typically stitch a planner, scanner services and a report layer that trusts scanner output. FERAL keeps the loop in one Rust binary: the LLM proposes candidates, Rust enforces scope and budget, deterministic `MatrixSweep` and differential oracles replay them inside disposable sandboxes, and only a proof artifact becomes a finding. The result is a small, auditable pipeline with explicit rejections, not a scanner wrapper that turns noise into tickets.
+Host tools under `[[tools.custom]]` stay off until `[system_clearance]` enables an allowlist. Every invocation is scope-checked, persisted in `device_actions`, and counted in the attestation. No Rust change is needed to add a CLI adapter. See [configs/engagement.example.toml](configs/engagement.example.toml) for the config surface.
 
 </details>
 
 <details>
-<summary>Research foundations</summary>
+<summary>Research notes</summary>
 
-FERAL's verification-first design draws on ideas explored by GraphQLer (graph-aware API exploration), PoC-Adapt (adaptive proof-of-concept generation), PATCHAGENT (LLM-assisted vulnerability patching), VulnBot (agentic vulnerability discovery), Red-MIRROR (multi-agent red teaming) and DAST-AI (LLM-guided dynamic testing). FERAL's contribution is the truth gate: deterministic state-differential replay, negative controls and a signed tamper-evident receipt. Scope stays on Web/API verification and deterministic SAST-to-DAST; there is no binary exploitation or fuzzing engine.
+FERAL's verification-first design draws on ideas explored by GraphQLer (graph-aware API exploration), PoC-Adapt (adaptive proof-of-concept generation), PATCHAGENT (LLM-assisted vulnerability patching), VulnBot (agentic vulnerability discovery), Red-MIRROR (multi-agent red teaming), and DAST-AI (LLM-guided dynamic testing). FERAL's contribution is the truth gate: deterministic differential replay, negative controls, and a tamper-evident receipt. Scope stays on web/API verification and deterministic SAST-to-DAST; there is no binary exploitation or fuzzing engine.
 
 </details>
