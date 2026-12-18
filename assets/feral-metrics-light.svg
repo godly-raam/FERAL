@@ -164,7 +164,7 @@
 <text x="28" y="219" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="17" font-weight="700" fill="#1f2328">12</text>
 <text x="28" y="236" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="8" letter-spacing="0.7" fill="#57606a">WORKSPACE CRATES</text>
 <rect x="194" y="204" width="1" height="34" fill="#d0d7de"/>
-<text x="214" y="219" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="17" font-weight="700" fill="#1f2328">308</text>
+<text x="214" y="219" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="17" font-weight="700" fill="#1f2328">309</text>
 <text x="214" y="236" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="8" letter-spacing="0.7" fill="#57606a">TRANSITIVE DEPS</text>
 <rect x="380" y="204" width="1" height="34" fill="#d0d7de"/>
 <text x="400" y="219" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="17" font-weight="700" fill="#1f2328">0</text>

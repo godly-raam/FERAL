@@ -45,7 +45,7 @@ sed -n '/^## Rejected candidates/,/^## Attempts/p' reports/juice-shop.md
 
 Docker must be running; the first run pulls `bkimminich/juice-shop:v17.1.1`. Checked-in output from the same benchmark is [juice-shop-demo.md](benchmarks/reports/juice-shop-demo.md).
 
-For your own target, start from [configs/engagement.example.toml](configs/engagement.example.toml), set `[scope]`, `[planner]`, and roles, then use `feral project add`, `feral use`, `feral engage`, `feral verify`, and `feral report`.
+For your own target, start from [configs/engagement.example.toml](configs/engagement.example.toml), set `[scope]`, `[planner]`, and roles, then use `feral project add`, `feral use`, `feral engage`, `feral verify`, and `feral report`. After `feral use <project>`, stateful commands use that project's config and state unless you pass `--config` or `--state`.
 
 ## How it works
 
@@ -159,6 +159,7 @@ The property worth comparing is what makes a finding "confirmed." Systems that m
 
 ## Learn more
 
+- [Command reference](docs/commands.md): every `feral` command and flag from real `--help` output
 - [Config example](configs/engagement.example.toml): scope, planner, roles, and adapters
 - [Proof schema](schemas/feral.proof.v1.schema.json) and [attestation schema](schemas/feral.attestation.v1.schema.json)
 - [Architecture decision records](docs/adr/README.md)
