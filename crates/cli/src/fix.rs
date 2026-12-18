@@ -245,6 +245,7 @@ async fn check_benign_baseline(
 #[allow(clippy::too_many_arguments)]
 pub async fn run(
     config_path: &Path,
+    state: Option<&Path>,
     repo: &Path,
     proof_id: &str,
     out: Option<&Path>,
@@ -262,7 +263,8 @@ pub async fn run(
     if rebuild_cmd.trim().is_empty() {
         return Err(HarnessError::Config("--rebuild-cmd is empty".to_string()));
     }
-    let config = EngagementConfig::load(config_path)?;
+    let mut config = EngagementConfig::load(config_path)?;
+    crate::project::apply_state(&mut config, state);
     let ledger = Ledger::open(&config.ledger.path).await?;
     let item = load_proof(&ledger, proof_id).await?;
     let source = locate_source(repo, &item)?;

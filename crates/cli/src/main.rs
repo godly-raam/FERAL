@@ -88,14 +88,17 @@ enum Command {
         #[arg(long)]
         sarif: Option<PathBuf>,
     },
+    #[command(about = "Print the recorded decision trace and rejection deltas from a ledger")]
     Replay {
         #[arg(long)]
-        state: PathBuf,
+        state: Option<PathBuf>,
     },
     /// Scan a source tree with semgrep and queue each hit for code verification
     Code {
-        #[arg(long, default_value = "configs/engagement.example.toml")]
-        config: PathBuf,
+        #[arg(long)]
+        config: Option<PathBuf>,
+        #[arg(long)]
+        state: Option<PathBuf>,
         /// Source tree to scan; defaults to the first scope target
         #[arg(long)]
         target: Option<PathBuf>,
@@ -105,15 +108,19 @@ enum Command {
     },
     /// Import OpenAPI, HAR or Burp XML endpoints into the attack surface
     Ingest {
-        #[arg(long, default_value = "configs/engagement.example.toml")]
-        config: PathBuf,
+        #[arg(long)]
+        config: Option<PathBuf>,
+        #[arg(long)]
+        state: Option<PathBuf>,
         #[arg(long = "file", required = true)]
         files: Vec<PathBuf>,
     },
     /// Second planning pass: propose multi-step chains from confirmed findings
     Chain {
-        #[arg(long, default_value = "configs/engagement.example.toml")]
-        config: PathBuf,
+        #[arg(long)]
+        config: Option<PathBuf>,
+        #[arg(long)]
+        state: Option<PathBuf>,
     },
     /// Serve the live ledger dashboard (read-only, loopback)
     Serve {
@@ -141,6 +148,7 @@ enum Command {
         #[command(subcommand)]
         command: AuthCommand,
     },
+    #[command(about = "Replay confirmed proofs and exit non-zero if any still reproduce")]
     Retest {
         #[arg(long)]
         config: Option<PathBuf>,
@@ -165,6 +173,7 @@ enum Command {
         #[arg(long)]
         markdown: bool,
     },
+    #[command(about = "Serve the FERAL verification tools over stdio MCP")]
     Mcp {
         #[arg(long)]
         config: Option<PathBuf>,
@@ -173,9 +182,14 @@ enum Command {
         #[arg(long)]
         allow_mutations: bool,
     },
+    #[command(
+        about = "Propose a patch, rebuild, retest the proof, and write the patch on success"
+    )]
     Fix {
-        #[arg(long, default_value = "configs/engagement.example.toml")]
-        config: PathBuf,
+        #[arg(long)]
+        config: Option<PathBuf>,
+        #[arg(long)]
+        state: Option<PathBuf>,
         #[arg(long)]
         repo: PathBuf,
         #[arg(long)]
@@ -197,6 +211,7 @@ enum Command {
         #[arg(long = "benign-har")]
         benign_har: Option<PathBuf>,
     },
+    #[command(about = "Write or verify a tamper-evident engagement attestation")]
     Attest {
         #[arg(long)]
         config: Option<PathBuf>,
@@ -207,19 +222,23 @@ enum Command {
         #[arg(long)]
         verify: Option<PathBuf>,
     },
+    #[command(about = "Remove stale FERAL temp directories and old build artifacts")]
     Gc {
         #[arg(long, default_value_t = 7)]
         days: u64,
         #[arg(long)]
         dry_run: bool,
     },
+    #[command(about = "Add and list engagement projects")]
     Project {
         #[command(subcommand)]
         command: ProjectCommand,
     },
-    Use {
-        name: String,
-    },
+    #[command(about = "Set the active project for stateful commands")]
+    Use { name: String },
+    #[command(
+        about = "Compare OpenAPI routes with observed HAR traffic; --state tags shadow endpoints"
+    )]
     Drift {
         #[arg(long)]
         openapi: PathBuf,
@@ -230,10 +249,15 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    #[command(
+        about = "Generate shell completion scripts for bash, zsh, fish, powershell, or elvish"
+    )]
+    Completions { shell: clap_complete::Shell },
 }
 
 #[derive(Subcommand)]
 enum ProjectCommand {
+    #[command(about = "Register a project with its config, state directory, and default workflow")]
     Add {
         name: String,
         #[arg(long)]
@@ -243,6 +267,7 @@ enum ProjectCommand {
         #[arg(long)]
         workflow: Option<String>,
     },
+    #[command(about = "List registered projects and mark the active one")]
     List,
 }
 
@@ -339,14 +364,37 @@ async fn run(cli: Cli) -> Result<(), HarnessError> {
             stats.report();
             Ok(())
         }
-        Command::Replay { state } => replay(&state).await,
+        Command::Replay { state } => {
+            let state = project::resolve_state(state)?;
+            replay(&state).await
+        }
         Command::Code {
             config,
+            state,
             target,
             rules,
-        } => code_scan(&config, target.as_deref(), &rules).await,
-        Command::Ingest { config, files } => ingest(&config, &files).await,
-        Command::Chain { config } => chain_pass(&config).await,
+        } => {
+            let resolved = project::resolve(config, state)?;
+            let mut config = EngagementConfig::load(&resolved.config)?;
+            project::apply_state(&mut config, resolved.state.as_deref());
+            code_scan(&config, target.as_deref(), &rules).await
+        }
+        Command::Ingest {
+            config,
+            state,
+            files,
+        } => {
+            let resolved = project::resolve(config, state)?;
+            let mut config = EngagementConfig::load(&resolved.config)?;
+            project::apply_state(&mut config, resolved.state.as_deref());
+            ingest(&config, &files).await
+        }
+        Command::Chain { config, state } => {
+            let resolved = project::resolve(config, state)?;
+            let mut config = EngagementConfig::load(&resolved.config)?;
+            project::apply_state(&mut config, resolved.state.as_deref());
+            chain_pass_config(&config).await
+        }
         Command::Serve {
             config,
             state,
@@ -437,6 +485,7 @@ async fn run(cli: Cli) -> Result<(), HarnessError> {
         }
         Command::Fix {
             config,
+            state,
             repo,
             proof,
             out,
@@ -448,6 +497,9 @@ async fn run(cli: Cli) -> Result<(), HarnessError> {
             test_cmd,
             benign_har,
         } => {
+            let resolved = project::resolve(config, state)?;
+            let mut config = EngagementConfig::load(&resolved.config)?;
+            project::apply_state(&mut config, resolved.state.as_deref());
             let secondary = build_secondary_provider(
                 &config,
                 secondary_provider.as_deref(),
@@ -456,7 +508,8 @@ async fn run(cli: Cli) -> Result<(), HarnessError> {
                 secondary_api_key_env.as_deref(),
             )?;
             fix::run(
-                &config,
+                &resolved.config,
+                resolved.state.as_deref(),
                 &repo,
                 &proof,
                 out.as_deref(),
@@ -472,16 +525,19 @@ async fn run(cli: Cli) -> Result<(), HarnessError> {
             state,
             out,
             verify,
-        } => {
-            let resolved = project::resolve(config, state)?;
-            attest(
-                &resolved.config,
-                resolved.state.as_deref(),
-                out.as_deref(),
-                verify.as_deref(),
-            )
-            .await
-        }
+        } => match verify.as_deref() {
+            Some(path) => attest(Path::new(""), None, None, Some(path)).await,
+            None => {
+                let resolved = project::resolve(config, state)?;
+                attest(
+                    &resolved.config,
+                    resolved.state.as_deref(),
+                    out.as_deref(),
+                    None,
+                )
+                .await
+            }
+        },
         Command::Gc { days, dry_run } => gc::run(days, dry_run),
         Command::Project { command } => match command {
             ProjectCommand::Add {
@@ -532,6 +588,12 @@ async fn run(cli: Cli) -> Result<(), HarnessError> {
             state,
             json,
         } => drift(&openapi, &har, state.as_deref(), json).await,
+        Command::Completions { shell } => {
+            let mut command = <Cli as clap::CommandFactory>::command();
+            let name = command.get_name().to_string();
+            clap_complete::generate(shell, &mut command, name, &mut std::io::stdout());
+            Ok(())
+        }
     }
 }
 
@@ -1480,11 +1542,10 @@ async fn seed_sarif(config: &EngagementConfig, path: &Path) -> Result<(), Harnes
 /// Static source scan. Each semgrep hit becomes its own ledger row, because
 /// verification is per finding (file, line and rule id), not per scan.
 async fn code_scan(
-    config_path: &Path,
+    config: &EngagementConfig,
     target: Option<&Path>,
     rules: &str,
 ) -> Result<(), HarnessError> {
-    let config = EngagementConfig::load(config_path)?;
     let target = match target {
         Some(path) => path.to_path_buf(),
         None => config
@@ -1555,8 +1616,7 @@ async fn code_scan(
     Ok(())
 }
 
-async fn ingest(config_path: &Path, files: &[PathBuf]) -> Result<(), HarnessError> {
-    let config = EngagementConfig::load(config_path)?;
+async fn ingest(config: &EngagementConfig, files: &[PathBuf]) -> Result<(), HarnessError> {
     let scope = Scope::new(config.scope.targets.clone()).with_exclude(config.scope.exclude.clone());
     let ledger = Ledger::open(&config.ledger.path).await?;
     let mut total = 0usize;
@@ -1607,11 +1667,6 @@ async fn ingest(config_path: &Path, files: &[PathBuf]) -> Result<(), HarnessErro
 /// Second pass over confirmed rows: propose steps that were not reachable
 /// before, link them with a shared `chain_id`, and queue them for replay. Each
 /// step still has to survive its own verifier when `verify` runs.
-async fn chain_pass(config_path: &Path) -> Result<(), HarnessError> {
-    let config = EngagementConfig::load(config_path)?;
-    chain_pass_config(&config).await
-}
-
 async fn replay(state: &Path) -> Result<(), HarnessError> {
     let ledger = Ledger::open(state.join("ledger.sqlite")).await?;
     let traces = ledger.llm_traces().await?;
@@ -1891,7 +1946,7 @@ fn build_registry(config: &EngagementConfig) -> Result<ToolRegistry, HarnessErro
 }
 
 fn build_secondary_provider(
-    config_path: &Path,
+    config: &EngagementConfig,
     provider: Option<&str>,
     model: Option<&str>,
     api_base: Option<&str>,
@@ -1900,7 +1955,7 @@ fn build_secondary_provider(
     if provider.is_none() && model.is_none() && api_base.is_none() && api_key_env.is_none() {
         return Ok(None);
     }
-    let mut config = EngagementConfig::load(config_path)?;
+    let mut config = config.clone();
     if let Some(provider) = provider {
         config.planner.provider = match provider.trim().to_ascii_lowercase().as_str() {
             "anthropic" => ProviderKind::Anthropic,

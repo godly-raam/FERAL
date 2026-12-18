@@ -44,6 +44,7 @@ cfb-mode = "0.8"
 axum = "0.8"
 time = { version = "0.3", features = ["serde", "formatting", "parsing"] }
 clap = { version = "4", features = ["derive"] }
+clap_complete = "4"
 dotenvy = "0.15"
 proptest = "1"
 regex = "1"

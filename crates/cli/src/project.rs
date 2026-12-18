@@ -161,9 +161,14 @@ pub fn resolve(
         }
         None => None,
     };
-    let config = explicit_config
-        .or_else(|| active.map(|entry| entry.config_path.clone()))
-        .unwrap_or_else(|| PathBuf::from("configs/engagement.example.toml"));
+    let config = match explicit_config.or_else(|| active.map(|entry| entry.config_path.clone())) {
+        Some(path) => path,
+        None => {
+            return Err(HarnessError::Config(
+                "no config selected: pass --config <path> or run `feral use <project>`".to_string(),
+            ))
+        }
+    };
     let state = explicit_state.or_else(|| active.map(|entry| entry.state_dir.clone()));
     let workflow = match active {
         Some(entry) => Workflow::parse(&entry.default_workflow)?,
@@ -174,6 +179,25 @@ pub fn resolve(
         state,
         workflow,
     })
+}
+
+pub fn resolve_state(explicit_state: Option<PathBuf>) -> Result<PathBuf, HarnessError> {
+    if let Some(state) = explicit_state {
+        return Ok(state);
+    }
+    let registry = load_registry()?;
+    let name = registry.active.ok_or_else(|| {
+        HarnessError::Config(
+            "no state selected: pass --state <path> or run `feral use <project>`".to_string(),
+        )
+    })?;
+    let entry = registry.projects.get(&name).ok_or_else(|| {
+        HarnessError::Config(format!(
+            "active project '{name}' is missing from {}",
+            registry_path().display()
+        ))
+    })?;
+    Ok(entry.state_dir.clone())
 }
 
 pub fn apply_state(config: &mut harness_core::config::EngagementConfig, state: Option<&Path>) {
