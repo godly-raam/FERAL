@@ -1,5 +1,6 @@
 use async_trait::async_trait;
 
+use harness_core::scope::Scope;
 use harness_core::tool::VulnClass;
 
 use crate::auth::{AuthContext, RequestTemplate, Role};
@@ -7,20 +8,27 @@ use crate::diff::{diff_json, identity_hits};
 use crate::engine::{Candidate, TargetContext, Verifier};
 use crate::error::VerifyError;
 use crate::http::{self, Probe};
-use crate::proof::{redact_emails, ProofArtifact, ProofKind, Verdict};
+use crate::proof::{redact_emails, reject_tarpit, ProofArtifact, ProofKind, Verdict};
 
 const MAX_SUMMARY: usize = 6;
 
 #[derive(Debug, Default)]
 pub struct AuthBypassVerifier {
     client: reqwest::Client,
+    scope: Option<Scope>,
 }
 
 impl AuthBypassVerifier {
     pub fn new() -> Self {
         Self {
             client: http::client(),
+            scope: None,
         }
+    }
+
+    pub fn with_scope(mut self, scope: Scope) -> Self {
+        self.scope = Some(scope);
+        self
     }
 
     async fn probe(
@@ -82,8 +90,22 @@ impl Verifier for AuthBypassVerifier {
         let graphql = crate::graphql::is_graphql(&template);
 
         let auth = target.auth();
-        let anon = self.probe(auth, base, &template, &Role::anon()).await?;
+        let anon = match self.probe(auth, base, &template, &Role::anon()).await {
+            Ok(probe) => probe,
+            Err(err) => return reject_tarpit(err).map(Some),
+        };
         if crate::graphql::success(&anon, graphql) {
+            if let Some(warning) = crate::decoy::canary_warning(
+                &self.client,
+                auth,
+                self.scope.as_ref(),
+                base,
+                crate::graphql::payload(&anon, graphql),
+            )
+            .await
+            {
+                return Ok(Some(Verdict::likely(warning)));
+            }
             return Ok(Some(Verdict::rejected(format!(
                 "no authentication boundary: {} {} answered HTTP {} without a session",
                 template.method, template.path, anon.status
@@ -105,10 +127,17 @@ impl Verifier for AuthBypassVerifier {
                     || attack_template.path != template.path
                     || attack_template.body != own_template.body
                 {
-                    let attack = self
+                    let attack = match self
                         .probe(auth, base, &attack_template, &accounts.low)
-                        .await?;
-                    let owner = self.probe(auth, base, &attack_template, other).await?;
+                        .await
+                    {
+                        Ok(probe) => probe,
+                        Err(err) => return reject_tarpit(err).map(Some),
+                    };
+                    let owner = match self.probe(auth, base, &attack_template, other).await {
+                        Ok(probe) => probe,
+                        Err(err) => return reject_tarpit(err).map(Some),
+                    };
                     if crate::graphql::success(&attack, graphql)
                         && crate::graphql::success(&owner, graphql)
                         && !identity_hits(
@@ -137,7 +166,18 @@ the owner {} receives HTTP {}; anonymous request -> HTTP {}; structural diff: {}
                         let curl = attack_template
                             .with_role_headers(&accounts.low)
                             .to_curl(base);
-                        let proof = ProofArtifact::new(
+                        if let Some(warning) = crate::decoy::canary_warning(
+                            &self.client,
+                            auth,
+                            self.scope.as_ref(),
+                            base,
+                            crate::graphql::payload(&attack, graphql),
+                        )
+                        .await
+                        {
+                            return Ok(Some(Verdict::likely(warning)));
+                        }
+                        let mut proof = ProofArtifact::new(
                             ProofKind::AuthBypass,
                             redact_emails(&eval),
                             vec![
@@ -166,13 +206,21 @@ the owner {} receives HTTP {}; anonymous request -> HTTP {}; structural diff: {}
                             ],
                         )?
                         .with_curl(curl);
+                        if let Some(warning) = crate::decoy::static_credential_warning(
+                            crate::graphql::payload(&attack, graphql),
+                        ) {
+                            proof = proof.with_warning(warning);
+                        }
                         return Ok(Some(Verdict::Confirmed(proof)));
                     }
                 }
             }
         }
 
-        let user = self.probe(auth, base, &template, &accounts.low).await?;
+        let user = match self.probe(auth, base, &template, &accounts.low).await {
+            Ok(probe) => probe,
+            Err(err) => return reject_tarpit(err).map(Some),
+        };
         if !crate::graphql::success(&user, graphql) {
             return Ok(Some(Verdict::rejected(format!(
                 "correctly protected: {} {} returned HTTP {} to {} after HTTP {} anonymously",
@@ -215,8 +263,19 @@ the owner {} receives HTTP {}; anonymous request -> HTTP {}; structural diff: {}
 the same request without a session returned HTTP {}",
             template.method, template.path, user.status, accounts.low.name, anon.status
         );
+        if let Some(warning) = crate::decoy::canary_warning(
+            &self.client,
+            auth,
+            self.scope.as_ref(),
+            base,
+            user_payload,
+        )
+        .await
+        {
+            return Ok(Some(Verdict::likely(warning)));
+        }
         let curl = template.with_role_headers(&accounts.low).to_curl(base);
-        let proof = ProofArtifact::new(
+        let mut proof = ProofArtifact::new(
             ProofKind::AuthBypass,
             redact_emails(&eval),
             vec![
@@ -241,6 +300,9 @@ the same request without a session returned HTTP {}",
             ],
         )?
         .with_curl(curl);
+        if let Some(warning) = crate::decoy::static_credential_warning(user_payload) {
+            proof = proof.with_warning(warning);
+        }
         Ok(Some(Verdict::Confirmed(proof)))
     }
 }

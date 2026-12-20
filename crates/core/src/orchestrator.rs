@@ -1377,6 +1377,74 @@ async fn run_hypothesis(
             hypothesis.route
         )
     };
+    let setup_violation = hypothesis.setup.as_ref().and_then(|setup| {
+        let setup_url =
+            if setup.location.starts_with("http://") || setup.location.starts_with("https://") {
+                setup.location.clone()
+            } else {
+                format!(
+                    "{}{}",
+                    hypothesis.target.trim_end_matches('/'),
+                    setup.location
+                )
+            };
+        let body = setup
+            .body
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok());
+        env.scope
+            .check_side_effects(&setup.method, &setup_url, body.as_ref())
+            .err()
+    });
+    let side_effect_violation = setup_violation.or_else(|| {
+        env.scope
+            .check_side_effects(&hypothesis.method, &location, None)
+            .err()
+    });
+    if let Some(err) = side_effect_violation {
+        let reason = err.to_string();
+        let entry = LedgerEntry::new(
+            location.clone(),
+            hypothesis.class,
+            hypothesis.technique.clone(),
+            agent_id.clone(),
+            AttemptResult::Rejected,
+            0,
+        );
+        if let Err(err) = ledger.record(&entry).await {
+            tracing::warn!(%err, "failed to record side-effect rejection");
+            return TaskOutcome::Error { invoked: false };
+        }
+        let proof = ProofRecord::new(
+            entry.id,
+            AttemptResult::Rejected,
+            None,
+            reason.clone(),
+            vec![
+                "Side-effect policy gate blocked the request before it left the process"
+                    .to_string(),
+            ],
+        );
+        let _ = ledger.record_proof(&proof).await;
+        let _ = ledger.set_result(entry.id, AttemptResult::Rejected).await;
+        let _ = ledger
+            .set_hypothesis_status(&hypothesis.dedupe_key(), "rejected")
+            .await;
+        tracing::warn!(
+            target = %hypothesis.target,
+            method = %hypothesis.method,
+            reason = %reason,
+            "refusing to run: side-effect policy"
+        );
+        return TaskOutcome::Attempted {
+            pending: 0,
+            confirmed: 0,
+            likely: 0,
+            rejected: 1,
+            inconclusive: 0,
+            cost_tokens: 0,
+        };
+    }
     let mut task = ToolTask::new(
         hypothesis.target.clone(),
         hypothesis.class,

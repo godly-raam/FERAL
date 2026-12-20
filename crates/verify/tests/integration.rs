@@ -4,6 +4,8 @@ mod cmd_lab_code_exec;
 mod juice_shop_auth_bypass;
 #[path = "suites/juice_shop_idor.rs"]
 mod juice_shop_idor;
+#[path = "suites/operational_policy.rs"]
+mod operational_policy;
 #[path = "suites/semgrep_code_vuln.rs"]
 mod semgrep_code_vuln;
 #[path = "suites/ssrf_lab_callback.rs"]

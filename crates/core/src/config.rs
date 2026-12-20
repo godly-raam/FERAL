@@ -32,7 +32,55 @@ pub struct EngagementConfig {
     pub mcp: McpConfig,
     #[serde(default)]
     pub system_clearance: SystemClearanceConfig,
+    #[serde(default)]
+    pub side_effects: SideEffectsConfig,
+    #[serde(default)]
+    pub pacing: PacingConfig,
     pub ledger: LedgerConfig,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SideEffectMode {
+    #[default]
+    Block,
+    Allow,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(deny_unknown_fields, default)]
+pub struct SideEffectsConfig {
+    pub mode: SideEffectMode,
+    pub allow_patterns: Vec<String>,
+    pub allow_single_recipient: bool,
+}
+
+impl SideEffectsConfig {
+    pub fn policy(&self) -> scope::SideEffectPolicy {
+        scope::SideEffectPolicy {
+            mode: match self.mode {
+                SideEffectMode::Block => scope::SideEffectMode::Block,
+                SideEffectMode::Allow => scope::SideEffectMode::Allow,
+            },
+            allow_patterns: self.allow_patterns.clone(),
+            allow_single_recipient: self.allow_single_recipient,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(deny_unknown_fields, default)]
+pub struct PacingConfig {
+    pub max_rps: Option<f64>,
+    pub max_concurrent_per_host: Option<usize>,
+    pub max_consecutive_auth_failures: Option<u32>,
+    pub max_campaign_requests: Option<u64>,
+}
+
+impl PacingConfig {
+    pub fn rate_per_second(&self, fallback: Option<f64>) -> Option<f64> {
+        self.max_rps.filter(|rate| *rate > 0.0).or(fallback)
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -696,6 +744,35 @@ impl EngagementConfig {
                         custom.name, custom.default_class
                     ))
                 })?;
+        }
+        if let Some(rate) = self.pacing.max_rps {
+            if !rate.is_finite() || rate <= 0.0 {
+                return Err(HarnessError::Config(
+                    "pacing.max_rps must be greater than 0".to_string(),
+                ));
+            }
+        }
+        if self.pacing.max_concurrent_per_host == Some(0) {
+            return Err(HarnessError::Config(
+                "pacing.max_concurrent_per_host must be at least 1".to_string(),
+            ));
+        }
+        if self.pacing.max_consecutive_auth_failures == Some(0) {
+            return Err(HarnessError::Config(
+                "pacing.max_consecutive_auth_failures must be at least 1".to_string(),
+            ));
+        }
+        if self.pacing.max_campaign_requests == Some(0) {
+            return Err(HarnessError::Config(
+                "pacing.max_campaign_requests must be at least 1".to_string(),
+            ));
+        }
+        for (index, pattern) in self.side_effects.allow_patterns.iter().enumerate() {
+            if pattern.trim().is_empty() {
+                return Err(HarnessError::Config(format!(
+                    "side_effects.allow_patterns[{index}] is empty"
+                )));
+            }
         }
         if self.ledger.path.as_os_str().is_empty() {
             return Err(HarnessError::Config("ledger.path is empty".to_string()));

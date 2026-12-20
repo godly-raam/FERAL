@@ -16,12 +16,25 @@ pub enum VerifyError {
 
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
+
+    #[error("tarpit_or_timeout: {0}")]
+    Tarpit(String),
+}
+
+impl VerifyError {
+    pub fn tarpit_reason(&self) -> Option<&str> {
+        match self {
+            VerifyError::Tarpit(reason) => Some(reason.as_str()),
+            _ => None,
+        }
+    }
 }
 
 impl From<harness_auth::AuthError> for VerifyError {
     fn from(err: harness_auth::AuthError) -> Self {
         match err {
             harness_auth::AuthError::Response(message) => VerifyError::Response(message),
+            harness_auth::AuthError::Tarpit(message) => VerifyError::Tarpit(message),
         }
     }
 }

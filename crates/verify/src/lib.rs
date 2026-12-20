@@ -7,6 +7,7 @@ pub mod callback;
 pub mod chain;
 pub mod code_exec;
 pub mod code_vuln;
+pub mod decoy;
 pub mod diff;
 pub mod engine;
 pub mod error;

@@ -236,5 +236,23 @@ level = "none"
 # working_dir = "/tmp/feral-device-work"
 max_runtime_secs = 60
 
+[side_effects]
+# Non-safe HTTP methods are checked against sensitive action terms such as
+# broadcast, notify, email, invite, webhook, charge, billing, refund, bulk and
+# batch. mode = "block" refuses them before a request leaves the process.
+mode = "block"
+# Explicitly allow only the authorized paths when an engagement permits them.
+# allow_patterns = ["/api/notifications/broadcast"]
+# Allow single-recipient email/SMS/notification sends that have no bulk marker.
+# allow_single_recipient = false
+
+[pacing]
+# Rust-side request pacing below the planner. Unset fields keep the existing
+# per-host rate limit and no extra cap.
+# max_rps = 3.0
+# max_concurrent_per_host = 2
+# max_consecutive_auth_failures = 5
+# max_campaign_requests = 500
+
 [ledger]
 path = "state/juice-shop-local.db"

@@ -15,6 +15,7 @@ use async_trait::async_trait;
 use serde_json::Value;
 
 use harness_auth::{AuthContext, RequestTemplate};
+use harness_core::config::PacingConfig;
 use harness_core::scope::HostRateLimiter;
 use harness_core::tool::{
     Finding, SecurityTool, ToolCapabilities, ToolError, ToolMode, ToolOutput, ToolTask, VulnClass,
@@ -149,6 +150,16 @@ impl HttpTool {
 
     pub fn with_rate_limit(mut self, per_second: Option<f64>) -> Self {
         self.limiter = Some(Arc::new(HostRateLimiter::new(per_second)));
+        self
+    }
+
+    pub fn with_pacing(mut self, pacing: &PacingConfig, fallback_rps: Option<f64>) -> Self {
+        let rate = pacing.rate_per_second(fallback_rps);
+        self.limiter = Some(Arc::new(HostRateLimiter::new(rate).with_pacing_limits(
+            pacing.max_concurrent_per_host,
+            pacing.max_consecutive_auth_failures,
+            pacing.max_campaign_requests,
+        )));
         self
     }
 
@@ -304,11 +315,15 @@ impl SecurityTool for HttpTool {
     }
 
     async fn invoke(&self, task: ToolTask) -> Result<ToolOutput, ToolError> {
-        if let Some(limiter) = &self.limiter {
-            limiter
-                .acquire(&Self::url_of(&task.target, &task.params))
-                .await;
-        }
+        let _permit = match &self.limiter {
+            Some(limiter) => Some(
+                limiter
+                    .acquire_permit(&Self::url_of(&task.target, &task.params))
+                    .await
+                    .map_err(ToolError::Execution)?,
+            ),
+            None => None,
+        };
         let (status, location, body) = self.exchange(&task).await?;
         let snippet: String = body.chars().take(MAX_BODY).collect();
         let route = task

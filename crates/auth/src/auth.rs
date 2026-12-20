@@ -7,8 +7,8 @@ use serde_json::Value;
 use tokio::sync::RwLock;
 use uuid::Uuid;
 
-use harness_core::config::{AuthConfig, RoleConfig};
-use harness_core::scope::{guard_in, HostRateLimiter, Scope};
+use harness_core::config::{AuthConfig, PacingConfig, RoleConfig};
+use harness_core::scope::{guard_in, HostRateLimiter, Scope, SideEffectPolicy};
 
 use crate::error::AuthError;
 use crate::http::{self, Probe};
@@ -375,6 +375,7 @@ pub struct AuthContext {
     pub config: AuthConfig,
     sessions: Arc<RwLock<BTreeMap<String, SessionEntry>>>,
     rate: Option<Arc<HostRateLimiter>>,
+    side_effects: SideEffectPolicy,
     regexes: BTreeMap<String, RoleRegex>,
 }
 
@@ -386,6 +387,7 @@ impl Default for AuthContext {
             config: AuthConfig::default(),
             sessions: Arc::new(RwLock::new(BTreeMap::new())),
             rate: None,
+            side_effects: SideEffectPolicy::default(),
             regexes: BTreeMap::new(),
         }
     }
@@ -431,12 +433,28 @@ impl AuthContext {
             config: config.clone(),
             sessions: Arc::new(RwLock::new(sessions)),
             rate: None,
+            side_effects: SideEffectPolicy::default(),
             regexes,
         })
     }
 
     pub fn with_rate_limit(mut self, per_second: Option<f64>) -> Self {
         self.rate = Some(Arc::new(HostRateLimiter::new(per_second)));
+        self
+    }
+
+    pub fn with_pacing(mut self, pacing: &PacingConfig, fallback_rps: Option<f64>) -> Self {
+        let rate = pacing.rate_per_second(fallback_rps);
+        self.rate = Some(Arc::new(HostRateLimiter::new(rate).with_pacing_limits(
+            pacing.max_concurrent_per_host,
+            pacing.max_consecutive_auth_failures,
+            pacing.max_campaign_requests,
+        )));
+        self
+    }
+
+    pub fn with_side_effects(mut self, side_effects: SideEffectPolicy) -> Self {
+        self.side_effects = side_effects;
         self
     }
 
@@ -533,12 +551,27 @@ impl AuthContext {
             config: self.config.clone(),
             sessions: Arc::new(RwLock::new(BTreeMap::new())),
             rate: self.rate.clone(),
+            side_effects: self.side_effects.clone(),
             regexes: self.regexes.clone(),
         };
 
         let mut sessions = BTreeMap::new();
         for role in &self.config.roles {
-            let role = login_role(client, base, role, self.rate.as_deref()).await?;
+            let role_key = format!("{base}|{}", role.name);
+            let role = match login_role(client, base, role, self.rate.as_deref(), &role_key).await {
+                Ok(role) => {
+                    if let Some(rate) = &self.rate {
+                        rate.record_circuit_success(&role_key);
+                    }
+                    role
+                }
+                Err(err) => {
+                    if let Some(rate) = &self.rate {
+                        rate.record_failure(&role_key);
+                    }
+                    return Err(err);
+                }
+            };
             sessions.insert(
                 role.name.clone(),
                 SessionEntry {
@@ -601,6 +634,25 @@ impl AuthContext {
             .await
     }
 
+    fn request_url(base_url: &str, template: &RequestTemplate) -> String {
+        if template.path.starts_with("http://") || template.path.starts_with("https://") {
+            template.path.clone()
+        } else {
+            format!("{}{}", base_url.trim_end_matches('/'), template.path)
+        }
+    }
+
+    fn check_side_effects(
+        &self,
+        base_url: &str,
+        template: &RequestTemplate,
+    ) -> Result<(), AuthError> {
+        let url = Self::request_url(base_url, template);
+        self.side_effects
+            .check(&template.method, &url, template.body.as_ref())
+            .map_err(AuthError::Response)
+    }
+
     pub async fn send(
         &self,
         client: &reqwest::Client,
@@ -609,30 +661,46 @@ impl AuthContext {
         role: &Role,
         timeout: Duration,
     ) -> Result<Probe, AuthError> {
+        self.check_side_effects(base_url, template)?;
         let mut session = match self.live_role(&role.name).await {
             Some(live) => live,
             None => role.clone(),
         };
         let mut generation = self.generation(&session.name).await;
         let mut refreshed = false;
+        let role_key = format!("{base_url}|{}", session.name);
 
         loop {
+            if let Some(rate) = &self.rate {
+                rate.circuit_allows(&role_key)
+                    .map_err(AuthError::Response)?;
+            }
             let prepared = self
                 .prepare_csrf(client, base_url, template, &session)
                 .await?;
-            if let Some(rate) = &self.rate {
-                rate.acquire(base_url).await;
-            }
+            let _permit = match &self.rate {
+                Some(rate) => Some(
+                    rate.acquire_permit(base_url)
+                        .await
+                        .map_err(AuthError::Response)?,
+                ),
+                None => None,
+            };
             let probe = http::send(client, base_url, &prepared, &session, timeout).await?;
+            let expired = self.is_expired(&probe, &session.name);
             if let Some(rate) = &self.rate {
                 if probe.is_throttled() {
                     rate.record_throttle(base_url, probe.retry_after());
-                } else {
+                    rate.record_failure(&role_key);
+                } else if probe.status == 423 {
+                    rate.record_failure(&role_key);
+                } else if !expired {
                     rate.record_success(base_url);
+                    rate.record_circuit_success(&role_key);
                 }
             }
 
-            if refreshed || !self.is_expired(&probe, &session.name) {
+            if refreshed || !expired {
                 return Ok(probe);
             }
             let Some(config) = self.role_config(&session.name) else {
@@ -642,7 +710,15 @@ impl AuthContext {
                 return Ok(probe);
             }
 
-            self.refresh(client, base_url, config, generation).await?;
+            if let Err(err) = self.refresh(client, base_url, config, generation).await {
+                if let Some(rate) = &self.rate {
+                    rate.record_failure(&role_key);
+                }
+                return Err(err);
+            }
+            if let Some(rate) = &self.rate {
+                rate.record_circuit_success(&role_key);
+            }
             refreshed = true;
             generation = self.generation(&session.name).await;
             session = self.live_role(&session.name).await.unwrap_or(session);
@@ -658,14 +734,20 @@ impl AuthContext {
         fields: &BTreeMap<String, String>,
         timeout: Duration,
     ) -> Result<Probe, AuthError> {
+        self.check_side_effects(base_url, template)?;
         let mut session = match self.live_role(&role.name).await {
             Some(live) => live,
             None => role.clone(),
         };
         let mut generation = self.generation(&session.name).await;
         let mut refreshed = false;
+        let role_key = format!("{base_url}|{}", session.name);
 
         loop {
+            if let Some(rate) = &self.rate {
+                rate.circuit_allows(&role_key)
+                    .map_err(AuthError::Response)?;
+            }
             let prepared = self
                 .prepare_csrf(client, base_url, template, &session)
                 .await?;
@@ -678,21 +760,31 @@ impl AuthContext {
                     });
                 }
             }
-            if let Some(rate) = &self.rate {
-                rate.acquire(base_url).await;
-            }
+            let _permit = match &self.rate {
+                Some(rate) => Some(
+                    rate.acquire_permit(base_url)
+                        .await
+                        .map_err(AuthError::Response)?,
+                ),
+                None => None,
+            };
             let probe =
                 http::send_multipart(client, base_url, &prepared, &session, &merged, timeout)
                     .await?;
+            let expired = self.is_expired(&probe, &session.name);
             if let Some(rate) = &self.rate {
                 if probe.is_throttled() {
                     rate.record_throttle(base_url, probe.retry_after());
-                } else {
+                    rate.record_failure(&role_key);
+                } else if probe.status == 423 {
+                    rate.record_failure(&role_key);
+                } else if !expired {
                     rate.record_success(base_url);
+                    rate.record_circuit_success(&role_key);
                 }
             }
 
-            if refreshed || !self.is_expired(&probe, &session.name) {
+            if refreshed || !expired {
                 return Ok(probe);
             }
             let Some(config) = self.role_config(&session.name) else {
@@ -702,7 +794,15 @@ impl AuthContext {
                 return Ok(probe);
             }
 
-            self.refresh(client, base_url, config, generation).await?;
+            if let Err(err) = self.refresh(client, base_url, config, generation).await {
+                if let Some(rate) = &self.rate {
+                    rate.record_failure(&role_key);
+                }
+                return Err(err);
+            }
+            if let Some(rate) = &self.rate {
+                rate.record_circuit_success(&role_key);
+            }
             refreshed = true;
             generation = self.generation(&session.name).await;
             session = self.live_role(&session.name).await.unwrap_or(session);
@@ -794,13 +894,9 @@ impl AuthContext {
                 return Ok(());
             }
         }
-        let role = login_role(
-            client,
-            base_url.trim_end_matches('/'),
-            config,
-            self.rate.as_deref(),
-        )
-        .await?;
+        let base = base_url.trim_end_matches('/');
+        let role_key = format!("{base}|{}", config.name);
+        let role = login_role(client, base, config, self.rate.as_deref(), &role_key).await?;
         sessions.insert(
             config.name.clone(),
             SessionEntry {
@@ -871,6 +967,7 @@ async fn login_role(
     base: &str,
     config: &RoleConfig,
     rate: Option<&HostRateLimiter>,
+    role_key: &str,
 ) -> Result<Role, AuthError> {
     let nonce = Uuid::new_v4().simple().to_string();
     let mut values: BTreeMap<String, String> = BTreeMap::new();
@@ -903,38 +1000,50 @@ async fn login_role(
         }
         .render(&values);
 
-        let url = if template.path.starts_with("http") {
-            template.path.clone()
-        } else {
-            format!("{base}{}", template.path)
-        };
-        let method = reqwest::Method::from_bytes(template.method.as_bytes()).map_err(|_| {
+        let _ = reqwest::Method::from_bytes(template.method.as_bytes()).map_err(|_| {
             AuthError::Response(format!("unsupported login method '{}'", template.method))
         })?;
-        let mut request = client.request(method, &url).timeout(REQUEST_TIMEOUT);
-        for (name, value) in &template.headers {
-            request = request.header(name, value);
-        }
-        if let Some(body) = &template.body {
-            request = http::attach_body(request, &[&template.headers], body);
-        }
         if let Some(rate) = rate {
-            rate.acquire(base).await;
+            rate.circuit_allows(role_key).map_err(AuthError::Response)?;
         }
-        let response = request
-            .send()
+        let _permit = match rate {
+            Some(rate) => Some(
+                rate.acquire_permit(base)
+                    .await
+                    .map_err(AuthError::Response)?,
+            ),
+            None => None,
+        };
+        let probe = http::send(client, base, &template, &Role::anon(), REQUEST_TIMEOUT)
             .await
-            .map_err(|err| AuthError::Response(format!("login request failed: {err}")))?;
-        let status = response.status();
-        let headers = response.headers().clone();
-        let body: Value = response.json().await.unwrap_or(Value::Null);
-        if !status.is_success() || status.is_redirection() {
+            .map_err(|err| match err {
+                AuthError::Tarpit(reason) => AuthError::Tarpit(format!(
+                    "login step {} {}: {reason}",
+                    template.method, template.path
+                )),
+                AuthError::Response(message) => {
+                    AuthError::Response(format!("login request failed: {message}"))
+                }
+            })?;
+        let status = probe.status;
+        let headers = probe.headers.clone();
+        let body = probe.body.clone();
+        if matches!(status, 429 | 503) {
+            if let Some(rate) = rate {
+                let retry_after = headers
+                    .get("retry-after")
+                    .and_then(|value| value.trim().parse::<u64>().ok())
+                    .map(Duration::from_secs);
+                rate.record_throttle(base, retry_after);
+            }
+        }
+        if !(200..300).contains(&status) {
             return Err(AuthError::Response(format!(
                 "login step {} {} for role '{}' returned HTTP {}: {}",
                 template.method,
                 template.path,
                 config.name,
-                status.as_u16(),
+                status,
                 snippet(&body)
             )));
         }
@@ -952,9 +1061,8 @@ async fn login_role(
         let value = match &capture.header {
             Some(header) => last_headers
                 .as_ref()
-                .and_then(|headers| headers.get(header))
-                .and_then(|value| value.to_str().ok())
-                .map(str::to_string),
+                .and_then(|headers| headers.get(&header.to_ascii_lowercase()))
+                .cloned(),
             None => last_body.pointer(&capture.pointer).map(scalar),
         };
         if let Some(value) = value {

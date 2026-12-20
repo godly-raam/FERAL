@@ -289,14 +289,19 @@ impl MatrixSweep {
         template: &RequestTemplate,
         role: &str,
         rate: &HostRateLimiter,
-    ) -> Option<Probe> {
+    ) -> Result<Option<Probe>, String> {
         if role != ANON && auth.role(role).is_none() {
-            return None;
+            return Ok(None);
         }
         rate.acquire(base).await;
-        auth.send_named(&self.client, base, template, role, REQUEST_TIMEOUT)
+        match auth
+            .send_named(&self.client, base, template, role, REQUEST_TIMEOUT)
             .await
-            .ok()
+        {
+            Ok(probe) => Ok(Some(probe)),
+            Err(harness_auth::AuthError::Tarpit(reason)) => Err(reason),
+            Err(_) => Ok(None),
+        }
     }
 
     async fn evaluate(
@@ -321,22 +326,90 @@ impl MatrixSweep {
         }
 
         let a = auth.role("user_a")?.clone();
-        let a_probe = self.named(auth, base, template, "user_a", rate).await?;
+        let a_probe = match self.named(auth, base, template, "user_a", rate).await {
+            Ok(Some(probe)) => probe,
+            Ok(None) => return None,
+            Err(reason) => {
+                return Some(tarpit_finding(
+                    &url,
+                    VulnClass::AuthBypass,
+                    template,
+                    base,
+                    &path,
+                    &method,
+                    &reason,
+                ))
+            }
+        };
         let a_shape = shape(&a_probe.body);
         let a_ok = a_probe.is_success() && !a_shape.is_empty();
 
-        let anon = self.named(auth, base, template, ANON, rate).await;
+        let anon = match self.named(auth, base, template, ANON, rate).await {
+            Ok(probe) => probe,
+            Err(reason) => {
+                return Some(tarpit_finding(
+                    &url,
+                    VulnClass::AuthBypass,
+                    template,
+                    base,
+                    &path,
+                    &method,
+                    &reason,
+                ))
+            }
+        };
         let expired = match auth.expired_role() {
             Some(role) => {
                 rate.acquire(base).await;
-                auth.send(&self.client, base, template, &role, REQUEST_TIMEOUT)
+                match auth
+                    .send(&self.client, base, template, &role, REQUEST_TIMEOUT)
                     .await
-                    .ok()
+                {
+                    Ok(probe) => Some(probe),
+                    Err(harness_auth::AuthError::Tarpit(reason)) => {
+                        return Some(tarpit_finding(
+                            &url,
+                            VulnClass::AuthBypass,
+                            template,
+                            base,
+                            &path,
+                            &method,
+                            &reason,
+                        ))
+                    }
+                    Err(_) => None,
+                }
             }
             None => None,
         };
-        let b = self.named(auth, base, template, "user_b", rate).await;
-        let admin = self.named(auth, base, template, "admin", rate).await;
+        let b = match self.named(auth, base, template, "user_b", rate).await {
+            Ok(probe) => probe,
+            Err(reason) => {
+                return Some(tarpit_finding(
+                    &url,
+                    VulnClass::Idor,
+                    template,
+                    base,
+                    &path,
+                    &method,
+                    &reason,
+                ))
+            }
+        };
+        let admin = match self.named(auth, base, template, "admin", rate).await {
+            Ok(probe) => probe,
+            Err(reason) => {
+                return Some(tarpit_finding(
+                    &url,
+                    VulnClass::AuthBypass,
+                    template,
+                    base,
+                    &path,
+                    &method,
+                    &reason,
+                ))
+            }
+        };
 
         let mut steps = Vec::new();
         let a_identities: BTreeSet<String> = a.identity_values().into_iter().collect();
@@ -362,6 +435,27 @@ impl MatrixSweep {
                     continue;
                 };
                 if probe.is_success() && shape(&probe.body) == a_shape {
+                    if let Some(warning) = crate::decoy::canary_warning(
+                        &self.client,
+                        auth,
+                        Some(scope),
+                        base,
+                        &probe.body,
+                    )
+                    .await
+                    {
+                        return Some(SweepFinding {
+                            endpoint: url.clone(),
+                            class: VulnClass::AuthBypass,
+                            verdict: AttemptResult::Likely,
+                            kind: None,
+                            evidence: warning,
+                            steps,
+                            curl: curl.clone(),
+                            tokens: 0,
+                            response_summary: Some(Self::probe_summary(probe)),
+                        });
+                    }
                     let ambiguous = assess_response(&probe.body).ambiguous;
                     let sensitivity = if label == "anon" {
                         self.resolve_sensitivity(probe, None).await
@@ -422,6 +516,27 @@ impl MatrixSweep {
                     Vec::new()
                 };
                 if !hits.is_empty() && !a_identities.is_empty() && a_identities != b_identities {
+                    if let Some(warning) = crate::decoy::canary_warning(
+                        &self.client,
+                        auth,
+                        Some(scope),
+                        base,
+                        &probe.body,
+                    )
+                    .await
+                    {
+                        return Some(SweepFinding {
+                            endpoint: url.clone(),
+                            class: VulnClass::Idor,
+                            verdict: AttemptResult::Likely,
+                            kind: None,
+                            evidence: warning,
+                            steps,
+                            curl: curl.clone(),
+                            tokens: 0,
+                            response_summary: Some(Self::probe_summary(probe)),
+                        });
+                    }
                     return Some(SweepFinding {
                         endpoint: url.clone(),
                         class: VulnClass::Idor,
@@ -505,6 +620,28 @@ impl MatrixSweep {
     }
 }
 
+fn tarpit_finding(
+    url: &str,
+    class: VulnClass,
+    template: &RequestTemplate,
+    base: &str,
+    path: &str,
+    method: &str,
+    reason: &str,
+) -> SweepFinding {
+    SweepFinding {
+        endpoint: url.to_string(),
+        class,
+        verdict: AttemptResult::Rejected,
+        kind: None,
+        evidence: format!("tarpit_or_timeout: {reason}"),
+        steps: vec![format!("{method} {path} -> tarpit_or_timeout")],
+        curl: Some(template.to_curl(base)),
+        tokens: 0,
+        response_summary: None,
+    }
+}
+
 fn sensitivity_label(score: SensitivityScore) -> &'static str {
     match score {
         SensitivityScore::PublicCatalog => "public_catalog",
@@ -532,8 +669,26 @@ impl SurfaceSweeper for MatrixSweep {
         bases.dedup();
         let mut findings = Vec::new();
         for base in bases {
-            let Ok(auth) = self.auth.authenticate(&self.client, base).await else {
-                continue;
+            let auth = match self.auth.authenticate(&self.client, base).await {
+                Ok(auth) => auth,
+                Err(err) => {
+                    if let Some(reason) = err.tarpit_reason() {
+                        findings.push(SweepFinding {
+                            endpoint: base.to_string(),
+                            class: VulnClass::AuthBypass,
+                            verdict: AttemptResult::Rejected,
+                            kind: None,
+                            evidence: format!("tarpit_or_timeout: authentication {reason}"),
+                            steps: vec![format!(
+                                "Authenticate roles against {base} -> tarpit_or_timeout"
+                            )],
+                            curl: None,
+                            tokens: 0,
+                            response_summary: None,
+                        });
+                    }
+                    continue;
+                }
             };
             for endpoint in endpoints.iter().filter(|endpoint| endpoint.target == base) {
                 let method = endpoint.method.to_ascii_uppercase();

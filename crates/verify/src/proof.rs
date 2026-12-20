@@ -31,6 +31,7 @@ pub struct ProofArtifact {
     pub evidence: String,
     pub reproducible_steps: Vec<String>,
     pub curl: Option<String>,
+    pub warnings: Vec<String>,
 }
 
 impl ProofArtifact {
@@ -58,11 +59,20 @@ impl ProofArtifact {
             evidence: truncate(&evidence, MAX_EVIDENCE),
             reproducible_steps,
             curl: None,
+            warnings: Vec::new(),
         })
     }
 
     pub fn with_curl(mut self, curl: impl Into<String>) -> Self {
         self.curl = Some(curl.into());
+        self
+    }
+
+    pub fn with_warning(mut self, warning: impl Into<String>) -> Self {
+        let warning = warning.into();
+        if !self.warnings.contains(&warning) {
+            self.warnings.push(warning);
+        }
         self
     }
 }
@@ -92,6 +102,13 @@ impl Verdict {
         Verdict::Inconclusive {
             reason: reason.into(),
         }
+    }
+}
+
+pub(crate) fn reject_tarpit(err: VerifyError) -> Result<Verdict, VerifyError> {
+    match err.tarpit_reason() {
+        Some(reason) => Ok(Verdict::rejected(format!("tarpit_or_timeout: {reason}"))),
+        None => Err(err),
     }
 }
 

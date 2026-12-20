@@ -96,7 +96,9 @@ receives security fixes; older tags are best-effort.
   `*.storageState.json`, `cookies.txt`) and the ledger database out of version
   control; `.gitignore` covers the defaults.
 - The dashboard is read-only and loopback-only; do not expose it through a
-  proxy.
+  proxy. If you must use `--allow-remote`, set `FERAL_DASHBOARD_TOKEN`
+  instead of passing `--auth-token` on the command line, so the token stays
+  out of shell history and `ps` output.
 - Verifier containers run with dropped capabilities, `no-new-privileges`,
   memory/PID caps and a random loopback port. Leave the sandbox settings at
   their defaults unless the target genuinely needs a change.

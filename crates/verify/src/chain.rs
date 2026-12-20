@@ -17,7 +17,7 @@ use crate::diff::{diff_json, identity_hits};
 use crate::engine::{Candidate, TargetContext, Verifier};
 use crate::error::VerifyError;
 use crate::http::{self, Probe};
-use crate::proof::{redact_emails, ProofArtifact, ProofKind, Verdict};
+use crate::proof::{redact_emails, reject_tarpit, ProofArtifact, ProofKind, Verdict};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BucketObject {
@@ -373,7 +373,12 @@ impl ChainVerifier {
             REQUEST_TIMEOUT,
         )
         .await
-        .map_err(|err| VerifyError::Response(format!("{label} request failed: {err}")))
+        .map_err(|err| match err {
+            harness_auth::AuthError::Tarpit(reason) => {
+                VerifyError::Tarpit(format!("{label}: {reason}"))
+            }
+            other => VerifyError::Response(format!("{label} request failed: {other}")),
+        })
     }
 }
 
@@ -470,9 +475,23 @@ impl Verifier for ChainVerifier {
         };
 
         let setup_template = setup_template(setup)?;
-        let setup_probe = self
+        if let Some(scope) = &self.scope {
+            let setup_url = absolute(base, &setup_template.path);
+            if let Err(err) = scope.check_side_effects(
+                &setup_template.method,
+                &setup_url,
+                setup_template.body.as_ref(),
+            ) {
+                return Ok(Some(Verdict::rejected(err.to_string())));
+            }
+        }
+        let setup_probe = match self
             .send(auth, base, &setup_template, &owner.name, "step 1 (setup)")
-            .await?;
+            .await
+        {
+            Ok(probe) => probe,
+            Err(err) => return reject_tarpit(err).map(Some),
+        };
         if !setup_probe.is_success() {
             return Ok(Some(Verdict::inconclusive(format!(
                 "step 1 {} {} as {} returned HTTP {}",
@@ -497,12 +516,36 @@ impl Verifier for ChainVerifier {
                     "step 2 blocked by scope before it fired: {err}"
                 ))));
             }
+            if let Err(err) = scope.check_side_effects(
+                &attack_template.method,
+                &attack_url,
+                attack_template.body.as_ref(),
+            ) {
+                return Ok(Some(Verdict::rejected(err.to_string())));
+            }
         }
+        let _mutation_lease =
+            harness_core::scope::acquire_mutation_lease(&attack_template.method, &attack_url).await;
 
-        let anon = self
+        let anon = match self
             .send(auth, base, &attack_template, ANON, "anonymous control")
-            .await?;
+            .await
+        {
+            Ok(probe) => probe,
+            Err(err) => return reject_tarpit(err).map(Some),
+        };
         if anon.is_success() {
+            if let Some(warning) = crate::decoy::canary_warning(
+                &self.client,
+                auth,
+                self.scope.as_ref(),
+                base,
+                &anon.body,
+            )
+            .await
+            {
+                return Ok(Some(Verdict::likely(warning)));
+            }
             return Ok(Some(Verdict::rejected(format!(
                 "no authentication boundary: {} {} answered HTTP {} without a session",
                 attack_template.method, attack_template.path, anon.status
@@ -522,9 +565,13 @@ impl Verifier for ChainVerifier {
             None
         };
         let owner_template = read_back.as_ref().unwrap_or(&attack_template);
-        let owner_view = self
+        let owner_view = match self
             .send(auth, base, owner_template, &owner.name, "owner control")
-            .await?;
+            .await
+        {
+            Ok(probe) => probe,
+            Err(err) => return reject_tarpit(err).map(Some),
+        };
         if !owner_view.is_success() || owner_view.is_empty() {
             return Ok(Some(Verdict::inconclusive(format!(
                 "owner control failed: {} {} as {} returned HTTP {}",
@@ -533,7 +580,7 @@ impl Verifier for ChainVerifier {
         }
         let pre_state = owner_view.body.clone();
 
-        let attack = self
+        let attack = match self
             .send(
                 auth,
                 base,
@@ -541,7 +588,11 @@ impl Verifier for ChainVerifier {
                 &attacker.name,
                 "step 2 (attack)",
             )
-            .await?;
+            .await
+        {
+            Ok(probe) => probe,
+            Err(err) => return reject_tarpit(err).map(Some),
+        };
         if !attack.is_success() {
             return Ok(Some(Verdict::rejected(format!(
                 "step 2 denied: {} {} as {} returned HTTP {}",
@@ -550,19 +601,43 @@ impl Verifier for ChainVerifier {
         }
         let mut state_step = None;
         if let Some(read) = &read_back {
-            let post_view = self
+            let post_view = match self
                 .send(auth, base, read, &owner.name, "post-mutation state control")
-                .await?;
-            if !crate::state_diff::state_changed(&pre_state, &post_view.body) {
-                return Ok(Some(Verdict::rejected(format!(
-                    "no_state_mutation: {} {} returned HTTP {} to {} but owner state re-read stayed identical (pre HTTP {}, post HTTP {})",
-                    attack_template.method,
-                    attack_template.path,
-                    attack.status,
-                    attacker.name,
-                    owner_view.status,
-                    post_view.status
-                ))));
+                .await
+            {
+                Ok(probe) => probe,
+                Err(err) => return reject_tarpit(err).map(Some),
+            };
+            match crate::state_diff::mutation_check(
+                &attack_template,
+                graphql_request,
+                &pre_state,
+                &post_view.body,
+            ) {
+                crate::state_diff::MutationCheck::Unchanged => {
+                    return Ok(Some(Verdict::rejected(format!(
+                        "no_state_mutation: {} {} returned HTTP {} to {} but owner state re-read stayed identical (pre HTTP {}, post HTTP {})",
+                        attack_template.method,
+                        attack_template.path,
+                        attack.status,
+                        attacker.name,
+                        owner_view.status,
+                        post_view.status
+                    ))));
+                }
+                crate::state_diff::MutationCheck::Unattributed => {
+                    let diff = diff_json(
+                        &crate::state_diff::normalize_volatile(&pre_state),
+                        &crate::state_diff::normalize_volatile(&post_view.body),
+                    );
+                    return Ok(Some(Verdict::likely(format!(
+                        "unattributed_state_change: {} {} changed owner state ({}) but the diff does not reflect the probe payload",
+                        attack_template.method,
+                        attack_template.path,
+                        diff.summary(4)
+                    ))));
+                }
+                crate::state_diff::MutationCheck::Attributed => {}
             }
             state_step = Some(format!(
                 "State differential: owner re-read {} {} before HTTP {} and after HTTP {} changed",
@@ -606,7 +681,7 @@ impl Verifier for ChainVerifier {
                 path: own_path.clone(),
                 ..attack_template.clone()
             };
-            let own = self
+            let own = match self
                 .send(
                     auth,
                     base,
@@ -614,7 +689,11 @@ impl Verifier for ChainVerifier {
                     &attacker.name,
                     "own-object control",
                 )
-                .await?;
+                .await
+            {
+                Ok(probe) => probe,
+                Err(err) => return reject_tarpit(err).map(Some),
+            };
             if !own.is_success() {
                 return Ok(Some(Verdict::inconclusive(format!(
                     "own-object control failed: {} {} as {} returned HTTP {}",
@@ -698,8 +777,22 @@ anonymous request -> HTTP {}; owner control -> HTTP {}",
             "Candidate technique from the ledger: {}",
             candidate.technique
         ));
-        let proof = ProofArtifact::new(ProofKind::DataLeak, redact_emails(&eval), steps)?
+        if let Some(warning) = crate::decoy::canary_warning(
+            &self.client,
+            auth,
+            self.scope.as_ref(),
+            base,
+            &attack.body,
+        )
+        .await
+        {
+            return Ok(Some(Verdict::likely(warning)));
+        }
+        let mut proof = ProofArtifact::new(ProofKind::DataLeak, redact_emails(&eval), steps)?
             .with_curl(format!("{setup_curl}\n{attack_curl}"));
+        if let Some(warning) = crate::decoy::static_credential_warning(&attack.body) {
+            proof = proof.with_warning(warning);
+        }
         Ok(Some(Verdict::Confirmed(proof)))
     }
 }

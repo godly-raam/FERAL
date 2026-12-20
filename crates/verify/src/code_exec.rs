@@ -1,8 +1,8 @@
 use std::time::Duration;
 
 use async_trait::async_trait;
-use uuid::Uuid;
 
+use harness_core::ledger::{local_probe_marker, Ledger};
 use harness_core::tool::VulnClass;
 
 use crate::auth::REQUEST_TIMEOUT;
@@ -56,10 +56,10 @@ fn probe_urls(base: &str, path: &str, callback: &str) -> Vec<(String, String)> {
     probes
 }
 
-#[derive(Debug)]
 pub struct CodeExecVerifier {
     client: reqwest::Client,
     timeout: Duration,
+    ledger: Option<Ledger>,
 }
 
 impl Default for CodeExecVerifier {
@@ -76,12 +76,27 @@ impl CodeExecVerifier {
                 .build()
                 .unwrap_or_else(|_| reqwest::Client::new()),
             timeout: CALLBACK_TIMEOUT,
+            ledger: None,
         }
     }
 
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
         self
+    }
+
+    pub fn with_ledger(mut self, ledger: Ledger) -> Self {
+        self.ledger = Some(ledger);
+        self
+    }
+
+    async fn allocate_marker(&self, kind: &str) -> Result<String, VerifyError> {
+        match &self.ledger {
+            Some(ledger) => ledger.allocate_probe_marker(kind).await.map_err(|err| {
+                VerifyError::Response(format!("probe marker allocation failed: {err}"))
+            }),
+            None => Ok(local_probe_marker()),
+        }
     }
 }
 
@@ -97,8 +112,21 @@ impl Verifier for CodeExecVerifier {
         candidate: &Candidate,
     ) -> Result<Option<Verdict>, VerifyError> {
         let listener = CallbackListener::start().await?;
-        let token = Uuid::new_v4().simple().to_string();
-        let control = Uuid::new_v4().simple().to_string();
+        let token = self.allocate_marker("code_exec_nonce").await?;
+        let control = self.allocate_marker("code_exec_control").await?;
+        if let Some(ledger) = &self.ledger {
+            for marker in [&token, &control] {
+                let tracked = ledger.probe_marker_tracked(marker).await.map_err(|err| {
+                    VerifyError::Response(format!("probe marker check failed: {err}"))
+                })?;
+                if !tracked {
+                    tracing::warn!(marker = %marker, "rejecting untracked probe marker");
+                    return Ok(Some(Verdict::rejected(
+                        "probe marker was not allocated in the ledger".to_string(),
+                    )));
+                }
+            }
+        }
         let callback = listener.url(target.callback_host(), &token);
 
         let base = target.base_url().trim_end_matches('/');
@@ -107,9 +135,27 @@ impl Verifier for CodeExecVerifier {
         let mut probes = Vec::new();
         let mut hit = None;
         for (url, label) in probe_urls(base, &path, &callback) {
-            match self.client.get(&url).timeout(REQUEST_TIMEOUT).send().await {
-                Ok(response) => probes.push(format!("GET {label} -> HTTP {}", response.status())),
-                Err(err) => probes.push(format!("GET {label} -> error {err}")),
+            let header_timeout = REQUEST_TIMEOUT.min(crate::http::HEADER_TIMEOUT);
+            match tokio::time::timeout(
+                header_timeout,
+                self.client.get(&url).timeout(header_timeout).send(),
+            )
+            .await
+            {
+                Ok(Ok(response)) => {
+                    probes.push(format!("GET {label} -> HTTP {}", response.status()))
+                }
+                Ok(Err(err)) if err.is_timeout() => {
+                    return Ok(Some(Verdict::rejected(format!(
+                        "tarpit_or_timeout: GET {label} timed out: {err}"
+                    ))));
+                }
+                Err(_) => {
+                    return Ok(Some(Verdict::rejected(format!(
+                        "tarpit_or_timeout: GET {label} exceeded header timeout"
+                    ))));
+                }
+                Ok(Err(err)) => probes.push(format!("GET {label} -> error {err}")),
             }
 
             if let Some(found) = listener.wait_for(&token, PER_PROBE_WAIT).await {
@@ -129,6 +175,7 @@ impl Verifier for CodeExecVerifier {
             ))));
         };
         if listener.saw(&control) {
+            tracing::warn!(control = %control, "rejecting code execution with premature control probe marker");
             return Ok(Some(Verdict::rejected(
                 "control token was requested before it was ever sent".to_string(),
             )));

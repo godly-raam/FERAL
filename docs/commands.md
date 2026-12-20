@@ -136,10 +136,12 @@ Serve the live ledger dashboard (read-only, loopback)
 Usage: feral serve [OPTIONS]
 
 Options:
-      --config <CONFIG>  
-      --state <STATE>    
-      --bind <BIND>      [default: 127.0.0.1:8081]
-  -h, --help             Print help
+      --config <CONFIG>          
+      --state <STATE>            
+      --bind <BIND>              [default: 127.0.0.1:8081]
+      --allow-remote             Explicitly allow a non-loopback bind; requires an auth token
+      --auth-token <AUTH_TOKEN>  Require this token for dashboard requests; prefer FERAL_DASHBOARD_TOKEN to avoid shell history
+  -h, --help                     Print help
 ```
 
 ## `feral report`

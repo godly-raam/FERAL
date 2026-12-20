@@ -1,11 +1,13 @@
 #![forbid(unsafe_code)]
 
 use std::convert::Infallible;
+use std::net::{SocketAddr, ToSocketAddrs};
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::extract::State;
+use axum::extract::{Request, State};
 use axum::http::{header, StatusCode};
+use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::get;
@@ -20,9 +22,123 @@ use tokio_stream::{wrappers::IntervalStream, StreamExt};
 #[derive(Clone)]
 struct AppState {
     ledger: Ledger,
+    auth_token: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ServeOptions {
+    pub allow_remote: bool,
+    pub auth_token: Option<String>,
+}
+
+pub fn validation_error(message: impl Into<String>) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::PermissionDenied, message.into())
+}
+
+pub fn validate_bind(
+    bind: &str,
+    allow_remote: bool,
+    auth_token: Option<&str>,
+) -> std::io::Result<SocketAddr> {
+    let addresses: Vec<SocketAddr> = match bind.parse::<SocketAddr>() {
+        Ok(address) => vec![address],
+        Err(err) => bind
+            .to_socket_addrs()
+            .map_err(|resolve| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("invalid bind address '{bind}': {err} ({resolve})"),
+                )
+            })?
+            .collect(),
+    };
+    let Some(first) = addresses.first().copied() else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("bind address '{bind}' resolved to no addresses"),
+        ));
+    };
+    if addresses.iter().any(|address| !address.ip().is_loopback()) {
+        if !allow_remote {
+            return Err(validation_error(format!(
+                "refusing non-loopback bind {bind}: pass --allow-remote with an auth token"
+            )));
+        }
+        if auth_token
+            .map(str::trim)
+            .filter(|token| !token.is_empty())
+            .is_none()
+        {
+            return Err(validation_error(format!(
+                "refusing non-loopback bind {bind}: --allow-remote requires an auth token"
+            )));
+        }
+    }
+    Ok(first)
+}
+
+fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    left.iter()
+        .zip(right)
+        .fold(0u8, |acc, (a, b)| acc | (a ^ b))
+        == 0
+}
+
+async fn require_auth(
+    State(state): State<Arc<AppState>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let Some(expected) = state
+        .auth_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+    else {
+        return next.run(request).await;
+    };
+    let provided = request
+        .headers()
+        .get("x-feral-token")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string)
+        .or_else(|| {
+            request
+                .headers()
+                .get(header::AUTHORIZATION)
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| {
+                    value
+                        .strip_prefix("Bearer ")
+                        .or_else(|| value.strip_prefix("bearer "))
+                })
+                .map(str::to_string)
+        });
+    let allowed = provided
+        .as_deref()
+        .is_some_and(|token| constant_time_eq(token.trim().as_bytes(), expected.as_bytes()));
+    if !allowed {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "unauthorized" })),
+        )
+            .into_response();
+    }
+    next.run(request).await
 }
 
 pub fn router(ledger: Ledger) -> Router {
+    router_with_token(ledger, None)
+}
+
+pub fn router_with_token(ledger: Ledger, auth_token: Option<String>) -> Router {
+    let state = Arc::new(AppState {
+        ledger,
+        auth_token: auth_token.filter(|token| !token.trim().is_empty()),
+    });
     Router::new()
         .route("/", get(index))
         .route("/api/summary", get(summary))
@@ -32,12 +148,25 @@ pub fn router(ledger: Ledger) -> Router {
         .route("/api/ledger", get(entries))
         .route("/api/proofs", get(proofs))
         .route("/events", get(events))
-        .with_state(Arc::new(AppState { ledger }))
+        .layer(middleware::from_fn_with_state(
+            Arc::clone(&state),
+            require_auth,
+        ))
+        .with_state(state)
 }
 
 pub async fn serve(ledger: Ledger, bind: &str) -> std::io::Result<()> {
-    let listener = tokio::net::TcpListener::bind(bind).await?;
-    axum::serve(listener, router(ledger)).await
+    serve_with_options(ledger, bind, ServeOptions::default()).await
+}
+
+pub async fn serve_with_options(
+    ledger: Ledger,
+    bind: &str,
+    options: ServeOptions,
+) -> std::io::Result<()> {
+    let address = validate_bind(bind, options.allow_remote, options.auth_token.as_deref())?;
+    let listener = tokio::net::TcpListener::bind(address).await?;
+    axum::serve(listener, router_with_token(ledger, options.auth_token)).await
 }
 
 async fn index() -> Response {

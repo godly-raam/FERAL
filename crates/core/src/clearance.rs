@@ -8,7 +8,7 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::attestation::sha256_hex;
-use crate::ledger::Ledger;
+use crate::ledger::{redact_secrets, Ledger};
 use crate::scope::{self, Scope};
 use crate::HarnessError;
 
@@ -316,7 +316,7 @@ pub fn sanitize_args(args: &[String]) -> Vec<String> {
             value = redact_value(&value, key);
             value = redact_value(&value, &key.to_ascii_uppercase());
         }
-        sanitized.push(value);
+        sanitized.push(redact_secrets(&value));
     }
     sanitized
 }

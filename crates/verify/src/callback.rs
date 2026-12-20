@@ -16,6 +16,7 @@ use tokio::net::TcpListener;
 use uuid::Uuid;
 
 use harness_core::config::OastConfig;
+use harness_core::ledger::{local_probe_marker, Ledger};
 use harness_core::tool::VulnClass;
 
 use crate::auth::{RequestTemplate, Role, REQUEST_TIMEOUT};
@@ -152,7 +153,7 @@ impl CallbackListener {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .iter()
-                .find(|hit| hit.path.contains(token))
+                .find(|hit| path_has_marker(&hit.path, token))
                 .cloned()
             {
                 return Some(hit);
@@ -169,8 +170,22 @@ impl CallbackListener {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .iter()
-            .any(|hit| hit.path.contains(token))
+            .any(|hit| path_has_marker(&hit.path, token))
     }
+}
+
+fn path_has_marker(path: &str, marker: &str) -> bool {
+    contains_marker(path, marker)
+}
+
+fn contains_marker(text: &str, marker: &str) -> bool {
+    !marker.is_empty()
+        && text.match_indices(marker).any(|(start, _)| {
+            let before = text[..start].chars().next_back();
+            let after = text[start + marker.len()..].chars().next();
+            !before.is_some_and(|ch| ch.is_ascii_alphanumeric() || ch == '-')
+                && !after.is_some_and(|ch| ch.is_ascii_alphanumeric() || ch == '-')
+        })
 }
 
 impl Drop for CallbackListener {
@@ -182,22 +197,56 @@ impl Drop for CallbackListener {
 pub struct LoopbackOastProvider {
     listener: CallbackListener,
     host: String,
+    ledger: Option<Ledger>,
 }
 
 impl LoopbackOastProvider {
     pub async fn start(host: impl Into<String>) -> Result<Self, VerifyError> {
+        Self::start_with_ledger(host, None).await
+    }
+
+    pub async fn start_with_ledger(
+        host: impl Into<String>,
+        ledger: Option<Ledger>,
+    ) -> Result<Self, VerifyError> {
         Ok(Self {
             listener: CallbackListener::start().await?,
             host: host.into(),
+            ledger,
         })
+    }
+}
+
+async fn allocate_markers(
+    ledger: Option<&Ledger>,
+    nonce_kind: &str,
+    control_kind: &str,
+) -> Result<(String, String), VerifyError> {
+    match ledger {
+        Some(ledger) => {
+            let nonce = ledger
+                .allocate_probe_marker(nonce_kind)
+                .await
+                .map_err(|err| {
+                    VerifyError::Response(format!("probe marker allocation failed: {err}"))
+                })?;
+            let control = ledger
+                .allocate_probe_marker(control_kind)
+                .await
+                .map_err(|err| {
+                    VerifyError::Response(format!("probe marker allocation failed: {err}"))
+                })?;
+            Ok((nonce, control))
+        }
+        None => Ok((local_probe_marker(), local_probe_marker())),
     }
 }
 
 #[async_trait]
 impl OastProvider for LoopbackOastProvider {
     async fn allocate_probe(&self, _label: &str) -> Result<OastProbe, VerifyError> {
-        let nonce = Uuid::new_v4().simple().to_string();
-        let control = Uuid::new_v4().simple().to_string();
+        let (nonce, control) =
+            allocate_markers(self.ledger.as_ref(), "callback_nonce", "callback_control").await?;
         Ok(OastProbe {
             url: self.listener.url(&self.host, &nonce),
             id: nonce.clone(),
@@ -248,6 +297,7 @@ pub struct InteractshProvider {
     secret: String,
     token: Option<String>,
     private_key: PrivateKey,
+    ledger: Option<Ledger>,
 }
 
 impl std::fmt::Debug for InteractshProvider {
@@ -262,6 +312,13 @@ impl std::fmt::Debug for InteractshProvider {
 
 impl InteractshProvider {
     pub async fn connect(config: &OastConfig) -> Result<Self, VerifyError> {
+        Self::connect_with_ledger(config, None).await
+    }
+
+    pub async fn connect_with_ledger(
+        config: &OastConfig,
+        ledger: Option<Ledger>,
+    ) -> Result<Self, VerifyError> {
         let server_url = config.server_url.clone().ok_or_else(|| {
             VerifyError::Response(
                 "verify.oast.server_url is required for provider = \"interactsh\"".to_string(),
@@ -330,6 +387,7 @@ impl InteractshProvider {
             secret,
             token: config.token.clone().filter(|token| !token.is_empty()),
             private_key,
+            ledger,
         })
     }
 
@@ -396,21 +454,14 @@ fn correlation_id() -> String {
 
 #[async_trait]
 impl OastProvider for InteractshProvider {
-    async fn allocate_probe(&self, label: &str) -> Result<OastProbe, VerifyError> {
-        let nonce = format!(
-            "{}{}",
-            Uuid::new_v4().simple(),
-            label
-                .chars()
-                .filter(|ch| ch.is_ascii_alphanumeric())
-                .take(8)
-                .collect::<String>()
-        );
+    async fn allocate_probe(&self, _label: &str) -> Result<OastProbe, VerifyError> {
+        let (nonce, control) =
+            allocate_markers(self.ledger.as_ref(), "callback_nonce", "callback_control").await?;
         Ok(OastProbe {
             url: format!("https://{}.{}.{}", nonce, self.correlation, self.host),
             id: nonce.clone(),
             nonce,
-            control: Uuid::new_v4().simple().to_string(),
+            control,
         })
     }
 
@@ -490,7 +541,14 @@ fn interaction_from_value(entry: &Value, nonce: &str) -> Option<OastInteraction>
         .or_else(|| entry.get("unique-id"))
         .and_then(Value::as_str)
         .unwrap_or_default();
-    if !full_id.contains(nonce) {
+    if !contains_marker(full_id, nonce) {
+        if !full_id.is_empty() {
+            tracing::warn!(
+                expected = %nonce,
+                observed = %full_id,
+                "ignoring callback interaction with mismatched probe marker"
+            );
+        }
         return None;
     }
     let protocol = entry
@@ -514,12 +572,12 @@ fn interaction_from_value(entry: &Value, nonce: &str) -> Option<OastInteraction>
     })
 }
 
-#[derive(Debug)]
 pub struct CallbackVerifier {
     client: reqwest::Client,
     timeout: Duration,
     oast: Option<OastConfig>,
     provider: tokio::sync::Mutex<Option<Arc<InteractshProvider>>>,
+    ledger: Option<Ledger>,
 }
 
 impl Default for CallbackVerifier {
@@ -535,6 +593,7 @@ impl CallbackVerifier {
             timeout: CALLBACK_TIMEOUT,
             oast: None,
             provider: tokio::sync::Mutex::new(None),
+            ledger: None,
         }
     }
 
@@ -545,6 +604,11 @@ impl CallbackVerifier {
 
     pub fn with_oast(mut self, oast: OastConfig) -> Self {
         self.oast = Some(oast);
+        self
+    }
+
+    pub fn with_ledger(mut self, ledger: Ledger) -> Self {
+        self.ledger = Some(ledger);
         self
     }
 
@@ -596,7 +660,8 @@ impl CallbackVerifier {
         if let Some(provider) = provider.as_ref() {
             return Ok(Arc::clone(provider));
         }
-        let connected = Arc::new(InteractshProvider::connect(config).await?);
+        let connected =
+            Arc::new(InteractshProvider::connect_with_ledger(config, self.ledger.clone()).await?);
         *provider = Some(Arc::clone(&connected));
         Ok(connected)
     }
@@ -633,6 +698,19 @@ impl CallbackVerifier {
         let callback = probe.url.clone();
         let token = probe.nonce.clone();
         let control = probe.control.clone();
+        if let Some(ledger) = &self.ledger {
+            for marker in [&token, &control] {
+                let tracked = ledger.probe_marker_tracked(marker).await.map_err(|err| {
+                    VerifyError::Response(format!("probe marker check failed: {err}"))
+                })?;
+                if !tracked {
+                    tracing::warn!(marker = %marker, "rejecting untracked probe marker");
+                    return Ok(Some(Verdict::rejected(
+                        "probe marker was not allocated in the ledger".to_string(),
+                    )));
+                }
+            }
+        }
         let template = candidate.template()?;
         let role = target
             .auth()
@@ -659,10 +737,18 @@ impl CallbackVerifier {
                     "{} {} -> HTTP {}",
                     candidate_probe.method, candidate_probe.path, response.status
                 )),
-                Err(err) => probes.push(format!(
-                    "{} {} -> error {err}",
-                    candidate_probe.method, candidate_probe.path
-                )),
+                Err(err) => {
+                    if let Some(reason) = err.tarpit_reason() {
+                        return Ok(Some(Verdict::rejected(format!(
+                            "tarpit_or_timeout: {} {}: {reason}",
+                            candidate_probe.method, candidate_probe.path
+                        ))));
+                    }
+                    probes.push(format!(
+                        "{} {} -> error {err}",
+                        candidate_probe.method, candidate_probe.path
+                    ))
+                }
             }
             match provider.poll(&probe, PROBE_TIMEOUT).await {
                 Ok(Some(found)) => {
@@ -712,6 +798,12 @@ impl CallbackVerifier {
                         multipart.path, response.status
                     )),
                     Err(err) => {
+                        if let Some(_reason) = err.tarpit_reason() {
+                            return Ok(Some(Verdict::rejected(format!(
+                                "tarpit_or_timeout: POST {} multipart",
+                                multipart.path
+                            ))));
+                        }
                         probes.push(format!("POST {} multipart -> error {err}", multipart.path))
                     }
                 }
@@ -729,12 +821,18 @@ impl CallbackVerifier {
                 probes.join("; ")
             ))));
         };
-        if !interaction.request.is_empty() && !interaction.request.contains(&token) {
+        if !interaction.request.is_empty() && !contains_marker(&interaction.request, &token) {
+            tracing::warn!(
+                expected = %token,
+                observed = %interaction.request,
+                "rejecting callback interaction with unexpected probe marker"
+            );
             return Ok(Some(Verdict::rejected(
                 "provider returned an interaction without this run's token".to_string(),
             )));
         }
         if provider.control_seen(&probe).await {
+            tracing::warn!(control = %control, "rejecting callback with premature control probe marker");
             return Ok(Some(Verdict::rejected(
                 "control token was requested before it was ever sent".to_string(),
             )));
@@ -789,7 +887,11 @@ impl Verifier for CallbackVerifier {
                 self.replay(provider.as_ref(), target, candidate).await
             }
             _ => {
-                let provider = LoopbackOastProvider::start(target.callback_host()).await?;
+                let provider = LoopbackOastProvider::start_with_ledger(
+                    target.callback_host(),
+                    self.ledger.clone(),
+                )
+                .await?;
                 self.replay(&provider, target, candidate).await
             }
         }

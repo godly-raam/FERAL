@@ -167,6 +167,21 @@ const SCHEMA: &[&str] = &[
         digest TEXT NOT NULL,
         ts     TEXT NOT NULL
     )",
+    "CREATE TABLE IF NOT EXISTS probe_run (
+        id     INTEGER PRIMARY KEY CHECK (id = 1),
+        run_id TEXT NOT NULL
+    )",
+    "CREATE TABLE IF NOT EXISTS probe_markers (
+        id     INTEGER PRIMARY KEY AUTOINCREMENT,
+        run_id TEXT NOT NULL,
+        seq    INTEGER NOT NULL,
+        marker TEXT NOT NULL UNIQUE,
+        kind   TEXT NOT NULL,
+        status TEXT NOT NULL,
+        ts     TEXT NOT NULL,
+        UNIQUE(run_id, seq)
+    )",
+    "CREATE INDEX IF NOT EXISTS idx_probe_markers_marker ON probe_markers (marker)",
 ];
 
 pub const MAX_REJECTION_DELTAS: usize = 8;
@@ -344,6 +359,16 @@ pub struct DeviceAction {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProbeMarkerRecord {
+    pub run_id: String,
+    pub seq: i64,
+    pub marker: String,
+    pub kind: String,
+    pub status: String,
+    pub timestamp: OffsetDateTime,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResourceObject {
     pub target: String,
     pub resource_type: String,
@@ -400,25 +425,84 @@ pub fn redact_secrets(text: &str) -> String {
     let bearer = regex::Regex::new(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+").expect("bearer regex");
     let jwt = regex::Regex::new(r"\beyJ[A-Za-z0-9_-]*\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b")
         .expect("jwt regex");
+    let token_pattern = regex::Regex::new(
+        r"\b(?:sk-[A-Za-z0-9._-]{16,}|gh[pousr]_[A-Za-z0-9_-]{20,}|github_pat_[A-Za-z0-9_]{20,})\b",
+    )
+    .expect("token pattern regex");
     let quoted = regex::Regex::new(
-        r#"(?i)"((?:proxy-)?authorization|(?:set-)?cookie|x-api-key|x-api-token|access[_-]?token|refresh[_-]?token|id[_-]?token|password|secret|token)"\s*:\s*"[^"]*""#,
+        r#"(?i)"((?:proxy-)?authorization|(?:set-)?cookie|x-api-key|x-api-token|access[_-]?token|refresh[_-]?token|id[_-]?token|password|secret|token|aws[_-]?secret[_-]?access[_-]?key|aws[_-]?access[_-]?key[_-]?id|aws[_-]?session[_-]?token|secret[_-]?access[_-]?key|client[_-]?secret|private[_-]?key)"\s*:\s*"([^"]*)""#,
     )
     .expect("quoted secret regex");
+    let env_quoted = regex::Regex::new(
+        r#"(?i)\b(aws_secret_access_key|aws_access_key_id|aws_session_token|secret_access_key|client_secret|private_key)\s*([:=])\s*['"][^'"]*['"]"#,
+    )
+    .expect("quoted env secret regex");
+    let env = regex::Regex::new(
+        r#"(?i)\b(aws_secret_access_key|aws_access_key_id|aws_session_token|secret_access_key|client_secret|private_key)\s*[:=]\s*([^&\s"'<>]+)"#,
+    )
+    .expect("env secret regex");
     let header = regex::Regex::new(
         r"(?i)\b((?:proxy-)?authorization|(?:set-)?cookie|x-api-key|x-api-token)\s*:\s*[^\r\n]+",
     )
     .expect("header secret regex");
     let token = regex::Regex::new(
-        r#"(?i)\b((?:access|refresh|id|auth)[_-]?token|token|api[_-]?key|x-api-key|secret|password)=([^&\s"'<>]+)"#,
+        r#"(?i)\b((?:access|refresh|id|auth)[_-]?token|token|api[_-]?key|x-api-key|secret|password|aws_secret_access_key|aws_access_key_id|aws_session_token|secret_access_key|client_secret|private_key)=([^&\s"'<>]+)"#,
     )
     .expect("token regex");
     let masked = bearer.replace_all(text, "Bearer <redacted>").into_owned();
     let masked = jwt.replace_all(&masked, "<redacted-jwt>").into_owned();
-    let masked = quoted
-        .replace_all(&masked, r#""$1":"<redacted>""#)
+    let masked = token_pattern
+        .replace_all(&masked, "<redacted-token>")
         .into_owned();
+    let masked = quoted
+        .replace_all(&masked, |captures: &regex::Captures| {
+            let original = captures
+                .get(0)
+                .map(|matched| matched.as_str())
+                .unwrap_or_default();
+            let key = captures
+                .get(1)
+                .map(|matched| matched.as_str())
+                .unwrap_or_default();
+            let value = captures
+                .get(2)
+                .map(|matched| matched.as_str().trim())
+                .unwrap_or_default();
+            let placeholder = value.is_empty()
+                || matches!(
+                    value.to_ascii_lowercase().as_str(),
+                    "string"
+                        | "example"
+                        | "placeholder"
+                        | "null"
+                        | "none"
+                        | "true"
+                        | "false"
+                        | "<redacted>"
+                )
+                || (value.starts_with('<') && value.ends_with('>'))
+                || (value.starts_with('{') && value.ends_with('}'))
+                || (value.starts_with('$') && value.ends_with('}'));
+            if placeholder {
+                original.to_string()
+            } else {
+                format!("\"{key}\":\"<redacted>\"")
+            }
+        })
+        .into_owned();
+    let masked = env_quoted
+        .replace_all(&masked, r#"$1$2"<redacted>""#)
+        .into_owned();
+    let masked = env.replace_all(&masked, "$1=<redacted>").into_owned();
     let masked = header.replace_all(&masked, "$1: <redacted>").into_owned();
     token.replace_all(&masked, "$1=<redacted>").into_owned()
+}
+
+static LOCAL_PROBE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub fn local_probe_marker() -> String {
+    let seq = LOCAL_PROBE_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+    format!("feral-local-{seq}")
 }
 
 fn summarize_rejection(target: &str, evidence: &str) -> String {
@@ -837,7 +921,8 @@ impl Ledger {
         exit_status: Option<i32>,
         output_sha256: &str,
     ) -> Result<(), HarnessError> {
-        let args = serde_json::to_string(args)
+        let redacted: Vec<String> = args.iter().map(|arg| redact_secrets(arg)).collect();
+        let args = serde_json::to_string(&redacted)
             .map_err(|err| HarnessError::Config(format!("device action args: {err}")))?;
         sqlx::query(
             "INSERT INTO device_actions (binary, args, exit_status, output_sha256, ts)
@@ -884,6 +969,76 @@ impl Ledger {
             .fetch_one(&self.pool)
             .await?;
         Ok(count.max(0) as u64)
+    }
+
+    pub async fn allocate_probe_marker(&self, kind: &str) -> Result<String, HarnessError> {
+        let mut tx = self.pool.begin().await?;
+        let existing: Option<String> =
+            sqlx::query_scalar("SELECT run_id FROM probe_run WHERE id = 1")
+                .fetch_optional(&mut *tx)
+                .await?;
+        let run_id = match existing {
+            Some(run_id) => run_id,
+            None => {
+                let generated = Uuid::new_v4().simple().to_string()[..8].to_string();
+                sqlx::query("INSERT INTO probe_run (id, run_id) VALUES (1, ?)")
+                    .bind(&generated)
+                    .execute(&mut *tx)
+                    .await?;
+                generated
+            }
+        };
+        let seq: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(MAX(seq), 0) + 1 FROM probe_markers WHERE run_id = ?",
+        )
+        .bind(&run_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        let marker = format!("feral-{run_id}-{seq}");
+        sqlx::query(
+            "INSERT INTO probe_markers (run_id, seq, marker, kind, status, ts)
+             VALUES (?, ?, ?, ?, 'allocated', ?)",
+        )
+        .bind(&run_id)
+        .bind(seq)
+        .bind(&marker)
+        .bind(kind)
+        .bind(rfc3339(OffsetDateTime::now_utc()))
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(marker)
+    }
+
+    pub async fn probe_markers(&self) -> Result<Vec<ProbeMarkerRecord>, HarnessError> {
+        let rows = sqlx::query(
+            "SELECT run_id, seq, marker, kind, status, ts FROM probe_markers ORDER BY id ASC",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter()
+            .map(|row| {
+                let ts: String = row.try_get("ts")?;
+                Ok(ProbeMarkerRecord {
+                    run_id: row.try_get("run_id")?,
+                    seq: row.try_get("seq")?,
+                    marker: row.try_get("marker")?,
+                    kind: row.try_get("kind")?,
+                    status: row.try_get("status")?,
+                    timestamp: OffsetDateTime::parse(&ts, &Rfc3339).map_err(|err| {
+                        HarnessError::CorruptRow(format!("probe marker ts '{ts}': {err}"))
+                    })?,
+                })
+            })
+            .collect()
+    }
+
+    pub async fn probe_marker_tracked(&self, marker: &str) -> Result<bool, HarnessError> {
+        let row = sqlx::query("SELECT 1 FROM probe_markers WHERE marker = ? LIMIT 1")
+            .bind(marker)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(row.is_some())
     }
 
     pub async fn record_subagent_run(

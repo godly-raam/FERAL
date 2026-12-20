@@ -71,12 +71,14 @@ impl FeralServer {
             .or(config.agents.requests_per_second);
         let auth = AuthContext::from_config(&config.verify.auth)
             .map_err(|err| HarnessError::Config(format!("auth roles: {err}")))?
-            .with_rate_limit(rate);
+            .with_pacing(&config.pacing, rate)
+            .with_side_effects(config.side_effects.policy());
         let scope = Scope::new(config.scope.targets.clone())
             .with_exclude(config.scope.exclude.clone())
             .with_rate_limit(config.scope.max_requests_per_sec)
             .with_authorization(config.scope.authorization().map_err(HarnessError::Config)?)
-            .with_destructive(config.scope.allow_destructive);
+            .with_destructive(config.scope.allow_destructive)
+            .with_side_effects(config.side_effects.policy());
         Ok(Self {
             config: Arc::new(config),
             ledger,
@@ -246,6 +248,12 @@ impl FeralServer {
         if let Err(err) = self.scope.check_method(&rendered_method) {
             return self.denied("method_blocked", err.to_string());
         }
+        if let Err(err) =
+            self.scope
+                .check_side_effects(&rendered_method, &location, template.body.as_ref())
+        {
+            return self.denied("side_effect_policy_blocked", err.to_string());
+        }
 
         let sandbox = match Sandbox::connect(
             &self.config.verify.image,
@@ -259,7 +267,7 @@ impl FeralServer {
                 return self.denied("sandbox_unavailable", err.to_string());
             }
         };
-        let engine = match crate::build_engine(&self.config, sandbox) {
+        let engine = match crate::build_engine(&self.config, sandbox, Some(self.ledger.clone())) {
             Ok(engine) => engine,
             Err(err) => return self.denied("configuration_error", err.to_string()),
         };

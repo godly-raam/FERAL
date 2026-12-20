@@ -1,11 +1,13 @@
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use serde_json::Value;
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
+use tokio::sync::{OwnedMutexGuard, Semaphore};
 use url::Url;
 
 use crate::tool::{ToolError, ToolMode, VulnClass};
@@ -115,6 +117,157 @@ fn parse_class(name: &str) -> Result<VulnClass, String> {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SideEffectMode {
+    #[default]
+    Block,
+    Allow,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SideEffectPolicy {
+    pub mode: SideEffectMode,
+    pub allow_patterns: Vec<String>,
+    pub allow_single_recipient: bool,
+}
+
+const SENSITIVE_ACTION_TERMS: [&str; 12] = [
+    "notify",
+    "broadcast",
+    "email",
+    "mail",
+    "sms",
+    "invite",
+    "webhook",
+    "charge",
+    "billing",
+    "refund",
+    "bulk",
+    "batch",
+];
+const BULK_ACTION_TERMS: [&str; 4] = ["broadcast", "bulk", "batch", "mass"];
+
+impl SideEffectPolicy {
+    pub fn check(&self, method: &str, target: &str, body: Option<&Value>) -> Result<(), String> {
+        let upper = method.to_ascii_uppercase();
+        if matches!(upper.as_str(), "GET" | "HEAD" | "OPTIONS") {
+            return Ok(());
+        }
+        if self.mode == SideEffectMode::Allow {
+            return Ok(());
+        }
+        let url = target.trim();
+        let path = Url::parse(url)
+            .map(|parsed| {
+                let mut path = parsed.path().to_string();
+                if let Some(query) = parsed.query() {
+                    path.push('?');
+                    path.push_str(query);
+                }
+                path
+            })
+            .unwrap_or_else(|_| url.split('#').next().unwrap_or(url).to_string());
+        let mutation_fields = body
+            .and_then(|value| value.get("query"))
+            .and_then(Value::as_str)
+            .and_then(graphql_mutation_names)
+            .unwrap_or_default();
+        let haystack = format!("{} {}", path.to_ascii_lowercase(), mutation_fields);
+        let matched: Vec<&str> = SENSITIVE_ACTION_TERMS
+            .iter()
+            .copied()
+            .filter(|term| haystack.contains(term))
+            .collect();
+        if matched.is_empty() {
+            return Ok(());
+        }
+        let path_only = path.split('?').next().unwrap_or(&path);
+        if self.allow_patterns.iter().any(|pattern| {
+            matches(pattern, url)
+                || matches(pattern, path_only)
+                || path_only
+                    .to_ascii_lowercase()
+                    .contains(&pattern.trim().to_ascii_lowercase())
+        }) {
+            return Ok(());
+        }
+        let bulk = matched
+            .iter()
+            .any(|term| BULK_ACTION_TERMS.contains(term) || haystack.contains("mass-delete"));
+        if self.allow_single_recipient && !bulk && is_single_recipient(body) {
+            return Ok(());
+        }
+        Err(format!(
+            "side_effect_policy_blocked: {upper} {path} matches sensitive action pattern(s) {}",
+            matched.join(", ")
+        ))
+    }
+}
+
+fn graphql_mutation_names(query: &str) -> Option<String> {
+    let trimmed = query.trim_start();
+    if !trimmed
+        .get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("mutation"))
+    {
+        return None;
+    }
+    let mut names = Vec::new();
+    let header_end = trimmed.find(['(', '{']).unwrap_or(trimmed.len());
+    for word in trimmed[..header_end].split_whitespace().skip(1) {
+        names.push(word.to_ascii_lowercase());
+    }
+    if let Some(start) = trimmed.find('{') {
+        let field: String = trimmed[start + 1..]
+            .trim_start()
+            .chars()
+            .take_while(|ch| ch.is_ascii_alphanumeric() || *ch == '_')
+            .collect();
+        if !field.is_empty() {
+            names.push(field.to_ascii_lowercase());
+        }
+    }
+    Some(names.join(" "))
+}
+
+fn is_single_recipient(body: Option<&Value>) -> bool {
+    let Some(Value::Object(map)) = body else {
+        return false;
+    };
+    let recipient_keys = [
+        "to",
+        "recipient",
+        "recipients",
+        "email",
+        "emails",
+        "phone",
+        "phones",
+        "sms",
+    ];
+    let mut count = 0usize;
+    for (key, value) in map {
+        let lower = key.to_ascii_lowercase();
+        if lower == "cc" || lower == "bcc" {
+            match value {
+                Value::Array(items) if items.len() <= 1 => {}
+                Value::Null => {}
+                _ => return false,
+            }
+            continue;
+        }
+        if !recipient_keys.contains(&lower.as_str()) {
+            continue;
+        }
+        match value {
+            Value::String(text) if !text.trim().is_empty() => count += 1,
+            Value::Number(_) => count += 1,
+            Value::Array(items) => count += items.len(),
+            _ => return false,
+        }
+    }
+    count == 1
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Scope {
     pub targets: Vec<String>,
@@ -122,6 +275,7 @@ pub struct Scope {
     pub max_requests_per_sec: Option<u32>,
     pub authorization: Authorization,
     pub allow_destructive: bool,
+    pub side_effects: SideEffectPolicy,
 }
 
 impl Scope {
@@ -132,7 +286,24 @@ impl Scope {
             max_requests_per_sec: None,
             authorization: Authorization::default(),
             allow_destructive: false,
+            side_effects: SideEffectPolicy::default(),
         }
+    }
+
+    pub fn with_side_effects(mut self, side_effects: SideEffectPolicy) -> Self {
+        self.side_effects = side_effects;
+        self
+    }
+
+    pub fn check_side_effects(
+        &self,
+        method: &str,
+        target: &str,
+        body: Option<&Value>,
+    ) -> Result<(), ToolError> {
+        self.side_effects
+            .check(method, target, body)
+            .map_err(ToolError::OutOfScope)
     }
 
     pub fn with_exclude(mut self, exclude: Vec<String>) -> Self {
@@ -161,6 +332,17 @@ impl Scope {
 
     pub fn check_method(&self, method: &str) -> Result<(), ToolError> {
         Policy::for_scope(self).check_method(method)
+    }
+
+    pub fn guard_request(
+        &self,
+        target: &str,
+        method: &str,
+        body: Option<&Value>,
+    ) -> Result<TargetAddress, ToolError> {
+        let address = guard_in(target, self)?;
+        self.check_side_effects(method, target, body)?;
+        Ok(address)
     }
 
     pub fn time_violation(&self, now: OffsetDateTime) -> Option<PolicyViolation> {
@@ -563,6 +745,7 @@ impl RateLimiter {
         let delay = retry_after
             .unwrap_or_else(|| backoff_for(state.failures))
             .min(MAX_BACKOFF);
+        let delay = delay.saturating_add(jitter(delay)).min(MAX_BACKOFF);
         let until = Instant::now() + delay;
         state.until = Some(
             state
@@ -616,6 +799,17 @@ pub fn guard(target: &str, mode: ToolMode) -> Result<TargetAddress, ToolError> {
     Ok(address)
 }
 
+pub fn guard_request_in(
+    target: &str,
+    method: &str,
+    scope: &Scope,
+    body: Option<&Value>,
+) -> Result<TargetAddress, ToolError> {
+    let address = guard_in(target, scope)?;
+    scope.check_side_effects(method, target, body)?;
+    Ok(address)
+}
+
 pub fn guard_in(target: &str, scope: &Scope) -> Result<TargetAddress, ToolError> {
     let address = inspect(target)?;
     if address.origin == TargetOrigin::Public {
@@ -655,10 +849,28 @@ pub fn guard_in(target: &str, scope: &Scope) -> Result<TargetAddress, ToolError>
     Ok(address)
 }
 
+const CIRCUIT_COOLDOWN: Duration = Duration::from_secs(30);
+
+#[derive(Debug, Default)]
+struct CircuitState {
+    failures: u32,
+    open_until: Option<Instant>,
+}
+
+pub struct HostPermit {
+    _permit: Option<tokio::sync::OwnedSemaphorePermit>,
+}
+
 #[derive(Debug)]
 pub struct HostRateLimiter {
     per_second: Option<f64>,
     hosts: Mutex<HashMap<String, Arc<RateLimiter>>>,
+    max_concurrent_per_host: Option<usize>,
+    semaphores: Mutex<HashMap<String, Arc<Semaphore>>>,
+    max_consecutive_failures: Option<u32>,
+    circuit: Mutex<HashMap<String, CircuitState>>,
+    max_campaign_requests: Option<u64>,
+    campaign_requests: AtomicU64,
 }
 
 impl HostRateLimiter {
@@ -666,19 +878,114 @@ impl HostRateLimiter {
         Self {
             per_second: per_second.filter(|rate| *rate > 0.0),
             hosts: Mutex::new(HashMap::new()),
+            max_concurrent_per_host: None,
+            semaphores: Mutex::new(HashMap::new()),
+            max_consecutive_failures: None,
+            circuit: Mutex::new(HashMap::new()),
+            max_campaign_requests: None,
+            campaign_requests: AtomicU64::new(0),
         }
+    }
+
+    pub fn with_pacing_limits(
+        mut self,
+        max_concurrent_per_host: Option<usize>,
+        max_consecutive_failures: Option<u32>,
+        max_campaign_requests: Option<u64>,
+    ) -> Self {
+        self.max_concurrent_per_host = max_concurrent_per_host.filter(|limit| *limit > 0);
+        self.max_consecutive_failures = max_consecutive_failures.filter(|limit| *limit > 0);
+        self.max_campaign_requests = max_campaign_requests.filter(|limit| *limit > 0);
+        self
     }
 
     pub async fn acquire(&self, target: &str) {
         self.limiter_for(target).acquire().await;
     }
 
+    pub async fn acquire_permit(&self, target: &str) -> Result<HostPermit, String> {
+        self.circuit_allows(target)?;
+        self.reserve_campaign_request()?;
+        self.limiter_for(target).acquire().await;
+        let permit = match self.semaphore_for(target) {
+            Some(semaphore) => Some(
+                semaphore
+                    .acquire_owned()
+                    .await
+                    .map_err(|_| "host concurrency limiter closed".to_string())?,
+            ),
+            None => None,
+        };
+        Ok(HostPermit { _permit: permit })
+    }
+
+    pub fn circuit_allows(&self, key: &str) -> Result<(), String> {
+        let circuit = self
+            .circuit
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(state) = circuit.get(key) {
+            if state.open_until.is_some_and(|until| Instant::now() < until) {
+                return Err(format!(
+                    "circuit_breaker_open: repeated throttling or authentication failures for {key}"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn record_failure(&self, key: &str) {
+        let Some(limit) = self.max_consecutive_failures else {
+            return;
+        };
+        let mut circuit = self
+            .circuit
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let state = circuit.entry(key.to_string()).or_default();
+        state.failures = state.failures.saturating_add(1);
+        if state.failures >= limit {
+            state.open_until = Some(Instant::now() + CIRCUIT_COOLDOWN);
+        }
+    }
+
+    pub fn record_circuit_success(&self, key: &str) {
+        let mut circuit = self
+            .circuit
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        circuit.remove(key);
+    }
+
     pub fn record_throttle(&self, target: &str, retry_after: Option<Duration>) {
         self.limiter_for(target).record_throttle(retry_after);
+        self.record_failure(target);
     }
 
     pub fn record_success(&self, target: &str) {
         self.limiter_for(target).record_success();
+        self.record_circuit_success(target);
+    }
+
+    fn reserve_campaign_request(&self) -> Result<(), String> {
+        let Some(max) = self.max_campaign_requests else {
+            return Ok(());
+        };
+        loop {
+            let current = self.campaign_requests.load(Ordering::SeqCst);
+            if current >= max {
+                return Err(format!(
+                    "campaign_request_cap_reached: limit {max} requests reached"
+                ));
+            }
+            if self
+                .campaign_requests
+                .compare_exchange(current, current + 1, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+            {
+                return Ok(());
+            }
+        }
     }
 
     fn limiter_for(&self, target: &str) -> Arc<RateLimiter> {
@@ -693,11 +1000,86 @@ impl HostRateLimiter {
                 .or_insert_with(|| Arc::new(RateLimiter::new(self.per_second))),
         )
     }
+
+    fn semaphore_for(&self, target: &str) -> Option<Arc<Semaphore>> {
+        let limit = self.max_concurrent_per_host?;
+        let host = host_of(target);
+        let mut semaphores = self
+            .semaphores
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        Some(Arc::clone(
+            semaphores
+                .entry(host)
+                .or_insert_with(|| Arc::new(Semaphore::new(limit))),
+        ))
+    }
 }
 
 pub fn host_of(target: &str) -> String {
     let (host, _) = split_target(target);
     host.unwrap_or_else(|| "local".to_string())
+}
+
+#[derive(Debug, Default)]
+pub struct MutationLeases {
+    leases: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+}
+
+impl MutationLeases {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub async fn acquire(&self, method: &str, url: &str) -> Option<OwnedMutexGuard<()>> {
+        if !matches!(
+            method.to_ascii_uppercase().as_str(),
+            "POST" | "PUT" | "PATCH" | "DELETE"
+        ) {
+            return None;
+        }
+        let key = mutation_lease_key(url)?;
+        let lease = {
+            let mut leases = self
+                .leases
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            Arc::clone(
+                leases
+                    .entry(key)
+                    .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+            )
+        };
+        Some(lease.lock_owned().await)
+    }
+}
+
+pub fn global_mutation_leases() -> &'static MutationLeases {
+    static LEASES: OnceLock<MutationLeases> = OnceLock::new();
+    LEASES.get_or_init(MutationLeases::new)
+}
+
+pub async fn acquire_mutation_lease(method: &str, url: &str) -> Option<OwnedMutexGuard<()>> {
+    global_mutation_leases().acquire(method, url).await
+}
+
+pub fn mutation_lease_key(url: &str) -> Option<String> {
+    let parsed = Url::parse(url).ok()?;
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    let port = parsed
+        .port()
+        .map(|port| format!(":{port}"))
+        .unwrap_or_default();
+    let segments: Vec<&str> = parsed
+        .path()
+        .split('/')
+        .filter(|segment| !segment.is_empty())
+        .collect();
+    if segments.is_empty() {
+        return Some(format!("{host}{port}|/"));
+    }
+    let (id, prefix) = segments.split_last()?;
+    Some(format!("{host}{port}|{}|{id}", prefix.join("/")))
 }
 
 #[cfg(test)]

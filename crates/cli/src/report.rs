@@ -620,6 +620,8 @@ mod tests {
             ingest: harness_core::config::IngestConfig::default(),
             mcp: harness_core::config::McpConfig::default(),
             system_clearance: Default::default(),
+            side_effects: Default::default(),
+            pacing: Default::default(),
             ledger: harness_core::config::LedgerConfig {
                 path: "ledger.db".into(),
             },

@@ -7,7 +7,9 @@ use crate::auth::{RequestTemplate, Role, REQUEST_TIMEOUT};
 use crate::error::AuthError;
 
 const MAX_BODY_CHARS: usize = 64 * 1024;
-const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
+pub const HEADER_TIMEOUT: Duration = Duration::from_secs(2);
+pub const BODY_TIMEOUT: Duration = Duration::from_secs(3);
 
 pub fn client() -> reqwest::Client {
     reqwest::Client::builder()
@@ -111,11 +113,25 @@ pub async fn send(
         request = attach_body(request, &[&role.headers, &template.headers], body);
     }
 
-    let response = request
-        .send()
+    let header_timeout = timeout.min(HEADER_TIMEOUT);
+    let response = tokio::time::timeout(header_timeout, request.send())
         .await
-        .map_err(|err| AuthError::Response(format!("request failed: {err}")))?;
-    probe_from(response).await
+        .map_err(|_| {
+            AuthError::Tarpit(format!(
+                "no response headers within {}ms",
+                header_timeout.as_millis()
+            ))
+        })?
+        .map_err(response_error)?;
+    probe_from(response, timeout.min(BODY_TIMEOUT)).await
+}
+
+fn response_error(err: reqwest::Error) -> AuthError {
+    if err.is_timeout() {
+        AuthError::Tarpit(format!("request timed out: {err}"))
+    } else {
+        AuthError::Response(format!("request failed: {err}"))
+    }
 }
 
 pub async fn send_multipart(
@@ -143,14 +159,23 @@ pub async fn send_multipart(
         request = request.header(name, value);
     }
 
-    let response = request
-        .send()
+    let header_timeout = timeout.min(HEADER_TIMEOUT);
+    let response = tokio::time::timeout(header_timeout, request.send())
         .await
-        .map_err(|err| AuthError::Response(format!("request failed: {err}")))?;
-    probe_from(response).await
+        .map_err(|_| {
+            AuthError::Tarpit(format!(
+                "no response headers within {}ms",
+                header_timeout.as_millis()
+            ))
+        })?
+        .map_err(response_error)?;
+    probe_from(response, timeout.min(BODY_TIMEOUT)).await
 }
 
-async fn probe_from(response: reqwest::Response) -> Result<Probe, AuthError> {
+async fn probe_from(
+    mut response: reqwest::Response,
+    body_timeout: Duration,
+) -> Result<Probe, AuthError> {
     let status = response.status().as_u16();
     let location = response
         .headers()
@@ -167,12 +192,42 @@ async fn probe_from(response: reqwest::Response) -> Result<Probe, AuthError> {
                 .map(|value| (name.as_str().to_ascii_lowercase(), value.to_string()))
         })
         .collect();
-    let raw = response
-        .bytes()
-        .await
-        .map_err(|err| AuthError::Response(format!("cannot read response: {err}")))?;
-    let capped = &raw[..raw.len().min(MAX_BODY_BYTES)];
-    let full = String::from_utf8_lossy(capped).to_string();
+    let deadline = tokio::time::Instant::now() + body_timeout;
+    let mut raw = Vec::new();
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(AuthError::Tarpit(format!(
+                "response body read exceeded {}ms",
+                body_timeout.as_millis()
+            )));
+        }
+        match tokio::time::timeout(remaining, response.chunk()).await {
+            Ok(Ok(Some(chunk))) => {
+                let room = MAX_BODY_BYTES.saturating_sub(raw.len());
+                if room > 0 {
+                    raw.extend_from_slice(&chunk[..room.min(chunk.len())]);
+                }
+                if raw.len() >= MAX_BODY_BYTES {
+                    break;
+                }
+            }
+            Ok(Ok(None)) => break,
+            Ok(Err(err)) if err.is_timeout() => {
+                return Err(AuthError::Tarpit(format!("response body timed out: {err}")))
+            }
+            Ok(Err(err)) => {
+                return Err(AuthError::Response(format!("cannot read response: {err}")))
+            }
+            Err(_) => {
+                return Err(AuthError::Tarpit(format!(
+                    "response body read exceeded {}ms",
+                    body_timeout.as_millis()
+                )))
+            }
+        }
+    }
+    let full = String::from_utf8_lossy(&raw).to_string();
     let body = serde_json::from_str(&full).unwrap_or(Value::Null);
     let bytes = full.len();
     let text: String = full.chars().take(MAX_BODY_CHARS).collect();

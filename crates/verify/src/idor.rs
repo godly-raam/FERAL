@@ -1,5 +1,6 @@
 use async_trait::async_trait;
 
+use harness_core::scope::Scope;
 use harness_core::tool::VulnClass;
 
 use crate::auth::{AuthContext, Role};
@@ -7,18 +8,25 @@ use crate::diff::{diff_json, identity_hits};
 use crate::engine::{Candidate, TargetContext, Verifier};
 use crate::error::VerifyError;
 use crate::http::{self, missing_identifier, with_last_identifier, Probe};
-use crate::proof::{redact_emails, ProofArtifact, ProofKind, Verdict};
+use crate::proof::{redact_emails, reject_tarpit, ProofArtifact, ProofKind, Verdict};
 
 #[derive(Debug, Default)]
 pub struct IdorVerifier {
     client: reqwest::Client,
+    scope: Option<Scope>,
 }
 
 impl IdorVerifier {
     pub fn new() -> Self {
         Self {
             client: http::client(),
+            scope: None,
         }
+    }
+
+    pub fn with_scope(mut self, scope: Scope) -> Self {
+        self.scope = Some(scope);
+        self
     }
 
     async fn probe(
@@ -75,7 +83,10 @@ async fn send_as(
     verifier
         .probe(auth, base, template, role)
         .await
-        .map_err(|err| VerifyError::Response(format!("{label} request failed: {err}")))
+        .map_err(|err| match err {
+            VerifyError::Tarpit(reason) => VerifyError::Tarpit(format!("{label}: {reason}")),
+            other => VerifyError::Response(format!("{label} request failed: {other}")),
+        })
 }
 
 #[async_trait]
@@ -111,7 +122,26 @@ impl Verifier for IdorVerifier {
             )));
         }
 
-        let anon = send_as(
+        let mutating = crate::state_diff::is_mutating(&attack_template, graphql);
+        let read_back = if mutating {
+            crate::state_diff::read_back_template(&attack_template, graphql)
+        } else {
+            None
+        };
+        let attack_url = if attack_template.path.starts_with("http://")
+            || attack_template.path.starts_with("https://")
+        {
+            attack_template.path.clone()
+        } else {
+            format!("{}{}", base.trim_end_matches('/'), attack_template.path)
+        };
+        let _mutation_lease = if mutating {
+            harness_core::scope::acquire_mutation_lease(&attack_template.method, &attack_url).await
+        } else {
+            None
+        };
+
+        let anon = match send_as(
             self,
             auth,
             base,
@@ -119,8 +149,23 @@ impl Verifier for IdorVerifier {
             &Role::anon(),
             "anonymous control",
         )
-        .await?;
+        .await
+        {
+            Ok(probe) => probe,
+            Err(err) => return reject_tarpit(err).map(Some),
+        };
         if crate::graphql::success(&anon, graphql) {
+            if let Some(warning) = crate::decoy::canary_warning(
+                &self.client,
+                auth,
+                self.scope.as_ref(),
+                base,
+                crate::graphql::payload(&anon, graphql),
+            )
+            .await
+            {
+                return Ok(Some(Verdict::likely(warning)));
+            }
             return Ok(Some(Verdict::rejected(format!(
                 "no authentication boundary: {} {} answered HTTP {} without a session",
                 attack_template.method, attack_path, anon.status
@@ -132,16 +177,12 @@ impl Verifier for IdorVerifier {
                 anon.status
             ))));
         }
-
-        let mutating = crate::state_diff::is_mutating(&attack_template, graphql);
-        let read_back = if mutating {
-            crate::state_diff::read_back_template(&attack_template, graphql)
-        } else {
-            None
-        };
         let owner_template = read_back.as_ref().unwrap_or(&attack_template);
         let owner_path = owner_template.path.clone();
-        let b_view = send_as(self, auth, base, owner_template, &b, "owner control").await?;
+        let b_view = match send_as(self, auth, base, owner_template, &b, "owner control").await {
+            Ok(probe) => probe,
+            Err(err) => return reject_tarpit(err).map(Some),
+        };
         if !crate::graphql::success(&b_view, graphql)
             || identity_hits(crate::graphql::payload(&b_view, graphql), &b_identifiers).is_empty()
         {
@@ -152,7 +193,10 @@ impl Verifier for IdorVerifier {
         }
         let pre_state = crate::graphql::payload(&b_view, graphql).clone();
 
-        let attack = send_as(self, auth, base, &attack_template, &a, "cross-account").await?;
+        let attack = match send_as(self, auth, base, &attack_template, &a, "cross-account").await {
+            Ok(probe) => probe,
+            Err(err) => return reject_tarpit(err).map(Some),
+        };
         if !crate::graphql::success(&attack, graphql) {
             return Ok(Some(Verdict::rejected(format!(
                 "cross-account denied: {} {} as {} returned HTTP {}",
@@ -162,22 +206,45 @@ impl Verifier for IdorVerifier {
         let mut state_step = None;
         if let Some(read) = &read_back {
             let post_view =
-                send_as(self, auth, base, read, &b, "post-mutation state control").await?;
+                match send_as(self, auth, base, read, &b, "post-mutation state control").await {
+                    Ok(probe) => probe,
+                    Err(err) => return reject_tarpit(err).map(Some),
+                };
             let post_state = if graphql {
                 crate::graphql::payload(&post_view, graphql)
             } else {
                 &post_view.body
             };
-            if !crate::state_diff::state_changed(&pre_state, post_state) {
-                return Ok(Some(Verdict::rejected(format!(
-                    "no_state_mutation: {} {} returned HTTP {} to {} but owner state re-read stayed identical (pre HTTP {}, post HTTP {})",
-                    attack_template.method,
-                    attack_path,
-                    attack.status,
-                    a.name,
-                    b_view.status,
-                    post_view.status
-                ))));
+            match crate::state_diff::mutation_check(
+                &attack_template,
+                graphql,
+                &pre_state,
+                post_state,
+            ) {
+                crate::state_diff::MutationCheck::Unchanged => {
+                    return Ok(Some(Verdict::rejected(format!(
+                        "no_state_mutation: {} {} returned HTTP {} to {} but owner state re-read stayed identical (pre HTTP {}, post HTTP {})",
+                        attack_template.method,
+                        attack_path,
+                        attack.status,
+                        a.name,
+                        b_view.status,
+                        post_view.status
+                    ))));
+                }
+                crate::state_diff::MutationCheck::Unattributed => {
+                    let diff = diff_json(
+                        &crate::state_diff::normalize_volatile(&pre_state),
+                        &crate::state_diff::normalize_volatile(post_state),
+                    );
+                    return Ok(Some(Verdict::likely(format!(
+                        "unattributed_state_change: {} {} changed owner state ({}) but the diff does not reflect the probe payload",
+                        attack_template.method,
+                        attack_path,
+                        diff.summary(4)
+                    ))));
+                }
+                crate::state_diff::MutationCheck::Attributed => {}
             }
             state_step = Some(format!(
                 "State differential: owner re-read {} {} before HTTP {} and after HTTP {} changed",
@@ -216,7 +283,10 @@ impl Verifier for IdorVerifier {
             path: own_path.clone(),
             ..own_template
         };
-        let own = send_as(self, auth, base, &own_template, &a, "own-object control").await?;
+        let own = match send_as(self, auth, base, &own_template, &a, "own-object control").await {
+            Ok(probe) => probe,
+            Err(err) => return reject_tarpit(err).map(Some),
+        };
         if !crate::graphql::success(&own, graphql) {
             return Ok(Some(Verdict::rejected(format!(
                 "own-object control failed: {} returned HTTP {} to its owner",
@@ -252,8 +322,19 @@ impl Verifier for IdorVerifier {
                     path: path.clone(),
                     ..attack_template.clone()
                 };
-                let missing =
-                    send_as(self, auth, base, &template, &a, "missing-object control").await?;
+                let missing = match send_as(
+                    self,
+                    auth,
+                    base,
+                    &template,
+                    &a,
+                    "missing-object control",
+                )
+                .await
+                {
+                    Ok(probe) => probe,
+                    Err(err) => return reject_tarpit(err).map(Some),
+                };
                 let missing_payload = crate::graphql::payload(&missing, graphql);
                 let repeated = crate::graphql::success(&missing, graphql)
                     && identity_hits(missing_payload, &b_identifiers)
@@ -327,8 +408,22 @@ missing-object control: {}; cross-account parity: response matches {}'s own-obje
                 candidate.technique
             ),
         ]);
-        let proof =
+        if let Some(warning) = crate::decoy::canary_warning(
+            &self.client,
+            auth,
+            self.scope.as_ref(),
+            base,
+            attack_payload,
+        )
+        .await
+        {
+            return Ok(Some(Verdict::likely(warning)));
+        }
+        let mut proof =
             ProofArtifact::new(ProofKind::DataLeak, redact_emails(&eval), steps)?.with_curl(curl);
+        if let Some(warning) = crate::decoy::static_credential_warning(attack_payload) {
+            proof = proof.with_warning(warning);
+        }
         Ok(Some(Verdict::Confirmed(proof)))
     }
 }

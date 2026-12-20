@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use serde_json::{json, Value};
 
 use crate::auth::RequestTemplate;
@@ -90,6 +92,182 @@ pub fn read_back_template(
 
 pub fn state_changed(pre: &Value, post: &Value) -> bool {
     !diff_json(&normalize_volatile(pre), &normalize_volatile(post)).equal
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MutationCheck {
+    Unchanged,
+    Attributed,
+    Unattributed,
+}
+
+fn collect_scalar_values(value: &Value, out: &mut Vec<String>) {
+    match value {
+        Value::String(text) => {
+            if !text.trim().is_empty() {
+                out.push(text.clone());
+            }
+        }
+        Value::Number(number) => out.push(number.to_string()),
+        Value::Bool(flag) => out.push(flag.to_string()),
+        Value::Array(items) => {
+            for item in items {
+                collect_scalar_values(item, out);
+            }
+        }
+        Value::Object(map) => {
+            for child in map.values() {
+                collect_scalar_values(child, out);
+            }
+        }
+        Value::Null => {}
+    }
+}
+
+fn collect_graphql_literals(query: &str, out: &mut Vec<String>) {
+    let chars: Vec<char> = query.chars().collect();
+    let mut index = 0usize;
+    while index < chars.len() {
+        let ch = chars[index];
+        if ch == '"' {
+            index += 1;
+            let mut literal = String::new();
+            while index < chars.len() {
+                let next = chars[index];
+                if next == '\\' && index + 1 < chars.len() {
+                    literal.push(chars[index + 1]);
+                    index += 2;
+                    continue;
+                }
+                if next == '"' {
+                    break;
+                }
+                literal.push(next);
+                index += 1;
+            }
+            if !literal.trim().is_empty() {
+                out.push(literal);
+            }
+        } else if ch.is_ascii_digit()
+            || (ch == '-'
+                && chars
+                    .get(index + 1)
+                    .is_some_and(|next| next.is_ascii_digit()))
+        {
+            let start = index;
+            index += 1;
+            while index < chars.len()
+                && (chars[index].is_ascii_digit()
+                    || chars[index] == '.'
+                    || chars[index] == 'e'
+                    || chars[index] == 'E'
+                    || chars[index] == '+')
+            {
+                index += 1;
+            }
+            let literal: String = chars[start..index].iter().collect();
+            if literal != "0" && literal != "1" {
+                out.push(literal);
+            }
+            continue;
+        }
+        index += 1;
+    }
+}
+
+pub fn payload_values(template: &RequestTemplate, graphql_request: bool) -> Vec<String> {
+    let mut values = Vec::new();
+    if let Some(body) = &template.body {
+        if graphql_request {
+            if let Some(variables) = body.get("variables") {
+                collect_scalar_values(variables, &mut values);
+            }
+            if let Some(query) = body.get("query").and_then(Value::as_str) {
+                collect_graphql_literals(query, &mut values);
+            }
+            if let Value::Object(map) = body {
+                for (key, value) in map {
+                    if key != "query" && key != "variables" {
+                        collect_scalar_values(value, &mut values);
+                    }
+                }
+            }
+        } else {
+            collect_scalar_values(body, &mut values);
+        }
+    }
+    if let Some((_, query)) = template.path.split_once('?') {
+        for (_, value) in url::form_urlencoded::parse(query.as_bytes()) {
+            if !value.trim().is_empty() {
+                values.push(value.into_owned());
+            }
+        }
+    }
+    values.sort();
+    values.dedup();
+    values
+}
+
+fn flatten_scalars(value: &Value, path: String, out: &mut BTreeMap<String, String>) {
+    match value {
+        Value::Object(map) => {
+            for (key, child) in map {
+                flatten_scalars(child, format!("{path}.{key}"), out);
+            }
+        }
+        Value::Array(items) => {
+            for (index, child) in items.iter().enumerate() {
+                flatten_scalars(child, format!("{path}[{index}]"), out);
+            }
+        }
+        Value::String(text) => {
+            out.insert(path, text.clone());
+        }
+        Value::Number(number) => {
+            out.insert(path, number.to_string());
+        }
+        Value::Bool(flag) => {
+            out.insert(path, flag.to_string());
+        }
+        Value::Null => {
+            out.insert(path, "null".to_string());
+        }
+    }
+}
+
+fn payload_matches(observed: &str, payload: &str) -> bool {
+    observed == payload || (payload.len() >= 3 && observed.contains(payload))
+}
+
+pub fn mutation_check(
+    template: &RequestTemplate,
+    graphql_request: bool,
+    pre: &Value,
+    post: &Value,
+) -> MutationCheck {
+    let pre_normal = normalize_volatile(pre);
+    let post_normal = normalize_volatile(post);
+    if diff_json(&pre_normal, &post_normal).equal {
+        return MutationCheck::Unchanged;
+    }
+    let payloads = payload_values(template, graphql_request);
+    if payloads.is_empty() {
+        return MutationCheck::Unattributed;
+    }
+    let mut before = BTreeMap::new();
+    let mut after = BTreeMap::new();
+    flatten_scalars(&pre_normal, "$".to_string(), &mut before);
+    flatten_scalars(&post_normal, "$".to_string(), &mut after);
+    for (path, value) in &after {
+        if before.get(path) != Some(value)
+            && payloads
+                .iter()
+                .any(|payload| payload_matches(value, payload))
+        {
+            return MutationCheck::Attributed;
+        }
+    }
+    MutationCheck::Unattributed
 }
 
 fn volatile_key(key: &str) -> bool {

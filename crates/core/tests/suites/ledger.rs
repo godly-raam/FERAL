@@ -4,7 +4,8 @@ use std::process::Command;
 use std::str::FromStr;
 
 use harness_core::ledger::{
-    AttemptResult, Ledger, LedgerEntry, LlmTrace, ProofRecord, ResourceObject, MAX_REJECTION_DELTAS,
+    redact_secrets, AttemptResult, Ledger, LedgerEntry, LlmTrace, ProofRecord, ResourceObject,
+    MAX_REJECTION_DELTAS,
 };
 use harness_core::task_graph::{
     summarize_response, ResponseSummaryInput, TaskGraph, TaskNode, TaskStatus,
@@ -496,4 +497,187 @@ triage_api_key_env = "TRIAGE_KEY"
         Some("http://127.0.0.1:9999/v1")
     );
     assert_eq!(configured.triage_api_key_env.as_deref(), Some("TRIAGE_KEY"));
+}
+
+#[tokio::test]
+async fn probe_markers_use_deterministic_feral_prefix_and_are_tracked() {
+    let ledger = Ledger::in_memory().await.expect("ledger");
+    let first = ledger
+        .allocate_probe_marker("callback_nonce")
+        .await
+        .expect("first marker");
+    let second = ledger
+        .allocate_probe_marker("callback_control")
+        .await
+        .expect("second marker");
+    let first_parts: Vec<&str> = first.split('-').collect();
+    let second_parts: Vec<&str> = second.split('-').collect();
+    assert_eq!(first_parts.len(), 3, "{first}");
+    assert_eq!(first_parts[0], "feral");
+    assert_eq!(first_parts[2], "1");
+    assert_eq!(second_parts[0], "feral");
+    assert_eq!(second_parts[2], "2");
+    assert_eq!(first_parts[1], second_parts[1]);
+    assert!(!first_parts[1].is_empty());
+    let records = ledger.probe_markers().await.expect("markers");
+    assert_eq!(records.len(), 2);
+    assert_eq!(records[0].marker, first);
+    assert_eq!(records[0].kind, "callback_nonce");
+    assert_eq!(records[1].marker, second);
+    assert_eq!(records[1].kind, "callback_control");
+    assert!(ledger.probe_marker_tracked(&first).await.expect("tracked"));
+    assert!(!ledger
+        .probe_marker_tracked("feral-unexpected-999")
+        .await
+        .expect("tracked check"));
+}
+
+#[test]
+fn redact_secrets_masks_cloud_env_and_api_key_patterns() {
+    let raw = "Authorization: Bearer raw-bearer-secret\nCookie: sid=raw-cookie-secret; csrf=raw-csrf\nSet-Cookie: session=raw-set-cookie; HttpOnly\nX-API-Key: raw-api-key\njwt eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.raw-sig\nAWS_SECRET_ACCESS_KEY=raw-aws-secret\n{\"AWS_SECRET_ACCESS_KEY\":\"raw-json-aws\"}\nkey sk-live-rawkey123456\ngithub ghp_abcdefghijklmnopqrstuvwxyz012345";
+    let masked = redact_secrets(raw);
+    for secret in [
+        "raw-bearer-secret",
+        "raw-cookie-secret",
+        "raw-csrf",
+        "raw-set-cookie",
+        "raw-api-key",
+        "eyJhbGciOiJIUzI1NiJ9",
+        "raw-sig",
+        "raw-aws-secret",
+        "raw-json-aws",
+        "sk-live-rawkey123456",
+        "ghp_abcdefghijklmnopqrstuvwxyz012345",
+    ] {
+        assert!(!masked.contains(secret), "leaked {secret}: {masked}");
+    }
+    assert!(masked.contains("AWS_SECRET_ACCESS_KEY=<redacted>"));
+    assert!(masked.contains("<redacted-token>"));
+    assert!(masked.contains("<redacted-jwt>"));
+}
+
+#[test]
+fn redact_secrets_preserves_benign_ids_and_placeholder_source_snippets() {
+    let benign = "task-123 risk-score sk-button ghp_short \"risk-score\":\"high\"\nconst payload = {\"password\":\"string\",\"token\":\"{token}\",\"id\":\"task-123\"};";
+    let masked = redact_secrets(benign);
+    assert_eq!(masked, benign);
+}
+
+async fn spawn_mock_llm(
+    response_body: &'static str,
+) -> (String, std::sync::Arc<tokio::sync::Mutex<String>>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("mock llm bind");
+    let address = listener.local_addr().expect("mock llm addr");
+    let captured = std::sync::Arc::new(tokio::sync::Mutex::new(String::new()));
+    let store = std::sync::Arc::clone(&captured);
+    tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.expect("mock llm accept");
+        let mut buffer = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let mut header_end = None;
+        let mut content_length = 0usize;
+        loop {
+            let read = socket.read(&mut chunk).await.expect("mock llm read");
+            if read == 0 {
+                break;
+            }
+            buffer.extend_from_slice(&chunk[..read]);
+            if header_end.is_none() {
+                if let Some(position) = buffer.windows(4).position(|window| window == b"\r\n\r\n") {
+                    header_end = Some(position + 4);
+                    let headers = String::from_utf8_lossy(&buffer[..position]);
+                    for line in headers.lines() {
+                        if let Some(value) =
+                            line.to_ascii_lowercase().strip_prefix("content-length:")
+                        {
+                            content_length = value.trim().parse().unwrap_or(0);
+                        }
+                    }
+                }
+            }
+            if let Some(end) = header_end {
+                if buffer.len() >= end + content_length {
+                    break;
+                }
+            }
+        }
+        let end = header_end.unwrap_or(0);
+        let body_end = (end + content_length).min(buffer.len());
+        let body = String::from_utf8_lossy(&buffer[end..body_end]).to_string();
+        *store.lock().await = body;
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            response_body.len(),
+            response_body
+        );
+        let _ = socket.write_all(response.as_bytes()).await;
+    });
+    (format!("http://{address}"), captured)
+}
+
+#[tokio::test]
+async fn outbound_llm_requests_redact_secrets_before_network() {
+    use harness_core::planner::{
+        AnthropicProvider, LlmProvider, LlmRequest, OpenAiCompatibleProvider,
+    };
+    use serde_json::json;
+
+    let raw = "Authorization: Bearer outbound-bearer-secret\nCookie: sid=outbound-cookie-secret\nSet-Cookie: token=outbound-set-cookie; HttpOnly\nX-API-Key: outbound-api-key\nAuthorization: Bearer outbound-bearer-secret\njwt eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.outbound-jwt-sig\nAWS_SECRET_ACCESS_KEY=outbound-aws-secret sk-live-outbound123456 ghp_abcdefghijklmnopqrstuvwxyz012345";
+    let request = || LlmRequest {
+        system: format!("system {raw}"),
+        user: format!("user {raw}"),
+        tool_name: "submit_hypotheses".to_string(),
+        tool_description: format!("description {raw}"),
+        tool_schema: json!({ "description": format!("schema {raw}") }),
+        max_tokens: 32,
+        temperature: Some(0.0),
+    };
+
+    let (base, captured) = spawn_mock_llm(
+        r#"{"content":[{"type":"tool_use","name":"submit_hypotheses","input":{"hypotheses":[]}}],"usage":{"input_tokens":1,"output_tokens":2}}"#,
+    )
+    .await;
+    let anthropic = AnthropicProvider::new("provider-api-key", "mock-model").with_base_url(base);
+    let completion = anthropic
+        .complete(request())
+        .await
+        .expect("anthropic complete");
+    assert!(completion.tool_input.is_some());
+    let body = captured.lock().await.clone();
+    assert_llm_body_redacted(&body);
+
+    let (base, captured) =
+        spawn_mock_llm(r#"{"choices":[{"message":{"content":"ok"}}],"usage":{"total_tokens":2}}"#)
+            .await;
+    let openai =
+        OpenAiCompatibleProvider::new(base, "mock-model", Some("provider-api-key".to_string()));
+    openai.complete(request()).await.expect("openai complete");
+    let body = captured.lock().await.clone();
+    assert_llm_body_redacted(&body);
+}
+
+fn assert_llm_body_redacted(body: &str) {
+    for secret in [
+        "outbound-bearer-secret",
+        "outbound-cookie-secret",
+        "outbound-set-cookie",
+        "outbound-api-key",
+        "eyJhbGciOiJIUzI1NiJ9",
+        "outbound-jwt-sig",
+        "outbound-aws-secret",
+        "sk-live-outbound123456",
+        "ghp_abcdefghijklmnopqrstuvwxyz012345",
+    ] {
+        assert!(
+            !body.contains(secret),
+            "outbound body leaked {secret}: {body}"
+        );
+    }
+    assert!(body.contains("<redacted-jwt>"), "{body}");
+    assert!(body.contains("<redacted-token>"), "{body}");
+    assert!(body.contains("<redacted>"), "{body}");
 }

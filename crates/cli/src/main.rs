@@ -130,6 +130,17 @@ enum Command {
         state: Option<PathBuf>,
         #[arg(long, default_value = "127.0.0.1:8081")]
         bind: String,
+        #[arg(
+            long,
+            help = "Explicitly allow a non-loopback bind; requires an auth token"
+        )]
+        allow_remote: bool,
+        #[arg(
+            long = "auth-token",
+            alias = "token",
+            help = "Require this token for dashboard requests; prefer FERAL_DASHBOARD_TOKEN to avoid shell history"
+        )]
+        auth_token: Option<String>,
     },
     /// Render a report from the ledger and proof artifacts
     Report {
@@ -399,9 +410,19 @@ async fn run(cli: Cli) -> Result<(), HarnessError> {
             config,
             state,
             bind,
+            allow_remote,
+            auth_token,
         } => {
             let resolved = project::resolve(config, state)?;
-            serve(&resolved.config, resolved.state.as_deref(), &bind).await
+            let token = auth_token.or_else(|| std::env::var("FERAL_DASHBOARD_TOKEN").ok());
+            serve(
+                &resolved.config,
+                resolved.state.as_deref(),
+                &bind,
+                allow_remote,
+                token.as_deref(),
+            )
+            .await
         }
         Command::Report {
             config,
@@ -965,6 +986,7 @@ impl CandidateVerifier for EngineVerifier {
 fn configure_engine(
     config: &EngagementConfig,
     engine: VerificationEngine,
+    ledger: Option<Ledger>,
 ) -> Result<VerificationEngine, HarnessError> {
     let rate = config
         .scope
@@ -973,32 +995,49 @@ fn configure_engine(
         .or(config.agents.requests_per_second);
     let auth = AuthContext::from_config(&config.verify.auth)
         .map_err(|err| HarnessError::Config(format!("auth roles: {err}")))?
-        .with_rate_limit(rate);
+        .with_pacing(&config.pacing, rate)
+        .with_side_effects(config.side_effects.policy());
     let mut engine = engine;
+    let guard_scope = Scope::new(config.scope.targets.clone())
+        .with_exclude(config.scope.exclude.clone())
+        .with_side_effects(config.side_effects.policy());
     if config.verify.code_image.is_some() {
-        let chain = ChainVerifier::new().with_scope(
-            Scope::new(config.scope.targets.clone()).with_exclude(config.scope.exclude.clone()),
-        );
+        let mut chain = ChainVerifier::new().with_scope(guard_scope.clone());
+        if let Some(ledger) = &ledger {
+            chain = chain.with_ledger(ledger.clone());
+        }
         engine = engine.with_verifier(Box::new(chain));
     }
-    engine = engine.with_verifier(Box::new(IdorVerifier::new()));
+    engine = engine.with_verifier(Box::new(
+        IdorVerifier::new().with_scope(guard_scope.clone()),
+    ));
     let mut callback = CallbackVerifier::new();
     if config.verify.oast.is_interactsh() {
         callback = callback.with_oast(config.verify.oast.clone());
     }
+    if let Some(ledger) = &ledger {
+        callback = callback.with_ledger(ledger.clone());
+    }
+    let mut code_exec = CodeExecVerifier::new();
+    if let Some(ledger) = &ledger {
+        code_exec = code_exec.with_ledger(ledger.clone());
+    }
     Ok(engine
         .with_verifier(Box::new(callback))
-        .with_verifier(Box::new(AuthBypassVerifier::new()))
-        .with_verifier(Box::new(CodeExecVerifier::new()))
+        .with_verifier(Box::new(AuthBypassVerifier::new().with_scope(guard_scope)))
+        .with_verifier(Box::new(code_exec))
         .with_auth(auth))
 }
 
 pub(crate) fn build_engine(
     config: &EngagementConfig,
     sandbox: Sandbox,
+    ledger: Option<Ledger>,
 ) -> Result<VerificationEngine, HarnessError> {
     let sandbox = sandbox.with_hardening(config.verify.sandbox.clone());
-    let scope = Scope::new(config.scope.targets.clone()).with_exclude(config.scope.exclude.clone());
+    let scope = Scope::new(config.scope.targets.clone())
+        .with_exclude(config.scope.exclude.clone())
+        .with_side_effects(config.side_effects.policy());
     let engine = match &config.verify.code_image {
         Some(image) => {
             let root = config
@@ -1013,14 +1052,17 @@ pub(crate) fn build_engine(
         }
         None => VerificationEngine::new(sandbox, Box::new(ChainVerifier::new().with_scope(scope))),
     };
-    configure_engine(config, engine)
+    configure_engine(config, engine, ledger)
 }
 
 fn build_engine_direct(
     config: &EngagementConfig,
     base_url: String,
+    ledger: Option<Ledger>,
 ) -> Result<VerificationEngine, HarnessError> {
-    let scope = Scope::new(config.scope.targets.clone()).with_exclude(config.scope.exclude.clone());
+    let scope = Scope::new(config.scope.targets.clone())
+        .with_exclude(config.scope.exclude.clone())
+        .with_side_effects(config.side_effects.policy());
     let engine = match &config.verify.code_image {
         Some(image) => {
             let root = config
@@ -1037,7 +1079,7 @@ fn build_engine_direct(
             VerificationEngine::direct(base_url, Box::new(ChainVerifier::new().with_scope(scope)))
         }
     };
-    configure_engine(config, engine)
+    configure_engine(config, engine, ledger)
 }
 
 struct EmptyPlanner;
@@ -1067,7 +1109,11 @@ pub(crate) async fn run_engagement(
     let verifier = if run_planner {
         if let Some(base) = &config.verify.direct_base {
             Some(Arc::new(EngineVerifier {
-                engine: Arc::new(build_engine_direct(config, base.clone())?),
+                engine: Arc::new(build_engine_direct(
+                    config,
+                    base.clone(),
+                    Some(ledger.clone()),
+                )?),
             }) as Arc<dyn CandidateVerifier>)
         } else {
             let sandbox = Sandbox::connect(
@@ -1078,7 +1124,7 @@ pub(crate) async fn run_engagement(
             .await;
             match sandbox {
                 Ok(sandbox) => Some(Arc::new(EngineVerifier {
-                    engine: Arc::new(build_engine(config, sandbox)?),
+                    engine: Arc::new(build_engine(config, sandbox, Some(ledger.clone()))?),
                 }) as Arc<dyn CandidateVerifier>),
                 Err(err) => {
                     tracing::warn!(%err, "verification sandbox unavailable; candidates stay pending");
@@ -1094,7 +1140,11 @@ pub(crate) async fn run_engagement(
         .with_max_concurrency(config.agents.max_concurrency)
         .with_task_timeout(Duration::from_secs(config.agents.task_timeout_secs))
         .with_max_iterations(config.agents.max_iterations)
-        .with_rate_limit(config.agents.requests_per_second)
+        .with_rate_limit(
+            config
+                .pacing
+                .rate_per_second(config.agents.requests_per_second),
+        )
         .with_skills(skills_for(config))
         .with_discovery_tools({
             let mut tools: Vec<String> = config
@@ -1126,8 +1176,15 @@ pub(crate) async fn run_engagement(
         project::Workflow::Matrix | project::Workflow::DeepChain | project::Workflow::Full
     );
     if attach_sweeper && !config.verify.auth.roles.is_empty() {
+        let sweep_rate = config
+            .scope
+            .max_requests_per_sec
+            .map(f64::from)
+            .or(config.agents.requests_per_second);
         let sweep_auth = AuthContext::from_config(&config.verify.auth)
-            .map_err(|err| HarnessError::Config(format!("auth roles: {err}")))?;
+            .map_err(|err| HarnessError::Config(format!("auth roles: {err}")))?
+            .with_pacing(&config.pacing, sweep_rate)
+            .with_side_effects(config.side_effects.policy());
         let mut sweep = MatrixSweep::new(sweep_auth);
         if let Some(triage) = build_triage_provider(config)? {
             sweep = sweep.with_triage(Arc::new(LlmSensitivityTriage::new(triage)));
@@ -1139,7 +1196,8 @@ pub(crate) async fn run_engagement(
         .with_exclude(config.scope.exclude.clone())
         .with_rate_limit(config.scope.max_requests_per_sec)
         .with_authorization(config.scope.authorization().map_err(HarnessError::Config)?)
-        .with_destructive(config.scope.allow_destructive);
+        .with_destructive(config.scope.allow_destructive)
+        .with_side_effects(config.side_effects.policy());
     let mut enabled_tools = config.tools.enabled.clone();
     for custom in &config.tools.custom {
         if !enabled_tools.contains(&custom.name) {
@@ -1233,6 +1291,62 @@ impl VerifyStats {
     }
 }
 
+fn side_effect_reason(
+    config: &EngagementConfig,
+    setup: &Option<String>,
+    location: &str,
+    policy: &Scope,
+) -> Option<String> {
+    if let Some(raw) = setup {
+        if let Ok(setup) = serde_json::from_str::<harness_core::chain::ChainSetup>(raw) {
+            let target = if setup.location.starts_with("http://")
+                || setup.location.starts_with("https://")
+            {
+                setup.location.clone()
+            } else {
+                format!(
+                    "{}{}",
+                    config
+                        .scope
+                        .targets
+                        .first()
+                        .map(String::as_str)
+                        .unwrap_or("")
+                        .trim_end_matches('/'),
+                    setup.location
+                )
+            };
+            let body = setup
+                .body
+                .as_deref()
+                .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok());
+            if let Err(err) = policy.check_side_effects(&setup.method, &target, body.as_ref()) {
+                return Some(err.to_string());
+            }
+        }
+    }
+    let template = RequestTemplate::from_location(location).ok()?;
+    let target = if template.path.starts_with("http://") || template.path.starts_with("https://") {
+        template.path.clone()
+    } else {
+        format!(
+            "{}{}",
+            config
+                .scope
+                .targets
+                .first()
+                .map(String::as_str)
+                .unwrap_or("")
+                .trim_end_matches('/'),
+            template.path
+        )
+    };
+    policy
+        .check_side_effects(&template.method, &target, template.body.as_ref())
+        .err()
+        .map(|err| err.to_string())
+}
+
 fn matching_hypothesis_key(hypotheses: &[HypothesisRecord], entry: &LedgerEntry) -> Option<String> {
     let template = RequestTemplate::from_location(&entry.endpoint_or_target).ok()?;
     let route = route_template(&template.path);
@@ -1303,7 +1417,8 @@ pub(crate) async fn verify_config(config: &EngagementConfig) -> Result<VerifySta
     let policy = Scope::new(config.scope.targets.clone())
         .with_exclude(config.scope.exclude.clone())
         .with_authorization(config.scope.authorization().map_err(HarnessError::Config)?)
-        .with_destructive(config.scope.allow_destructive);
+        .with_destructive(config.scope.allow_destructive)
+        .with_side_effects(config.side_effects.policy());
     if let Some(violation) = policy.time_violation(time::OffsetDateTime::now_utc()) {
         return Err(HarnessError::Config(format!(
             "engagement authorization policy: {violation}"
@@ -1334,7 +1449,7 @@ pub(crate) async fn verify_config(config: &EngagementConfig) -> Result<VerifySta
     )
     .await
     .map_err(|err| HarnessError::Config(format!("verification sandbox unavailable: {err}")))?;
-    let engine = Arc::new(build_engine(config, sandbox)?);
+    let engine = Arc::new(build_engine(config, sandbox, Some(ledger.clone()))?);
     let ledger = Arc::new(ledger);
     let has_graphql = !config.ingest.graphql.is_empty()
         || candidates
@@ -1366,6 +1481,21 @@ pub(crate) async fn verify_config(config: &EngagementConfig) -> Result<VerifySta
                 "blocked {} [{}]: engagement authorization policy {violation}",
                 entry.endpoint_or_target, entry.hypothesis
             );
+            continue;
+        }
+        let blocked = side_effect_reason(config, &entry.setup, &entry.endpoint_or_target, &policy);
+        if let Some(reason) = blocked {
+            let proof = ProofRecord::new(
+                entry.id,
+                AttemptResult::Rejected,
+                None,
+                reason.clone(),
+                vec!["Side-effect policy gate blocked the request before replay".to_string()],
+            );
+            ledger.record_proof(&proof).await?;
+            ledger.set_result(entry.id, AttemptResult::Rejected).await?;
+            stats.rejected += 1;
+            println!("rejected: {} -- {reason}", entry.endpoint_or_target);
             continue;
         }
         let engine = Arc::clone(&engine);
@@ -1799,7 +1929,19 @@ async fn chain_pass_config(config: &EngagementConfig) -> Result<(), HarnessError
     Ok(())
 }
 
-async fn serve(config_path: &Path, state: Option<&Path>, bind: &str) -> Result<(), HarnessError> {
+async fn serve(
+    config_path: &Path,
+    state: Option<&Path>,
+    bind: &str,
+    allow_remote: bool,
+    auth_token: Option<&str>,
+) -> Result<(), HarnessError> {
+    let options = harness_api::ServeOptions {
+        allow_remote,
+        auth_token: auth_token.map(str::to_string),
+    };
+    harness_api::validate_bind(bind, options.allow_remote, options.auth_token.as_deref())
+        .map_err(|err| HarnessError::Config(format!("dashboard bind refused: {err}")))?;
     let mut config = EngagementConfig::load(config_path)?;
     project::apply_state(&mut config, state);
     let ledger = Ledger::open(&config.ledger.path).await?;
@@ -1807,7 +1949,7 @@ async fn serve(config_path: &Path, state: Option<&Path>, bind: &str) -> Result<(
         "dashboard: http://{bind}  (ledger {}, read-only)",
         config.ledger.path.display()
     );
-    harness_api::serve(ledger, bind)
+    harness_api::serve_with_options(ledger, bind, options)
         .await
         .map_err(|err| HarnessError::Config(format!("dashboard failed: {err}")))
 }
@@ -1894,11 +2036,14 @@ fn build_registry(config: &EngagementConfig) -> Result<ToolRegistry, HarnessErro
                     .max_requests_per_sec
                     .map(f64::from)
                     .or(config.agents.requests_per_second);
-                let mut tool = HttpTool::new().with_rate_limit(rate);
+                let mut tool = HttpTool::new().with_pacing(&config.pacing, rate);
                 if let Some(role) = &config.tools.discovery_role {
-                    let auth = AuthContext::from_config(&config.verify.auth).map_err(|err| {
-                        HarnessError::Config(format!("discovery auth roles: {err}"))
-                    })?;
+                    let auth = AuthContext::from_config(&config.verify.auth)
+                        .map_err(|err| {
+                            HarnessError::Config(format!("discovery auth roles: {err}"))
+                        })?
+                        .with_pacing(&config.pacing, rate)
+                        .with_side_effects(config.side_effects.policy());
                     tool = tool.with_auth_context(Arc::new(auth), role.clone());
                 }
                 for role in &config.verify.auth.roles {
@@ -1934,7 +2079,8 @@ fn build_registry(config: &EngagementConfig) -> Result<ToolRegistry, HarnessErro
         let scope = Scope::new(config.scope.targets.clone())
             .with_exclude(config.scope.exclude.clone())
             .with_authorization(config.scope.authorization().map_err(HarnessError::Config)?)
-            .with_destructive(config.scope.allow_destructive);
+            .with_destructive(config.scope.allow_destructive)
+            .with_side_effects(config.side_effects.policy());
         for custom in &config.tools.custom {
             let executor = DeviceExecutor::new(config.system_clearance.clone(), scope.clone());
             let tool =

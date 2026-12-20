@@ -208,6 +208,8 @@ impl BenchmarkSpec {
             ingest: IngestConfig::default(),
             mcp: McpConfig::default(),
             system_clearance: Default::default(),
+            side_effects: Default::default(),
+            pacing: Default::default(),
             ledger: LedgerConfig {
                 path: self.ledger.clone(),
             },

@@ -22,6 +22,8 @@ pub struct Proof {
     pub evidence: String,
     pub reproducible_steps: Vec<String>,
     pub curl: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -530,6 +532,7 @@ sarif = ["{}"]
             evidence: "cross-account read of basket 7".to_string(),
             reproducible_steps: vec!["GET /rest/basket/7 as user_b".to_string()],
             curl: Some("curl -H 'Authorization: Bearer test' /rest/basket/7".to_string()),
+            warnings: vec!["suspected_decoy: canary baseline matched".to_string()],
         };
         validate(
             &serde_json::to_value(&proof).expect("proof json"),

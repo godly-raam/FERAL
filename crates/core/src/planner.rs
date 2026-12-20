@@ -8,7 +8,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::error::HarnessError;
-use crate::ledger::{AttackSurface, Ledger, LlmTrace};
+use crate::ledger::{redact_secrets, AttackSurface, Ledger, LlmTrace};
 use crate::orchestrator::{route_template, Hypothesis, Planner};
 use crate::scope::Scope;
 use crate::skills::SkillSet;
@@ -42,6 +42,29 @@ pub struct LlmRequest {
     pub tool_schema: Value,
     pub max_tokens: u32,
     pub temperature: Option<f32>,
+}
+
+fn redact_json(value: Value) -> Value {
+    match value {
+        Value::String(text) => Value::String(redact_secrets(&text)),
+        Value::Array(items) => Value::Array(items.into_iter().map(redact_json).collect()),
+        Value::Object(map) => Value::Object(
+            map.into_iter()
+                .map(|(key, value)| (key, redact_json(value)))
+                .collect(),
+        ),
+        other => other,
+    }
+}
+
+impl LlmRequest {
+    pub fn redacted(mut self) -> Self {
+        self.system = redact_secrets(&self.system);
+        self.user = redact_secrets(&self.user);
+        self.tool_description = redact_secrets(&self.tool_description);
+        self.tool_schema = redact_json(self.tool_schema);
+        self
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -105,6 +128,7 @@ impl LlmProvider for AnthropicProvider {
     }
 
     async fn complete(&self, request: LlmRequest) -> Result<LlmCompletion, HarnessError> {
+        let request = request.redacted();
         let body = json!({
             "model": self.model,
             "max_tokens": request.max_tokens,
@@ -244,6 +268,7 @@ impl LlmProvider for OpenAiCompatibleProvider {
     }
 
     async fn complete(&self, request: LlmRequest) -> Result<LlmCompletion, HarnessError> {
+        let request = request.redacted();
         let body = json!({
             "model": self.model,
             "max_tokens": request.max_tokens,
@@ -831,7 +856,8 @@ impl LlmPlanner {
             surface,
             &skill_context,
             self.creativity,
-        );
+        )
+        .redacted();
 
         let prompt = format!("{}\n\n{}", request.system, request.user);
         let started = Instant::now();

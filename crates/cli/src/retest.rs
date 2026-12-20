@@ -39,12 +39,14 @@ pub(crate) async fn run(
         .or(config.agents.requests_per_second);
     let auth = AuthContext::from_config(&config.verify.auth)
         .map_err(|err| HarnessError::Config(format!("auth roles: {err}")))?
-        .with_rate_limit(rate);
+        .with_pacing(&config.pacing, rate)
+        .with_side_effects(config.side_effects.policy());
     let scope = Scope::new(config.scope.targets.clone())
         .with_exclude(config.scope.exclude.clone())
         .with_rate_limit(config.scope.max_requests_per_sec)
         .with_authorization(config.scope.authorization().map_err(HarnessError::Config)?)
-        .with_destructive(config.scope.allow_destructive);
+        .with_destructive(config.scope.allow_destructive)
+        .with_side_effects(config.side_effects.policy());
     if let Some(violation) = scope.time_violation(time::OffsetDateTime::now_utc()) {
         return Err(HarnessError::Config(format!(
             "engagement authorization policy: {violation}"
@@ -155,6 +157,17 @@ pub(crate) async fn retest_proof(
         headers: std::collections::BTreeMap::new(),
         body: None,
     };
+    if let Err(err) = scope.check_side_effects(&request.method, &location, None) {
+        let record = RetestRecord::new(
+            item.proof.id,
+            item.finding.id,
+            RetestOutcome::Error,
+            "side-effect policy blocked the retest request",
+        )
+        .with_error(err.to_string());
+        ledger.record_retest(&record).await?;
+        return Ok(record);
+    }
     let candidate = Candidate {
         target: base.clone(),
         location: location.clone(),
@@ -179,7 +192,8 @@ pub(crate) async fn retest_proof(
         }
     };
 
-    let verdict = dispatch_verifier(&context, &candidate, item.finding.hypothesis).await;
+    let verdict =
+        dispatch_verifier(&context, &candidate, item.finding.hypothesis, scope, ledger).await;
     let record = match verdict {
         Ok(Some(Verdict::Confirmed(artifact))) => RetestRecord::new(
             item.proof.id,
@@ -229,15 +243,41 @@ async fn dispatch_verifier(
     context: &TargetContext,
     candidate: &Candidate,
     class: VulnClass,
+    scope: &Scope,
+    ledger: &Ledger,
 ) -> Result<Option<Verdict>, VerifyError> {
     if candidate.setup.is_some() {
-        return ChainVerifier::new().verify(context, candidate).await;
+        return ChainVerifier::new()
+            .with_scope(scope.clone())
+            .with_ledger(ledger.clone())
+            .verify(context, candidate)
+            .await;
     }
     match class {
-        VulnClass::Idor => IdorVerifier::new().verify(context, candidate).await,
-        VulnClass::AuthBypass => AuthBypassVerifier::new().verify(context, candidate).await,
-        VulnClass::Ssrf => CallbackVerifier::new().verify(context, candidate).await,
-        VulnClass::Rce => CodeExecVerifier::new().verify(context, candidate).await,
+        VulnClass::Idor => {
+            IdorVerifier::new()
+                .with_scope(scope.clone())
+                .verify(context, candidate)
+                .await
+        }
+        VulnClass::AuthBypass => {
+            AuthBypassVerifier::new()
+                .with_scope(scope.clone())
+                .verify(context, candidate)
+                .await
+        }
+        VulnClass::Ssrf => {
+            CallbackVerifier::new()
+                .with_ledger(ledger.clone())
+                .verify(context, candidate)
+                .await
+        }
+        VulnClass::Rce => {
+            CodeExecVerifier::new()
+                .with_ledger(ledger.clone())
+                .verify(context, candidate)
+                .await
+        }
         other => Err(VerifyError::Response(format!(
             "no retest verifier for vulnerability class '{}'",
             other.as_str()
@@ -647,6 +687,7 @@ mod tests {
     async fn setup_candidates_route_to_the_chain_verifier() {
         use harness_core::chain::ChainSetup;
 
+        let ledger = Ledger::in_memory().await.expect("ledger");
         let router = Router::new()
             .route("/api/notes", axum::routing::post(create_note))
             .route("/api/notes/{id}", get(note_body));
@@ -674,7 +715,8 @@ mod tests {
             }),
         };
 
-        let verdict = dispatch_verifier(&context, &candidate, VulnClass::Idor)
+        let scope = Scope::new(vec![base.clone()]);
+        let verdict = dispatch_verifier(&context, &candidate, VulnClass::Idor, &scope, &ledger)
             .await
             .expect("dispatch")
             .expect("chain verdict");
