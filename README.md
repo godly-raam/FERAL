@@ -1,7 +1,7 @@
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/feral-hero-dark.svg">
-    <img alt="FERAL: a pixel feral cat on a scope leash beside the scope, hunt, replay, proof or reason pipeline" src="assets/feral-hero-light.svg" width="880">
+    <img alt="FERAL: a fluffy pixel-art mascot on a scope leash beside the FERAL wordmark and proof pipeline" src="assets/feral-hero-light.svg" width="880">
   </picture>
 </p>
 
@@ -21,6 +21,10 @@
 </p>
 
 FERAL takes candidates from an LLM, scanner, or agent and confirms them only when deterministic replay produces a proof artifact. If replay does not produce one, the candidate is rejected, marked likely, or left inconclusive with a reason in the ledger.
+
+<p align="center">
+  <img src="assets/feral-divider.svg" alt="" width="760">
+</p>
 
 ## Install
 
@@ -48,6 +52,10 @@ Docker must be running; the first run pulls `bkimminich/juice-shop:v17.1.1`. Che
 For your own target, start from [configs/engagement.example.toml](configs/engagement.example.toml), set `[scope]`, `[planner]`, and roles, then use `feral project add`, `feral use`, `feral engage`, `feral verify`, and `feral report`. After `feral use <project>`, stateful commands use that project's config and state unless you pass `--config` or `--state`.
 
 ## How it works
+
+<p align="center">
+  <img src="assets/feral-divider.svg" alt="" width="760">
+</p>
 
 <p align="center">
   <picture>
@@ -85,6 +93,13 @@ This is not an autonomous discovery benchmark. Each row comes from a checked-in 
 There is no crash row because no crash verifier is shipped. Confirmed findings in the Juice Shop live report came from three seeded candidates; its three live planner hypotheses stopped at planning time because their classes had no HTTP verifier. The report therefore measures the verification pipeline end to end with a live planner call, not autonomous bug discovery.
 
 ### Recorded run scorecards
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/feral-metrics-dark.svg">
+    <img alt="Pixel-art scorecards for the Juice Shop live, OWASP crAPI replay, and DVGA mock runs, plus the engineering footprint" src="assets/feral-metrics-light.svg" width="880">
+  </picture>
+</p>
 
 | run | date | planner / provider | wall clock | confirmed | rejected / likely | tokens | tokens / confirmed | precision / recall | report |
 | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
@@ -158,6 +173,10 @@ Larger multi-service agent platforms such as ARTEX and PentAGI cover much broade
 The property worth comparing is what makes a finding "confirmed." Systems that mark a finding verified by correlating scanner output, model reasoning, or several tool signals rely on an evidence claim. FERAL writes a confirmed verdict only when an independent replay returns a proof artifact: a structured differential with negative controls, a callback nonce with a silent control, or a code-reproduction marker that disappears after a proposed fix. Otherwise the ledger records `rejected`, `likely`, or `inconclusive` with a reason. That boundary lives in Rust in [`crates/verify`](crates/verify) and is specified in [ADR 0002](docs/adr/0002-differential-verification-with-negative-controls.md). A team that needs broad orchestration should compare scope and integrations; a team that needs a small, inspectable confirmation layer should compare this proof boundary.
 
 ## Learn more
+
+<p align="center">
+  <img src="assets/feral-divider.svg" alt="" width="760">
+</p>
 
 - [Command reference](docs/commands.md): every `feral` command and flag from real `--help` output
 - [Config example](configs/engagement.example.toml): scope, planner, roles, and adapters
