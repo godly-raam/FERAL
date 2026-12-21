@@ -2,10 +2,10 @@
 
 use std::collections::BTreeMap;
 
-use harness_core::config::{AuthConfig, CaptureConfig, LoginStepConfig, RoleConfig};
+use feral_core::config::{AuthConfig, CaptureConfig, LoginStepConfig, RoleConfig};
 use serde_json::json;
 
-pub const PASSWORD: &str = "Harness-Passw0rd!";
+pub const PASSWORD: &str = "Feral-Passw0rd!";
 
 pub fn juice_shop_auth() -> AuthConfig {
     AuthConfig {

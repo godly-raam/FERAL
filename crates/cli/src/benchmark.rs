@@ -4,14 +4,14 @@ use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 
-use harness_core::config::{
+use feral_core::config::{
     AgentsConfig, AuthConfig, BudgetConfig, EngagementConfig, IngestConfig, LedgerConfig,
     McpConfig, PlannerConfig, PlannerKind, ProviderKind, ScopeConfig, SkillsConfig, ToolsConfig,
     VerifyConfig,
 };
-use harness_core::ledger::{tokens_per_confirmed, AttemptResult, Ledger, LedgerEntry};
-use harness_core::tool::VulnClass;
-use harness_core::HarnessError;
+use feral_core::ledger::{tokens_per_confirmed, AttemptResult, Ledger, LedgerEntry};
+use feral_core::tool::VulnClass;
+use feral_core::FeralError;
 
 use crate::report;
 
@@ -130,12 +130,12 @@ fn default_vuln_class() -> String {
 }
 
 impl BenchmarkSpec {
-    pub fn to_config(&self) -> Result<EngagementConfig, HarnessError> {
+    pub fn to_config(&self) -> Result<EngagementConfig, FeralError> {
         let backend = match self.planner.as_str() {
             "mock" => PlannerKind::Mock,
             "llm" => PlannerKind::Llm,
             other => {
-                return Err(HarnessError::Config(format!(
+                return Err(FeralError::Config(format!(
                     "benchmark planner '{other}' is not implemented (mock, llm)"
                 )))
             }
@@ -145,7 +145,7 @@ impl BenchmarkSpec {
             "openai_compatible" | "openai-compatible" => ProviderKind::OpenaiCompatible,
             "replay" => ProviderKind::Replay,
             other => {
-                return Err(HarnessError::Config(format!(
+                return Err(FeralError::Config(format!(
                     "benchmark provider '{other}' is not implemented"
                 )))
             }
@@ -350,9 +350,9 @@ pub fn score(
 }
 
 impl Scorecard {
-    pub fn to_json(&self) -> Result<String, HarnessError> {
+    pub fn to_json(&self) -> Result<String, FeralError> {
         serde_json::to_string_pretty(self)
-            .map_err(|err| HarnessError::Config(format!("scorecard json: {err}")))
+            .map_err(|err| FeralError::Config(format!("scorecard json: {err}")))
     }
 
     pub fn to_markdown(&self) -> String {
@@ -402,12 +402,11 @@ pub async fn run(
     out: Option<&Path>,
     json: bool,
     markdown: bool,
-) -> Result<(), HarnessError> {
-    let raw = std::fs::read_to_string(spec_path).map_err(|err| {
-        HarnessError::Config(format!("cannot read {}: {err}", spec_path.display()))
-    })?;
+) -> Result<(), FeralError> {
+    let raw = std::fs::read_to_string(spec_path)
+        .map_err(|err| FeralError::Config(format!("cannot read {}: {err}", spec_path.display())))?;
     let spec: BenchmarkSpec = serde_yaml_ng::from_str(&raw).map_err(|err| {
-        HarnessError::Config(format!("invalid benchmark {}: {err}", spec_path.display()))
+        FeralError::Config(format!("invalid benchmark {}: {err}", spec_path.display()))
     })?;
     let config = spec.to_config()?;
 
@@ -551,8 +550,8 @@ fn ensure_leading_slash(location: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use harness_core::ledger::Endpoint;
-    use harness_core::tool::VulnClass;
+    use feral_core::ledger::Endpoint;
+    use feral_core::tool::VulnClass;
     use std::str::FromStr;
 
     fn load(name: &str) -> BenchmarkSpec {

@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
 #
-# FERAL: one lean runtime image with the harness, nuclei and semgrep.
+# FERAL: one lean runtime image with FERAL, nuclei and semgrep.
 #
 # Three stages so nothing heavy lands in the final image:
 #   1. builder  - compiles `feral` once, in release mode.
@@ -13,14 +13,14 @@
 # spending several minutes compiling nuclei from source into a >1.5 GB image.
 
 # ---------------------------------------------------------------------------
-# 1. Build the harness.
+# 1. Build FERAL.
 # ---------------------------------------------------------------------------
 FROM rust:1-bookworm AS builder
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
-RUN cargo build --release -p harness-cli \
-    && strip target/release/harness
+RUN cargo build --release --locked -p feral-cli \
+    && strip target/release/feral
 
 # ---------------------------------------------------------------------------
 # 2. Fetch the pinned nuclei binary and build the semgrep venv.
@@ -48,7 +48,7 @@ RUN curl -fsSL -o /tmp/nuclei.zip \
 
 RUN python3 -m venv /opt/semgrep \
     && /opt/semgrep/bin/pip install --no-cache-dir --upgrade pip \
-    && /opt/semgrep/bin/pip install --no-cache-dir semgrep \
+    && /opt/semgrep/bin/pip install --no-cache-dir semgrep==1.190.0 \
     && /opt/semgrep/bin/semgrep --version
 
 # ---------------------------------------------------------------------------
@@ -75,7 +75,7 @@ RUN apt-get update \
 
 COPY --from=tools /out/nuclei /usr/local/bin/nuclei
 COPY --from=tools /opt/semgrep /opt/semgrep
-COPY --from=builder /src/target/release/harness /usr/local/bin/feral
+COPY --from=builder /src/target/release/feral /usr/local/bin/feral
 
 # The entrypoint starts as root only long enough to chown the bind mounts and
 # pick up the mounted docker socket's gid, then execs `feral`.

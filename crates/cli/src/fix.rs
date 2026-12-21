@@ -4,13 +4,13 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-use harness_auth::AuthContext;
-use harness_core::config::EngagementConfig;
-use harness_core::fsutil::copy_tree;
-use harness_core::ledger::{ConfirmedProof, Ledger, RetestOutcome, RetestRecord};
-use harness_core::planner::{LlmCompletion, LlmProvider, LlmRequest};
-use harness_core::scope::{HostRateLimiter, Scope};
-use harness_core::HarnessError;
+use feral_auth::AuthContext;
+use feral_core::config::EngagementConfig;
+use feral_core::fsutil::copy_tree;
+use feral_core::ledger::{ConfirmedProof, Ledger, RetestOutcome, RetestRecord};
+use feral_core::planner::{LlmCompletion, LlmProvider, LlmRequest};
+use feral_core::scope::{HostRateLimiter, Scope};
+use feral_core::FeralError;
 
 use crate::retest;
 
@@ -78,10 +78,9 @@ fn json_keys(value: &serde_json::Value) -> BTreeSet<String> {
 async fn send_benign(
     client: &reqwest::Client,
     request: &BenignRequest,
-) -> Result<(u16, BTreeSet<String>), HarnessError> {
-    let method = reqwest::Method::from_bytes(request.method.as_bytes()).map_err(|_| {
-        HarnessError::Config(format!("unsupported benign method {}", request.method))
-    })?;
+) -> Result<(u16, BTreeSet<String>), FeralError> {
+    let method = reqwest::Method::from_bytes(request.method.as_bytes())
+        .map_err(|_| FeralError::Config(format!("unsupported benign method {}", request.method)))?;
     let mut builder = client
         .request(method, &request.url)
         .timeout(Duration::from_secs(10));
@@ -92,7 +91,7 @@ async fn send_benign(
         builder = builder.json(body);
     }
     let response = builder.send().await.map_err(|err| {
-        HarnessError::Config(format!("benign replay {} failed: {err}", request.label))
+        FeralError::Config(format!("benign replay {} failed: {err}", request.label))
     })?;
     let status = response.status().as_u16();
     let text = response.text().await.unwrap_or_default();
@@ -106,20 +105,16 @@ async fn load_benign_requests(
     config: &EngagementConfig,
     benign_har: Option<&Path>,
     ledger: &Ledger,
-) -> Result<Vec<BenignRequest>, HarnessError> {
+) -> Result<Vec<BenignRequest>, FeralError> {
     if let Some(path) = benign_har {
-        let raw = std::fs::read_to_string(path).map_err(|err| {
-            HarnessError::Config(format!("cannot read {}: {err}", path.display()))
-        })?;
-        let har: serde_json::Value = serde_json::from_str(&raw).map_err(|err| {
-            HarnessError::Config(format!("invalid HAR {}: {err}", path.display()))
-        })?;
+        let raw = std::fs::read_to_string(path)
+            .map_err(|err| FeralError::Config(format!("cannot read {}: {err}", path.display())))?;
+        let har: serde_json::Value = serde_json::from_str(&raw)
+            .map_err(|err| FeralError::Config(format!("invalid HAR {}: {err}", path.display())))?;
         let entries = har
             .pointer("/log/entries")
             .and_then(serde_json::Value::as_array)
-            .ok_or_else(|| {
-                HarnessError::Config(format!("{} has no log.entries", path.display()))
-            })?;
+            .ok_or_else(|| FeralError::Config(format!("{} has no log.entries", path.display())))?;
         let mut requests = Vec::new();
         for (index, entry) in entries.iter().enumerate() {
             let Some(request) = entry.get("request") else {
@@ -253,15 +248,15 @@ pub async fn run(
     secondary_provider: Option<&dyn LlmProvider>,
     test_cmd: Option<&str>,
     benign_har: Option<&Path>,
-) -> Result<(), HarnessError> {
+) -> Result<(), FeralError> {
     if !repo.is_dir() {
-        return Err(HarnessError::Config(format!(
+        return Err(FeralError::Config(format!(
             "repo '{}' is not a directory",
             repo.display()
         )));
     }
     if rebuild_cmd.trim().is_empty() {
-        return Err(HarnessError::Config("--rebuild-cmd is empty".to_string()));
+        return Err(FeralError::Config("--rebuild-cmd is empty".to_string()));
     }
     let mut config = EngagementConfig::load(config_path)?;
     crate::project::apply_state(&mut config, state);
@@ -306,7 +301,7 @@ pub async fn run(
         }
     }
     if candidates.is_empty() {
-        return Err(HarnessError::Llm(
+        return Err(FeralError::Llm(
             "no candidate patch was proposed".to_string(),
         ));
     }
@@ -317,22 +312,22 @@ pub async fn run(
         .map(f64::from)
         .or(config.agents.requests_per_second);
     let auth = AuthContext::from_config(&config.verify.auth)
-        .map_err(|err| HarnessError::Config(format!("auth roles: {err}")))?
+        .map_err(|err| FeralError::Config(format!("auth roles: {err}")))?
         .with_pacing(&config.pacing, rate)
         .with_side_effects(config.side_effects.policy());
     let scope = Scope::new(config.scope.targets.clone())
         .with_exclude(config.scope.exclude.clone())
         .with_rate_limit(config.scope.max_requests_per_sec)
-        .with_authorization(config.scope.authorization().map_err(HarnessError::Config)?)
+        .with_authorization(config.scope.authorization().map_err(FeralError::Config)?)
         .with_destructive(config.scope.allow_destructive)
         .with_side_effects(config.side_effects.policy());
     if let Some(violation) = scope.time_violation(time::OffsetDateTime::now_utc()) {
-        return Err(HarnessError::Config(format!(
+        return Err(FeralError::Config(format!(
             "engagement authorization policy: {violation}"
         )));
     }
     let limiter = HostRateLimiter::new(rate);
-    let client = harness_auth::http::client();
+    let client = feral_auth::http::client();
     let benign_requests = load_benign_requests(&config, benign_har, &ledger).await?;
     let benign_baseline = capture_benign_baseline(&client, &benign_requests).await;
     if !benign_baseline.is_empty() {
@@ -351,7 +346,7 @@ pub async fn run(
     let before = retest::retest_proof(&ledger, &auth, &scope, &limiter, item.clone()).await?;
     println!("baseline: {}", before.outcome.as_str());
     if before.outcome != RetestOutcome::StillVulnerable {
-        return Err(HarnessError::Retest(format!(
+        return Err(FeralError::Retest(format!(
             "baseline retest was '{}' ({}), so the patch cannot be proven",
             before.outcome.as_str(),
             before.summary
@@ -376,7 +371,7 @@ pub async fn run(
     }
     passed.sort_by_key(|(lines, ..)| *lines);
     let Some((lines, label, diff, record)) = passed.into_iter().next() else {
-        return Err(HarnessError::Retest(
+        return Err(FeralError::Retest(
             "no candidate patch passed both --test-cmd and retest; nothing written".to_string(),
         ));
     };
@@ -462,21 +457,21 @@ fn changed_lines(diff: &str) -> usize {
         .count()
 }
 
-async fn load_proof(ledger: &Ledger, selector: &str) -> Result<ConfirmedProof, HarnessError> {
+async fn load_proof(ledger: &Ledger, selector: &str) -> Result<ConfirmedProof, FeralError> {
     let id = uuid::Uuid::parse_str(selector.trim())
-        .map_err(|err| HarnessError::Config(format!("proof id '{selector}': {err}")))?;
+        .map_err(|err| FeralError::Config(format!("proof id '{selector}': {err}")))?;
     if let Some(item) = ledger.confirmed_proof(id).await? {
         return Ok(item);
     }
     if let Some(item) = ledger.proof_for_finding(id).await? {
         return Ok(item);
     }
-    Err(HarnessError::Config(format!(
+    Err(FeralError::Config(format!(
         "no confirmed proof or finding matches '{selector}'"
     )))
 }
 
-fn locate_source(repo: &Path, item: &ConfirmedProof) -> Result<SourceLocation, HarnessError> {
+fn locate_source(repo: &Path, item: &ConfirmedProof) -> Result<SourceLocation, FeralError> {
     let location = &item.finding.endpoint_or_target;
     if let Some((file, line)) = explicit_location(location) {
         let absolute = repo.join(&file);
@@ -493,7 +488,7 @@ fn locate_source(repo: &Path, item: &ConfirmedProof) -> Result<SourceLocation, H
             return Ok(found);
         }
     }
-    Err(HarnessError::Config(format!(
+    Err(FeralError::Config(format!(
         "cannot map {} to a source file under {}",
         location,
         repo.display()
@@ -545,7 +540,7 @@ fn find_in_tree(
     root: &Path,
     needle: &str,
     base: &Path,
-) -> Result<Option<SourceLocation>, HarnessError> {
+) -> Result<Option<SourceLocation>, FeralError> {
     let mut entries: Vec<_> = std::fs::read_dir(root)?.collect::<Result<Vec<_>, _>>()?;
     entries.sort_by_key(|entry| entry.file_name());
     for entry in entries {
@@ -579,7 +574,7 @@ fn find_in_tree(
     Ok(None)
 }
 
-fn read_window(source: &SourceLocation) -> Result<String, HarnessError> {
+fn read_window(source: &SourceLocation) -> Result<String, FeralError> {
     let text = std::fs::read_to_string(&source.absolute)?;
     let lines: Vec<&str> = text.lines().collect();
     let start = source.line.saturating_sub(WINDOW + 1);
@@ -596,7 +591,7 @@ async fn propose(
     item: &ConfirmedProof,
     source: &SourceLocation,
     window: &str,
-) -> Result<String, HarnessError> {
+) -> Result<String, FeralError> {
     let request = LlmRequest {
         system: "You are a security engineer. Fix one confirmed vulnerability with the smallest unified diff. Preserve existing behavior for legitimate users. Return only the patch."
             .to_string(),
@@ -629,10 +624,10 @@ async fn propose(
     extract_diff(completion)
 }
 
-fn extract_diff(completion: LlmCompletion) -> Result<String, HarnessError> {
+fn extract_diff(completion: LlmCompletion) -> Result<String, FeralError> {
     let input = completion
         .tool_input
-        .ok_or_else(|| HarnessError::Llm("provider returned no patch tool call".to_string()))?;
+        .ok_or_else(|| FeralError::Llm("provider returned no patch tool call".to_string()))?;
     let diff = input
         .get("diff")
         .and_then(serde_json::Value::as_str)
@@ -640,21 +635,21 @@ fn extract_diff(completion: LlmCompletion) -> Result<String, HarnessError> {
         .trim_matches(['\n', '\r'])
         .to_string();
     if diff.is_empty() {
-        return Err(HarnessError::Llm("patch tool call has no diff".to_string()));
+        return Err(FeralError::Llm("patch tool call has no diff".to_string()));
     }
     Ok(diff)
 }
 
-fn validate_diff(diff: &str) -> Result<(), HarnessError> {
+fn validate_diff(diff: &str) -> Result<(), FeralError> {
     if !(diff.contains("--- ") && diff.contains("+++ ") && diff.contains("@@")) {
-        return Err(HarnessError::Llm(
+        return Err(FeralError::Llm(
             "proposed patch is not a unified diff".to_string(),
         ));
     }
     Ok(())
 }
 
-fn apply_diff(dir: &Path, diff: &str) -> Result<(), HarnessError> {
+fn apply_diff(dir: &Path, diff: &str) -> Result<(), FeralError> {
     let mut patch = diff.to_string();
     if !patch.ends_with('\n') {
         patch.push('\n');
@@ -671,7 +666,7 @@ fn apply_diff(dir: &Path, diff: &str) -> Result<(), HarnessError> {
     }
     let output = child.wait_with_output()?;
     if !output.status.success() {
-        return Err(HarnessError::Config(format!(
+        return Err(FeralError::Config(format!(
             "patch did not apply: {}",
             String::from_utf8_lossy(&output.stderr).trim()
         )));
@@ -679,14 +674,14 @@ fn apply_diff(dir: &Path, diff: &str) -> Result<(), HarnessError> {
     Ok(())
 }
 
-fn run_command(dir: &Path, command: &str, label: &str) -> Result<(), HarnessError> {
+fn run_command(dir: &Path, command: &str, label: &str) -> Result<(), FeralError> {
     let output = Command::new("sh")
         .arg("-c")
         .arg(command)
         .current_dir(dir)
         .output()?;
     if !output.status.success() {
-        return Err(HarnessError::Config(format!(
+        return Err(FeralError::Config(format!(
             "{label} failed: {}",
             String::from_utf8_lossy(&output.stderr).trim()
         )));

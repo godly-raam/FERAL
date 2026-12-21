@@ -7,13 +7,13 @@ use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use harness_auth::{AuthContext, RequestTemplate, Role};
-use harness_core::chain::ChainSetup;
-use harness_core::config::{AuthConfig, LoginStepConfig, PacingConfig, RoleConfig};
-use harness_core::ledger::Ledger;
-use harness_core::scope::{Scope, SideEffectPolicy};
-use harness_core::tool::VulnClass;
-use harness_verify::{
+use feral_auth::{AuthContext, RequestTemplate, Role};
+use feral_core::chain::ChainSetup;
+use feral_core::config::{AuthConfig, LoginStepConfig, PacingConfig, RoleConfig};
+use feral_core::ledger::Ledger;
+use feral_core::scope::{Scope, SideEffectPolicy};
+use feral_core::tool::VulnClass;
+use feral_verify::{
     AuthBypassVerifier, CallbackVerifier, Candidate, ChainVerifier, TargetContext, Verdict,
     Verifier,
 };
@@ -589,7 +589,7 @@ async fn max_consecutive_auth_failures_trips_breaker_before_more_logins() {
     let auth = AuthContext::from_config(&config)
         .expect("auth")
         .with_pacing(&pacing, None);
-    let client = harness_verify::http::client();
+    let client = feral_verify::http::client();
     assert!(auth.authenticate(&client, &base).await.is_err());
     assert!(auth.authenticate(&client, &base).await.is_err());
     assert_eq!(state.hits.load(Ordering::SeqCst), 2);

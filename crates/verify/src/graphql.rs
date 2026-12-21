@@ -1,6 +1,6 @@
 use serde_json::{json, Value};
 
-use harness_core::config::AuthConfig;
+use feral_core::config::AuthConfig;
 
 use crate::auth::{AuthContext, RequestTemplate, Role, REQUEST_TIMEOUT};
 use crate::error::VerifyError;

@@ -1,9 +1,12 @@
 [package]
-name = "harness-verify"
+name = "feral-verify"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
 description = "Isolated replay sandbox and proof-artifact engine"
 
 [dependencies]
@@ -15,8 +18,8 @@ bollard = "0.22"
 time.workspace = true
 futures-util = "0.3"
 getrandom.workspace = true
-harness-auth = { version = "0.1.0", path = "../auth" }
-harness-core = { version = "0.1.0", path = "../core" }
+feral-auth = { version = "0.1.0", path = "../auth" }
+feral-core = { version = "0.1.0", path = "../core" }
 regex.workspace = true
 rsa.workspace = true
 sha2.workspace = true
@@ -30,7 +33,7 @@ uuid.workspace = true
 
 [dev-dependencies]
 axum.workspace = true
-harness-adapters-semgrep = { version = "0.1.0", path = "../adapters/semgrep" }
+feral-adapters-semgrep = { version = "0.1.0", path = "../adapters/semgrep" }
 proptest.workspace = true
 
 [lints]

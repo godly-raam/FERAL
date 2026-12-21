@@ -112,7 +112,7 @@ None. Verification completed for every candidate.
 ## Coverage (measured)
 
 Captured from `GET /api/coverage` after the run, with
-`./target/debug/harness serve --config <live config> --bind 127.0.0.1:8081`.
+`./target/debug/feral serve --config <live config> --bind 127.0.0.1:8081`.
 
 | metric | value |
 |---|---|
@@ -136,7 +136,7 @@ Captured from `GET /api/coverage` after the run, with
 - The planner is a live local model (`llama3.2:3b` on Ollama, temperature 0),
   not a replay cassette. Its three hypotheses were `recon`, `info_disclosure`
   and `other` probes on `/` and `/\w+`. The `http` adapter has no verifier for
-  those classes, so the harness stopped them at planning time and logged
+  those classes, so FERAL stopped them at planning time and logged
   `no verifier or reproduction recipe for class ...`.
 - The two confirmed findings and the one rejected candidate come from the three
   seeded candidates in the spec, each replayed against a fresh container.
@@ -145,6 +145,6 @@ Captured from `GET /api/coverage` after the run, with
 - `total tokens` is planner tokens (2590 for 2 planner calls). The HTTP adapter
   reports no token cost, and `GET /api/summary` sums ledger rows only, so it
   shows `total_tokens: 0` for this run.
-- Reproduce: `./target/debug/harness benchmark --benchmark benchmarks/juice-shop-live.yaml --out benchmarks/reports/juice-shop-live.md`
+- Reproduce: `./target/debug/feral benchmark --benchmark benchmarks/juice-shop-live.yaml --out benchmarks/reports/juice-shop-live.md`
   against `docker run -d --name feral-juice-live -p 127.0.0.1:3000:3000 bkimminich/juice-shop:v17.1.1`
   and a local Ollama server with `llama3.2:3b` pulled.

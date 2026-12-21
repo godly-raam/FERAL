@@ -6,8 +6,8 @@ use async_trait::async_trait;
 use serde_json::Value;
 use tokio::process::Command;
 
-use harness_core::fsutil::truncate;
-use harness_core::tool::{
+use feral_core::fsutil::truncate;
+use feral_core::tool::{
     Finding, SecurityTool, ToolCapabilities, ToolError, ToolMode, ToolOutput, ToolTask, VulnClass,
 };
 

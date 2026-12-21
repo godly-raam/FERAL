@@ -1,7 +1,7 @@
 use async_trait::async_trait;
 
-use harness_core::scope::Scope;
-use harness_core::tool::VulnClass;
+use feral_core::scope::Scope;
+use feral_core::tool::VulnClass;
 
 use crate::auth::{AuthContext, RequestTemplate, Role};
 use crate::diff::{diff_json, identity_hits};

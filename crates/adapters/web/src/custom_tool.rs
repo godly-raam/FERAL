@@ -6,14 +6,14 @@ use regex::Regex;
 use serde_json::Value;
 use url::Url;
 
-use harness_core::clearance::DeviceExecutor;
-use harness_core::config::CustomToolConfig;
-use harness_core::ledger::{Endpoint, Ledger};
-use harness_core::scope::{self, Scope};
-use harness_core::tool::{
+use feral_core::clearance::DeviceExecutor;
+use feral_core::config::CustomToolConfig;
+use feral_core::ledger::{Endpoint, Ledger};
+use feral_core::scope::{self, Scope};
+use feral_core::tool::{
     Finding, SecurityTool, ToolCapabilities, ToolError, ToolMode, ToolOutput, ToolTask, VulnClass,
 };
-use harness_core::HarnessError;
+use feral_core::FeralError;
 
 enum Parser {
     JsonlUrl,
@@ -38,23 +38,23 @@ impl CustomTool {
         executor: DeviceExecutor,
         ledger_path: PathBuf,
         scope: Scope,
-    ) -> Result<Self, HarnessError> {
+    ) -> Result<Self, FeralError> {
         let parser = if spec.parser == "jsonl_url" {
             Parser::JsonlUrl
         } else if spec.parser == "line_url" {
             Parser::LineUrl
         } else if let Some(pattern) = spec.parser.strip_prefix("regex:") {
             Parser::Regex(Regex::new(pattern).map_err(|err| {
-                HarnessError::Config(format!("custom tool '{}' parser regex: {err}", spec.name))
+                FeralError::Config(format!("custom tool '{}' parser regex: {err}", spec.name))
             })?)
         } else {
-            return Err(HarnessError::Config(format!(
+            return Err(FeralError::Config(format!(
                 "custom tool '{}' has unknown parser '{}'",
                 spec.name, spec.parser
             )));
         };
         let default_class = VulnClass::from_str(&spec.default_class).map_err(|_| {
-            HarnessError::Config(format!(
+            FeralError::Config(format!(
                 "custom tool '{}' has unknown default_class '{}'",
                 spec.name, spec.default_class
             ))
@@ -193,7 +193,7 @@ impl SecurityTool for CustomTool {
             "error"
         };
         let _ =
-            harness_core::subagent::record_device_action(&ledger, &self.name, &task.target, status)
+            feral_core::subagent::record_device_action(&ledger, &self.name, &task.target, status)
                 .await;
         let parsed = self.parse(&output.stdout)?;
         let mut findings = Vec::new();
@@ -204,7 +204,7 @@ impl SecurityTool for CustomTool {
                 .record_endpoint(&Endpoint {
                     target: task.target.clone(),
                     method: method.clone(),
-                    route: harness_core::orchestrator::route_template(&route),
+                    route: feral_core::orchestrator::route_template(&route),
                     parameter,
                     technology: None,
                     source: format!("custom:{}", self.name),
@@ -228,8 +228,8 @@ impl SecurityTool for CustomTool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use harness_core::clearance::{ClearanceLevel, SystemClearanceConfig};
-    use harness_core::config::CustomToolConfig;
+    use feral_core::clearance::{ClearanceLevel, SystemClearanceConfig};
+    use feral_core::config::CustomToolConfig;
 
     fn spec(level: ClearanceLevel) -> (CustomToolConfig, DeviceExecutor, Scope, PathBuf) {
         let root = std::env::temp_dir().join(format!("feral-custom-{}", uuid::Uuid::new_v4()));

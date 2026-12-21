@@ -30,8 +30,8 @@ skip = [
     { crate = "windows-sys@0.52.0", reason = "transitive Windows socket and process crates still require windows-sys 0.52" },
 ]
 deny = [
-    { crate = "harness-verify", wrappers = ["harness-cli"], reason = "only the CLI may depend on harness-verify; adapters must stay core-only" },
-    { crate = "harness-cli", wrappers = ["harness-cli"], reason = "no workspace crate may depend on harness-cli" },
+    { crate = "feral-verify", wrappers = ["feral-cli"], reason = "only the CLI may depend on feral-verify; adapters must stay core-only" },
+    { crate = "feral-cli", wrappers = ["feral-cli"], reason = "no workspace crate may depend on feral-cli" },
 ]
 
 [licenses]

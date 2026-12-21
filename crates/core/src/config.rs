@@ -5,11 +5,11 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::clearance::SystemClearanceConfig;
-use crate::error::HarnessError;
+use crate::error::FeralError;
 use crate::planner::Creativity;
 use crate::scope;
 
-pub const LLM_KEY_ENV: &str = "HARNESS_LLM_API_KEY";
+pub const LLM_KEY_ENV: &str = "FERAL_LLM_API_KEY";
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -435,12 +435,11 @@ pub struct LedgerConfig {
 }
 
 impl EngagementConfig {
-    pub fn load(path: &Path) -> Result<Self, HarnessError> {
-        let raw = std::fs::read_to_string(path).map_err(|err| {
-            HarnessError::Config(format!("cannot read {}: {err}", path.display()))
-        })?;
+    pub fn load(path: &Path) -> Result<Self, FeralError> {
+        let raw = std::fs::read_to_string(path)
+            .map_err(|err| FeralError::Config(format!("cannot read {}: {err}", path.display())))?;
         let mut config: Self = toml::from_str(&raw)
-            .map_err(|err| HarnessError::Config(format!("invalid {}: {err}", path.display())))?;
+            .map_err(|err| FeralError::Config(format!("invalid {}: {err}", path.display())))?;
         for custom in &config.tools.custom {
             if !custom.name.trim().is_empty()
                 && !config.tools.enabled.iter().any(|name| name == &custom.name)
@@ -452,42 +451,42 @@ impl EngagementConfig {
         Ok(config)
     }
 
-    pub fn validate(&self) -> Result<(), HarnessError> {
+    pub fn validate(&self) -> Result<(), FeralError> {
         if self.name.trim().is_empty() {
-            return Err(HarnessError::Config("engagement name is empty".to_string()));
+            return Err(FeralError::Config("engagement name is empty".to_string()));
         }
         if self.scope.targets.is_empty() {
-            return Err(HarnessError::Config(
+            return Err(FeralError::Config(
                 "scope.targets is empty: nothing to plan against".to_string(),
             ));
         }
         for target in &self.scope.targets {
             scope::inspect(target).map_err(|err| {
-                HarnessError::Config(format!("invalid scope target '{target}': {err}"))
+                FeralError::Config(format!("invalid scope target '{target}': {err}"))
             })?;
         }
         if self.planner.max_hypotheses == 0 {
-            return Err(HarnessError::Config(
+            return Err(FeralError::Config(
                 "planner.max_hypotheses must be at least 1".to_string(),
             ));
         }
         if let Some(model) = &self.planner.model {
             if model.trim().is_empty() {
-                return Err(HarnessError::Config(
+                return Err(FeralError::Config(
                     "planner.model is set but empty".to_string(),
                 ));
             }
         }
         if let Some(model) = &self.planner.triage_model {
             if model.trim().is_empty() {
-                return Err(HarnessError::Config(
+                return Err(FeralError::Config(
                     "planner.triage_model is set but empty".to_string(),
                 ));
             }
         }
         if let Some(base) = &self.planner.triage_api_base {
             if base.trim().is_empty() {
-                return Err(HarnessError::Config(
+                return Err(FeralError::Config(
                     "planner.triage_api_base is set but empty".to_string(),
                 ));
             }
@@ -495,7 +494,7 @@ impl EngagementConfig {
         if self.planner.triage_provider == Some(ProviderKind::Replay)
             && self.planner.replay_file.is_none()
         {
-            return Err(HarnessError::Config(
+            return Err(FeralError::Config(
                 "planner.triage_provider = \"replay\" requires planner.replay_file".to_string(),
             ));
         }
@@ -503,59 +502,59 @@ impl EngagementConfig {
             && self.planner.provider == ProviderKind::Replay
             && self.planner.replay_file.is_none()
         {
-            return Err(HarnessError::Config(
+            return Err(FeralError::Config(
                 "planner.provider = \"replay\" requires planner.replay_file".to_string(),
             ));
         }
         if self.agents.max_concurrency == 0 {
-            return Err(HarnessError::Config(
+            return Err(FeralError::Config(
                 "agents.max_concurrency must be at least 1".to_string(),
             ));
         }
         if self.agents.task_timeout_secs == 0 {
-            return Err(HarnessError::Config(
+            return Err(FeralError::Config(
                 "agents.task_timeout_secs must be at least 1".to_string(),
             ));
         }
         if self.agents.max_iterations == 0 {
-            return Err(HarnessError::Config(
+            return Err(FeralError::Config(
                 "agents.max_iterations must be at least 1".to_string(),
             ));
         }
         if let Some(role) = &self.tools.discovery_role {
             if role != "anon" && !self.verify.auth.roles.iter().any(|r| &r.name == role) {
-                return Err(HarnessError::Config(format!(
+                return Err(FeralError::Config(format!(
                     "tools.discovery_role '{role}' is not a configured auth role"
                 )));
             }
         }
         if self.tools.enabled.is_empty() {
-            return Err(HarnessError::Config(
+            return Err(FeralError::Config(
                 "tools.enabled is empty: no adapters allowed for this engagement".to_string(),
             ));
         }
         if self.skills.max_chars == 0 {
-            return Err(HarnessError::Config(
+            return Err(FeralError::Config(
                 "skills.max_chars must be at least 1".to_string(),
             ));
         }
         if self.verify.image.trim().is_empty() {
-            return Err(HarnessError::Config("verify.image is empty".to_string()));
+            return Err(FeralError::Config("verify.image is empty".to_string()));
         }
         if let Some(base) = &self.verify.direct_base {
             if !base.starts_with("http://") && !base.starts_with("https://") {
-                return Err(HarnessError::Config(
+                return Err(FeralError::Config(
                     "verify.direct_base must be an http(s) URL".to_string(),
                 ));
             }
         }
         if self.verify.port == 0 {
-            return Err(HarnessError::Config(
+            return Err(FeralError::Config(
                 "verify.port must be at least 1".to_string(),
             ));
         }
         if self.verify.startup_timeout_secs == 0 {
-            return Err(HarnessError::Config(
+            return Err(FeralError::Config(
                 "verify.startup_timeout_secs must be at least 1".to_string(),
             ));
         }
@@ -565,7 +564,7 @@ impl EngagementConfig {
             .as_deref()
             .is_some_and(|image| image.trim().is_empty())
         {
-            return Err(HarnessError::Config(
+            return Err(FeralError::Config(
                 "verify.code_image is set but empty".to_string(),
             ));
         }
@@ -575,44 +574,44 @@ impl EngagementConfig {
             .as_deref()
             .is_some_and(|root| root.trim().is_empty())
         {
-            return Err(HarnessError::Config(
+            return Err(FeralError::Config(
                 "verify.code_root is set but empty".to_string(),
             ));
         }
         for (index, rule) in self.scope.exclude.iter().enumerate() {
             if rule.trim().is_empty() {
-                return Err(HarnessError::Config(format!(
+                return Err(FeralError::Config(format!(
                     "scope.exclude[{index}] is empty"
                 )));
             }
         }
         if self.scope.max_requests_per_sec == Some(0) {
-            return Err(HarnessError::Config(
+            return Err(FeralError::Config(
                 "scope.max_requests_per_sec must be at least 1".to_string(),
             ));
         }
-        self.scope.authorization().map_err(HarnessError::Config)?;
+        self.scope.authorization().map_err(FeralError::Config)?;
         let mut seen = std::collections::HashSet::new();
         for role in &self.verify.auth.roles {
             if role.name.trim().is_empty() {
-                return Err(HarnessError::Config(
+                return Err(FeralError::Config(
                     "verify.auth.roles[].name is empty".to_string(),
                 ));
             }
             if role.name == "anon" {
-                return Err(HarnessError::Config(
+                return Err(FeralError::Config(
                     "'anon' is implicit; do not configure it as a role".to_string(),
                 ));
             }
             if !seen.insert(role.name.clone()) {
-                return Err(HarnessError::Config(format!(
+                return Err(FeralError::Config(format!(
                     "duplicate auth role '{}'",
                     role.name
                 )));
             }
             for step in &role.login {
                 if step.path.trim().is_empty() {
-                    return Err(HarnessError::Config(format!(
+                    return Err(FeralError::Config(format!(
                         "auth role '{}' has a login step without a path",
                         role.name
                     )));
@@ -620,7 +619,7 @@ impl EngagementConfig {
             }
             if let Some(csrf) = &role.csrf {
                 if csrf.fetch_path.as_deref().unwrap_or("").trim().is_empty() {
-                    return Err(HarnessError::Config(format!(
+                    return Err(FeralError::Config(format!(
                         "auth role '{}' csrf requires fetch_path",
                         role.name
                     )));
@@ -629,20 +628,20 @@ impl EngagementConfig {
                     && csrf.extract.header.is_none()
                     && csrf.extract.regex.is_none()
                 {
-                    return Err(HarnessError::Config(format!(
+                    return Err(FeralError::Config(format!(
                         "auth role '{}' csrf.extract needs json_pointer, header or regex",
                         role.name
                     )));
                 }
                 if csrf.inject.header.is_none() && csrf.inject.field.is_none() {
-                    return Err(HarnessError::Config(format!(
+                    return Err(FeralError::Config(format!(
                         "auth role '{}' csrf.inject needs header or field",
                         role.name
                     )));
                 }
                 if let Some(pattern) = &csrf.extract.regex {
                     regex::Regex::new(pattern).map_err(|err| {
-                        HarnessError::Config(format!(
+                        FeralError::Config(format!(
                             "auth role '{}' csrf.extract.regex is invalid: {err}",
                             role.name
                         ))
@@ -651,7 +650,7 @@ impl EngagementConfig {
             }
             if let Some(pattern) = &role.expired_regex {
                 regex::Regex::new(pattern).map_err(|err| {
-                    HarnessError::Config(format!(
+                    FeralError::Config(format!(
                         "auth role '{}' expired_regex is invalid: {err}",
                         role.name
                     ))
@@ -660,12 +659,12 @@ impl EngagementConfig {
         }
         for server in &self.mcp.servers {
             if server.name.trim().is_empty() {
-                return Err(HarnessError::Config(
+                return Err(FeralError::Config(
                     "mcp.servers[].name is empty".to_string(),
                 ));
             }
             if server.command.trim().is_empty() {
-                return Err(HarnessError::Config(format!(
+                return Err(FeralError::Config(format!(
                     "mcp server '{}' has no command",
                     server.name
                 )));
@@ -673,7 +672,7 @@ impl EngagementConfig {
         }
         let provider = self.verify.oast.provider.trim().to_ascii_lowercase();
         if provider != "loopback" && provider != "interactsh" {
-            return Err(HarnessError::Config(format!(
+            return Err(FeralError::Config(format!(
                 "verify.oast.provider must be \"loopback\" or \"interactsh\", not '{}'",
                 self.verify.oast.provider
             )));
@@ -688,48 +687,48 @@ impl EngagementConfig {
                 .trim()
                 .is_empty()
         {
-            return Err(HarnessError::Config(
+            return Err(FeralError::Config(
                 "verify.oast.server_url is required for provider = \"interactsh\"".to_string(),
             ));
         }
         if self.verify.sandbox.memory_mb == 0 {
-            return Err(HarnessError::Config(
+            return Err(FeralError::Config(
                 "verify.sandbox.memory_mb must be at least 1".to_string(),
             ));
         }
         if self.system_clearance.max_runtime_secs == 0 {
-            return Err(HarnessError::Config(
+            return Err(FeralError::Config(
                 "system_clearance.max_runtime_secs must be at least 1".to_string(),
             ));
         }
         for binary in &self.system_clearance.allowed_binaries {
             if binary.trim().is_empty() {
-                return Err(HarnessError::Config(
+                return Err(FeralError::Config(
                     "system_clearance.allowed_binaries contains an empty entry".to_string(),
                 ));
             }
         }
         for custom in &self.tools.custom {
             if custom.name.trim().is_empty() {
-                return Err(HarnessError::Config(
+                return Err(FeralError::Config(
                     "tools.custom[].name is empty".to_string(),
                 ));
             }
             if custom.binary.trim().is_empty() {
-                return Err(HarnessError::Config(format!(
+                return Err(FeralError::Config(format!(
                     "custom tool '{}' has an empty binary",
                     custom.name
                 )));
             }
             if custom.parser != "jsonl_url" && custom.parser != "line_url" {
                 let Some(pattern) = custom.parser.strip_prefix("regex:") else {
-                    return Err(HarnessError::Config(format!(
+                    return Err(FeralError::Config(format!(
                         "custom tool '{}' has unknown parser '{}'",
                         custom.name, custom.parser
                     )));
                 };
                 regex::Regex::new(pattern).map_err(|err| {
-                    HarnessError::Config(format!(
+                    FeralError::Config(format!(
                         "custom tool '{}' parser regex is invalid: {err}",
                         custom.name
                     ))
@@ -739,7 +738,7 @@ impl EngagementConfig {
                 .default_class
                 .parse::<crate::tool::VulnClass>()
                 .map_err(|_| {
-                    HarnessError::Config(format!(
+                    FeralError::Config(format!(
                         "custom tool '{}' has unknown default_class '{}'",
                         custom.name, custom.default_class
                     ))
@@ -747,47 +746,47 @@ impl EngagementConfig {
         }
         if let Some(rate) = self.pacing.max_rps {
             if !rate.is_finite() || rate <= 0.0 {
-                return Err(HarnessError::Config(
+                return Err(FeralError::Config(
                     "pacing.max_rps must be greater than 0".to_string(),
                 ));
             }
         }
         if self.pacing.max_concurrent_per_host == Some(0) {
-            return Err(HarnessError::Config(
+            return Err(FeralError::Config(
                 "pacing.max_concurrent_per_host must be at least 1".to_string(),
             ));
         }
         if self.pacing.max_consecutive_auth_failures == Some(0) {
-            return Err(HarnessError::Config(
+            return Err(FeralError::Config(
                 "pacing.max_consecutive_auth_failures must be at least 1".to_string(),
             ));
         }
         if self.pacing.max_campaign_requests == Some(0) {
-            return Err(HarnessError::Config(
+            return Err(FeralError::Config(
                 "pacing.max_campaign_requests must be at least 1".to_string(),
             ));
         }
         for (index, pattern) in self.side_effects.allow_patterns.iter().enumerate() {
             if pattern.trim().is_empty() {
-                return Err(HarnessError::Config(format!(
+                return Err(FeralError::Config(format!(
                     "side_effects.allow_patterns[{index}] is empty"
                 )));
             }
         }
         if self.ledger.path.as_os_str().is_empty() {
-            return Err(HarnessError::Config("ledger.path is empty".to_string()));
+            return Err(FeralError::Config("ledger.path is empty".to_string()));
         }
         Ok(())
     }
 }
 
-pub fn llm_api_key() -> Result<String, HarnessError> {
+pub fn llm_api_key() -> Result<String, FeralError> {
     llm_api_key_from(LLM_KEY_ENV)
 }
 
-pub fn llm_api_key_from(env_var: &str) -> Result<String, HarnessError> {
+pub fn llm_api_key_from(env_var: &str) -> Result<String, FeralError> {
     match std::env::var(env_var) {
         Ok(value) if !value.trim().is_empty() => Ok(value.trim().to_string()),
-        _ => Err(HarnessError::MissingSecret(env_var.to_string())),
+        _ => Err(FeralError::MissingSecret(env_var.to_string())),
     }
 }

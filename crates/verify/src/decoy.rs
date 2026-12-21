@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::Value;
 
-use harness_core::scope::{guard_in, Scope};
+use feral_core::scope::{guard_in, Scope};
 
 use crate::auth::{AuthContext, RequestTemplate, Role, REQUEST_TIMEOUT};
 use crate::state_diff::normalize_volatile;
@@ -121,7 +121,7 @@ pub async fn canary_warning(
     if !looks_like_static_credentials(observed) {
         return None;
     }
-    let marker = harness_core::ledger::local_probe_marker();
+    let marker = feral_core::ledger::local_probe_marker();
     let nonce = uuid::Uuid::new_v4().simple();
     let template = RequestTemplate {
         method: "GET".to_string(),

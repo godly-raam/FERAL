@@ -5,7 +5,7 @@ Generated from the compiled `feral` binary `--help` output.
 ## Top-level help
 
 ```text
-Code-assisted web/API exploit verification harness
+FERAL: code-assisted web/API exploit verification harness
 
 Usage: feral <COMMAND>
 

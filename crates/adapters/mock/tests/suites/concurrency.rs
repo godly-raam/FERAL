@@ -4,13 +4,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use harness_core::ledger::Ledger;
-use harness_core::orchestrator::{Hypothesis, Orchestrator, Planner, ToolRegistry};
-use harness_core::scope::Scope;
-use harness_core::tool::{
+use feral_core::ledger::Ledger;
+use feral_core::orchestrator::{Hypothesis, Orchestrator, Planner, ToolRegistry};
+use feral_core::scope::Scope;
+use feral_core::tool::{
     Finding, SecurityTool, ToolCapabilities, ToolError, ToolMode, ToolOutput, ToolTask, VulnClass,
 };
-use harness_core::HarnessError;
+use feral_core::FeralError;
 
 struct FixedPlanner {
     hypotheses: Vec<Hypothesis>,
@@ -18,7 +18,7 @@ struct FixedPlanner {
 
 #[async_trait]
 impl Planner for FixedPlanner {
-    async fn decompose(&self, _scope: &Scope) -> Result<Vec<Hypothesis>, HarnessError> {
+    async fn decompose(&self, _scope: &Scope) -> Result<Vec<Hypothesis>, FeralError> {
         Ok(self.hypotheses.clone())
     }
 }

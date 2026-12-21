@@ -1,12 +1,12 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use harness_adapters_mock::MockTool;
-use harness_core::ledger::Ledger;
-use harness_core::orchestrator::{Budget, Hypothesis, Orchestrator, Planner, ToolRegistry};
-use harness_core::scope::Scope;
-use harness_core::tool::{Finding, VulnClass};
-use harness_core::HarnessError;
+use feral_adapters_mock::MockTool;
+use feral_core::ledger::Ledger;
+use feral_core::orchestrator::{Budget, Hypothesis, Orchestrator, Planner, ToolRegistry};
+use feral_core::scope::Scope;
+use feral_core::tool::{Finding, VulnClass};
+use feral_core::FeralError;
 
 struct FixedPlanner {
     hypotheses: Vec<Hypothesis>,
@@ -14,7 +14,7 @@ struct FixedPlanner {
 
 #[async_trait]
 impl Planner for FixedPlanner {
-    async fn decompose(&self, _scope: &Scope) -> Result<Vec<Hypothesis>, HarnessError> {
+    async fn decompose(&self, _scope: &Scope) -> Result<Vec<Hypothesis>, FeralError> {
         Ok(self.hypotheses.clone())
     }
 }
@@ -145,16 +145,16 @@ struct IterationPlanner {
 
 #[async_trait]
 impl Planner for IterationPlanner {
-    async fn decompose(&self, _scope: &Scope) -> Result<Vec<Hypothesis>, HarnessError> {
+    async fn decompose(&self, _scope: &Scope) -> Result<Vec<Hypothesis>, FeralError> {
         Ok(Vec::new())
     }
 
     async fn plan(
         &self,
         _scope: &Scope,
-        _surface: &harness_core::ledger::AttackSurface,
-        _skills: &harness_core::skills::SkillSet,
-    ) -> Result<Vec<Hypothesis>, HarnessError> {
+        _surface: &feral_core::ledger::AttackSurface,
+        _skills: &feral_core::skills::SkillSet,
+    ) -> Result<Vec<Hypothesis>, FeralError> {
         let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok((0..3)
             .map(|index| {

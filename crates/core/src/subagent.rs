@@ -4,7 +4,7 @@ use tokio::sync::Mutex;
 use crate::chain::{ChainReasoner, ChainStep};
 use crate::ledger::Ledger;
 use crate::scope::Scope;
-use crate::HarnessError;
+use crate::FeralError;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SubagentRole {
@@ -59,7 +59,7 @@ impl SubagentCoordinator {
         status: &str,
         detail: &str,
         tokens_used: u64,
-    ) -> Result<(), HarnessError> {
+    ) -> Result<(), FeralError> {
         self.ledger
             .record_subagent_run(role.as_str(), stage, status, detail, tokens_used)
             .await
@@ -70,9 +70,9 @@ impl SubagentCoordinator {
         role: SubagentRole,
         stage: &str,
         detail: &str,
-    ) -> Result<(), HarnessError> {
+    ) -> Result<(), FeralError> {
         if let Some(violation) = self.scope.time_violation(OffsetDateTime::now_utc()) {
-            return Err(HarnessError::Config(format!(
+            return Err(FeralError::Config(format!(
                 "subagent authorization policy: {violation}"
             )));
         }
@@ -86,7 +86,7 @@ impl SubagentCoordinator {
         status: &str,
         detail: &str,
         requested_tokens: u64,
-    ) -> Result<u64, HarnessError> {
+    ) -> Result<u64, FeralError> {
         let charged = {
             let mut used = self.used.lock().await;
             let charged = match self.total_budget {
@@ -131,7 +131,7 @@ impl CreativeExplorerSubagent {
     pub async fn explore(
         &self,
         confirmed: &[crate::ledger::LedgerEntry],
-    ) -> Result<Vec<ChainStep>, HarnessError> {
+    ) -> Result<Vec<ChainStep>, FeralError> {
         self.coordinator
             .begin(
                 SubagentRole::CreativeExplorer,
@@ -169,7 +169,7 @@ impl CreativeExplorerSubagent {
         Ok(steps)
     }
 
-    pub async fn recent_rejection_deltas(&self) -> Result<Vec<String>, HarnessError> {
+    pub async fn recent_rejection_deltas(&self) -> Result<Vec<String>, FeralError> {
         Ok(self
             .coordinator
             .ledger()
@@ -191,7 +191,7 @@ pub async fn record_device_action(
     tool: &str,
     target: &str,
     status: &str,
-) -> Result<(), HarnessError> {
+) -> Result<(), FeralError> {
     ledger
         .record_subagent_run(
             SubagentRole::DeviceOperator.as_str(),

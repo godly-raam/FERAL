@@ -48,7 +48,7 @@ impl ImportedEndpoint {
             route: if source == "graphql" {
                 route.to_string()
             } else {
-                harness_core::orchestrator::route_template(route)
+                feral_core::orchestrator::route_template(route)
             },
             parameter,
             target,
@@ -133,7 +133,7 @@ pub fn import_file(path: &Path) -> Result<Vec<ImportedEndpoint>, String> {
     }
     if json.get("runs").is_some() {
         return Err(format!(
-            "{} is SARIF; use `harness verify --sarif {}` to queue its findings",
+            "{} is SARIF; use `feral verify --sarif {}` to queue its findings",
             path.display(),
             path.display()
         ));

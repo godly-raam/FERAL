@@ -9,7 +9,7 @@ use async_trait::async_trait;
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
-use crate::error::HarnessError;
+use crate::error::FeralError;
 use crate::ledger::{
     AttemptResult, Endpoint, HypothesisRecord, Ledger, LedgerEntry, ProofRecord, VerdictRecord,
 };
@@ -37,7 +37,7 @@ pub trait SurfaceSweeper: Send + Sync {
         &self,
         endpoints: &[Endpoint],
         scope: &Scope,
-    ) -> Result<Vec<SweepFinding>, HarnessError>;
+    ) -> Result<Vec<SweepFinding>, FeralError>;
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -159,14 +159,14 @@ fn normalize_hypothesis(mut hypothesis: Hypothesis) -> Hypothesis {
 
 #[async_trait]
 pub trait Planner: Send + Sync {
-    async fn decompose(&self, scope: &Scope) -> Result<Vec<Hypothesis>, HarnessError>;
+    async fn decompose(&self, scope: &Scope) -> Result<Vec<Hypothesis>, FeralError>;
 
     async fn plan(
         &self,
         scope: &Scope,
         _surface: &crate::ledger::AttackSurface,
         _skills: &SkillSet,
-    ) -> Result<Vec<Hypothesis>, HarnessError> {
+    ) -> Result<Vec<Hypothesis>, FeralError> {
         self.decompose(scope).await
     }
 
@@ -189,7 +189,7 @@ impl MockPlanner {
 
 #[async_trait]
 impl Planner for MockPlanner {
-    async fn decompose(&self, scope: &Scope) -> Result<Vec<Hypothesis>, HarnessError> {
+    async fn decompose(&self, scope: &Scope) -> Result<Vec<Hypothesis>, FeralError> {
         let hypotheses = scope
             .targets
             .iter()
@@ -219,7 +219,7 @@ pub struct VerifiedProof {
 
 #[async_trait]
 pub trait CandidateVerifier: Send + Sync {
-    async fn verify(&self, hypothesis: &Hypothesis) -> Result<Option<VerifiedProof>, HarnessError>;
+    async fn verify(&self, hypothesis: &Hypothesis) -> Result<Option<VerifiedProof>, FeralError>;
 }
 
 pub struct ToolRegistry {
@@ -253,7 +253,7 @@ impl ToolRegistry {
         &self,
         class: VulnClass,
         enabled: &[String],
-    ) -> Result<Arc<dyn SecurityTool>, HarnessError> {
+    ) -> Result<Arc<dyn SecurityTool>, FeralError> {
         let mut candidates: Vec<&Arc<dyn SecurityTool>> = self
             .tools
             .iter()
@@ -265,7 +265,7 @@ impl ToolRegistry {
         candidates
             .first()
             .map(|tool| Arc::clone(tool))
-            .ok_or(HarnessError::NoToolAvailable { vuln_class: class })
+            .ok_or(FeralError::NoToolAvailable { vuln_class: class })
     }
 }
 
@@ -501,9 +501,9 @@ impl Orchestrator {
         planner: &dyn Planner,
         scope: &Scope,
         enabled_tools: &[String],
-    ) -> Result<EngagementSummary, HarnessError> {
+    ) -> Result<EngagementSummary, FeralError> {
         if let Some(violation) = scope.time_violation(time::OffsetDateTime::now_utc()) {
-            return Err(HarnessError::Config(format!(
+            return Err(FeralError::Config(format!(
                 "engagement authorization policy: {violation}"
             )));
         }
@@ -777,7 +777,7 @@ impl Orchestrator {
         summary: &mut EngagementSummary,
         swept: &mut HashSet<(String, &'static str)>,
         task_graph: &mut TaskGraph,
-    ) -> Result<(), HarnessError> {
+    ) -> Result<(), FeralError> {
         let Some(sweeper) = &self.sweeper else {
             return Ok(());
         };
@@ -1029,7 +1029,7 @@ impl Orchestrator {
         summary: &mut EngagementSummary,
         plan_scope: &Scope,
         task_graph: &mut TaskGraph,
-    ) -> Result<(usize, bool), HarnessError> {
+    ) -> Result<(usize, bool), FeralError> {
         let permits = Arc::new(Semaphore::new(self.max_concurrency));
         let rate = Arc::new(crate::scope::HostRateLimiter::new(self.requests_per_second));
         let mut agents = JoinSet::new();
@@ -1220,11 +1220,7 @@ impl Orchestrator {
     }
 }
 
-async fn persist_task(
-    ledger: &Ledger,
-    task_graph: &TaskGraph,
-    id: &str,
-) -> Result<(), HarnessError> {
+async fn persist_task(ledger: &Ledger, task_graph: &TaskGraph, id: &str) -> Result<(), FeralError> {
     if let Some(node) = task_graph.node(id) {
         ledger.record_task_node(node).await?;
     }
@@ -1705,7 +1701,7 @@ mod tests {
         async fn verify(
             &self,
             hypothesis: &Hypothesis,
-        ) -> Result<Option<VerifiedProof>, HarnessError> {
+        ) -> Result<Option<VerifiedProof>, FeralError> {
             if hypothesis.location.ends_with("/one") {
                 Ok(Some(VerifiedProof {
                     verdict: AttemptResult::Confirmed,
@@ -1742,7 +1738,7 @@ mod tests {
 
     #[async_trait]
     impl Planner for BlockedPlanner {
-        async fn decompose(&self, _scope: &Scope) -> Result<Vec<Hypothesis>, HarnessError> {
+        async fn decompose(&self, _scope: &Scope) -> Result<Vec<Hypothesis>, FeralError> {
             Ok(vec![Hypothesis::new(
                 "https://out-of-scope.test",
                 VulnClass::Recon,
@@ -1757,7 +1753,7 @@ mod tests {
 
     #[async_trait]
     impl Planner for ClassPlanner {
-        async fn decompose(&self, _scope: &Scope) -> Result<Vec<Hypothesis>, HarnessError> {
+        async fn decompose(&self, _scope: &Scope) -> Result<Vec<Hypothesis>, FeralError> {
             Ok(vec![
                 Hypothesis::new(
                     "http://127.0.0.1:3000",
@@ -1875,7 +1871,7 @@ mod tests {
 
     #[async_trait]
     impl Planner for ExposurePlanner {
-        async fn decompose(&self, _scope: &Scope) -> Result<Vec<Hypothesis>, HarnessError> {
+        async fn decompose(&self, _scope: &Scope) -> Result<Vec<Hypothesis>, FeralError> {
             Ok(vec![Hypothesis::new(
                 "http://127.0.0.1:3000",
                 VulnClass::InfoDisclosure,
@@ -1925,7 +1921,7 @@ mod tests {
         async fn verify(
             &self,
             hypothesis: &Hypothesis,
-        ) -> Result<Option<VerifiedProof>, HarnessError> {
+        ) -> Result<Option<VerifiedProof>, FeralError> {
             self.seen.lock().expect("lock").push(hypothesis.class);
             Ok(Some(VerifiedProof {
                 verdict: AttemptResult::Confirmed,
@@ -1966,7 +1962,7 @@ mod tests {
 
     #[async_trait]
     impl Planner for CreativePlanner {
-        async fn decompose(&self, _scope: &Scope) -> Result<Vec<Hypothesis>, HarnessError> {
+        async fn decompose(&self, _scope: &Scope) -> Result<Vec<Hypothesis>, FeralError> {
             self.tokens
                 .fetch_add(5, std::sync::atomic::Ordering::SeqCst);
             let setup = crate::chain::ChainSetup {
@@ -2037,7 +2033,7 @@ mod tests {
         async fn verify(
             &self,
             hypothesis: &Hypothesis,
-        ) -> Result<Option<VerifiedProof>, HarnessError> {
+        ) -> Result<Option<VerifiedProof>, FeralError> {
             self.seen
                 .lock()
                 .expect("lock")
@@ -2060,7 +2056,7 @@ mod tests {
             &self,
             _endpoints: &[Endpoint],
             _scope: &Scope,
-        ) -> Result<Vec<SweepFinding>, HarnessError> {
+        ) -> Result<Vec<SweepFinding>, FeralError> {
             Ok(Vec::new())
         }
     }

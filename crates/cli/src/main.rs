@@ -14,33 +14,33 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use clap::{Parser, Subcommand};
-use harness_adapters_burp::BurpTool;
-use harness_adapters_mcp::{McpServer, McpTool};
-use harness_adapters_mock::MockTool;
-use harness_adapters_nuclei::NucleiTool;
-use harness_adapters_sarif::SarifAdapter;
-use harness_adapters_semgrep::SemgrepTool;
-use harness_adapters_web::{import, CustomTool, HttpTool, WebImportTool};
-use harness_auth::{AuthContext, RequestTemplate};
-use harness_core::chain::{ChainReasoner, LlmChainReasoner, RuleChainReasoner};
-use harness_core::clearance::DeviceExecutor;
-use harness_core::config::{self, EngagementConfig, PlannerKind, ProviderKind};
-use harness_core::ledger::{
+use feral_adapters_burp::BurpTool;
+use feral_adapters_mcp::{McpServer, McpTool};
+use feral_adapters_mock::MockTool;
+use feral_adapters_nuclei::NucleiTool;
+use feral_adapters_sarif::SarifAdapter;
+use feral_adapters_semgrep::SemgrepTool;
+use feral_adapters_web::{import, CustomTool, HttpTool, WebImportTool};
+use feral_auth::{AuthContext, RequestTemplate};
+use feral_core::chain::{ChainReasoner, LlmChainReasoner, RuleChainReasoner};
+use feral_core::clearance::DeviceExecutor;
+use feral_core::config::{self, EngagementConfig, PlannerKind, ProviderKind};
+use feral_core::ledger::{
     AttemptResult, Endpoint, HypothesisRecord, Ledger, LedgerEntry, ProofRecord, VerdictRecord,
 };
-use harness_core::orchestrator::{
+use feral_core::orchestrator::{
     route_template, Budget, CandidateVerifier, EngagementSummary, Hypothesis, MockPlanner,
     Orchestrator, Planner, ToolRegistry, VerifiedProof,
 };
-use harness_core::planner::{
+use feral_core::planner::{
     AnthropicProvider, LlmPlanner, LlmProvider, OpenAiCompatibleProvider, ReplayProvider,
     DEFAULT_CLAUDE_MODEL, DEFAULT_OPENAI_MODEL,
 };
-use harness_core::scope::{guard_in, Scope};
-use harness_core::skills::SkillSet;
-use harness_core::tool::{Finding, SecurityTool, ToolTask, VulnClass};
-use harness_core::HarnessError;
-use harness_verify::{
+use feral_core::scope::{guard_in, Scope};
+use feral_core::skills::SkillSet;
+use feral_core::tool::{Finding, SecurityTool, ToolTask, VulnClass};
+use feral_core::FeralError;
+use feral_verify::{
     deterministic_chains, AuthBypassVerifier, CallbackVerifier, Candidate, ChainVerifier,
     CodeExecVerifier, CodeVulnVerifier, IdorVerifier, LlmSensitivityTriage, MatrixSweep,
     ObjectBucket, Sandbox, Verdict, VerificationEngine,
@@ -51,7 +51,7 @@ use tracing_subscriber::EnvFilter;
 #[command(
     name = "feral",
     version,
-    about = "Code-assisted web/API exploit verification harness"
+    about = "FERAL: code-assisted web/API exploit verification harness"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -333,7 +333,7 @@ async fn main() -> ExitCode {
     }
 }
 
-async fn run(cli: Cli) -> Result<(), HarnessError> {
+async fn run(cli: Cli) -> Result<(), FeralError> {
     match cli.command {
         Command::Engage {
             config,
@@ -477,7 +477,7 @@ async fn run(cli: Cli) -> Result<(), HarnessError> {
             if clean {
                 Ok(())
             } else {
-                Err(HarnessError::Retest(
+                Err(FeralError::Retest(
                     "one or more proofs still reproduce or errored".to_string(),
                 ))
             }
@@ -495,7 +495,7 @@ async fn run(cli: Cli) -> Result<(), HarnessError> {
         } => {
             let resolved = project::resolve(config, state)?;
             let state = resolved.state.ok_or_else(|| {
-                HarnessError::Config(
+                FeralError::Config(
                     "--state is required (or select a project with `feral use`)".to_string(),
                 )
             })?;
@@ -627,22 +627,22 @@ fn auth_import(
     cookies: Option<&Path>,
     headers: Option<&Path>,
     out: Option<&Path>,
-) -> Result<(), HarnessError> {
+) -> Result<(), FeralError> {
     if role.trim().is_empty() {
-        return Err(HarnessError::Config("--role is empty".to_string()));
+        return Err(FeralError::Config("--role is empty".to_string()));
     }
     if role == "anon" {
-        return Err(HarnessError::Config(
+        return Err(FeralError::Config(
             "'anon' is implicit; import a named role".to_string(),
         ));
     }
     if playwright.is_none() && cookies.is_none() && headers.is_none() {
-        return Err(HarnessError::Config(
+        return Err(FeralError::Config(
             "pass at least one of --playwright, --cookies or --headers".to_string(),
         ));
     }
 
-    let config = harness_core::config::RoleConfig {
+    let config = feral_core::config::RoleConfig {
         name: role.to_string(),
         playwright_state: playwright.map(Path::to_path_buf),
         token_key: token_key.map(str::to_string),
@@ -650,16 +650,16 @@ fn auth_import(
         headers_file: headers.map(Path::to_path_buf),
         ..Default::default()
     };
-    let session = harness_auth::load_role_session(&config)
-        .map_err(|err| HarnessError::Config(format!("session import failed: {err}")))?;
+    let session = feral_auth::load_role_session(&config)
+        .map_err(|err| FeralError::Config(format!("session import failed: {err}")))?;
     if session.is_empty() {
-        return Err(HarnessError::Config(
+        return Err(FeralError::Config(
             "imported session has no usable headers".to_string(),
         ));
     }
     if let Some(authorization) = session.headers.get("Authorization") {
         if !authorization.starts_with("Bearer ") {
-            return Err(HarnessError::Config(
+            return Err(FeralError::Config(
                 "Authorization header is not a bearer token".to_string(),
             ));
         }
@@ -725,7 +725,7 @@ fn role_snippet_toml(role: &str, headers: &BTreeMap<String, String>) -> String {
     rendered
 }
 
-fn route_rows(routes: &[harness_adapters_web::drift::DriftRoute]) -> serde_json::Value {
+fn route_rows(routes: &[feral_adapters_web::drift::DriftRoute]) -> serde_json::Value {
     serde_json::Value::Array(
         routes
             .iter()
@@ -740,7 +740,7 @@ fn route_rows(routes: &[harness_adapters_web::drift::DriftRoute]) -> serde_json:
     )
 }
 
-fn print_routes(title: &str, routes: &[harness_adapters_web::drift::DriftRoute]) {
+fn print_routes(title: &str, routes: &[feral_adapters_web::drift::DriftRoute]) {
     println!("\n## {title} ({})\n", routes.len());
     if routes.is_empty() {
         println!("_none_");
@@ -763,10 +763,10 @@ async fn drift(
     har: &Path,
     state: Option<&Path>,
     json: bool,
-) -> Result<(), HarnessError> {
+) -> Result<(), FeralError> {
     let spec = read_json(openapi)?;
     let traffic = read_json(har)?;
-    let report = harness_adapters_web::drift::drift(&spec, &traffic);
+    let report = feral_adapters_web::drift::drift(&spec, &traffic);
 
     if let Some(state) = state {
         let ledger = Ledger::open(state.join("ledger.sqlite")).await?;
@@ -796,7 +796,7 @@ async fn drift(
             "documented_and_active": route_rows(&report.documented_and_active),
         });
         let text = serde_json::to_string_pretty(&rendered)
-            .map_err(|err| HarnessError::Config(format!("drift json: {err}")))?;
+            .map_err(|err| FeralError::Config(format!("drift json: {err}")))?;
         println!("{text}");
         return Ok(());
     }
@@ -819,11 +819,11 @@ async fn drift(
     Ok(())
 }
 
-fn read_json(path: &Path) -> Result<serde_json::Value, HarnessError> {
+fn read_json(path: &Path) -> Result<serde_json::Value, FeralError> {
     let raw = std::fs::read_to_string(path)
-        .map_err(|err| HarnessError::Config(format!("cannot read {}: {err}", path.display())))?;
+        .map_err(|err| FeralError::Config(format!("cannot read {}: {err}", path.display())))?;
     serde_json::from_str(&raw)
-        .map_err(|err| HarnessError::Config(format!("invalid {}: {err}", path.display())))
+        .map_err(|err| FeralError::Config(format!("invalid {}: {err}", path.display())))
 }
 
 async fn attest(
@@ -831,11 +831,11 @@ async fn attest(
     state: Option<&Path>,
     out: Option<&Path>,
     verify: Option<&Path>,
-) -> Result<(), HarnessError> {
+) -> Result<(), FeralError> {
     if let Some(path) = verify {
-        let attestation = harness_core::attestation::EngagementAttestation::load(path)?;
+        let attestation = feral_core::attestation::EngagementAttestation::load(path)?;
         if !attestation.verify() {
-            return Err(HarnessError::Config(format!(
+            return Err(FeralError::Config(format!(
                 "attestation {} does not verify: the receipt was modified after generation",
                 path.display()
             )));
@@ -847,13 +847,13 @@ async fn attest(
 
     let config = EngagementConfig::load(config_path)?;
     let state = state.ok_or_else(|| {
-        HarnessError::Config("--state is required to generate an attestation".to_string())
+        FeralError::Config("--state is required to generate an attestation".to_string())
     })?;
     let ledger = Ledger::open(state.join("ledger.sqlite")).await?;
-    let attestation = harness_core::attestation::generate(&config, &ledger).await?;
+    let attestation = feral_core::attestation::generate(&config, &ledger).await?;
     let out = out
         .map(Path::to_path_buf)
-        .unwrap_or_else(|| harness_core::attestation::default_output(state));
+        .unwrap_or_else(|| feral_core::attestation::default_output(state));
     attestation.write(&out)?;
     println!("wrote: {}", out.display());
     println!("attestation_sha256: {}", attestation.attestation_sha256);
@@ -864,7 +864,7 @@ async fn engage(
     config_path: &Path,
     state: Option<&Path>,
     overrides: EngageOverrides,
-) -> Result<(), HarnessError> {
+) -> Result<(), FeralError> {
     let workflow = overrides.workflow;
     let mut config = EngagementConfig::load(config_path)?;
     project::apply_state(&mut config, state);
@@ -920,7 +920,7 @@ struct EngineVerifier {
 
 #[async_trait]
 impl CandidateVerifier for EngineVerifier {
-    async fn verify(&self, hypothesis: &Hypothesis) -> Result<Option<VerifiedProof>, HarnessError> {
+    async fn verify(&self, hypothesis: &Hypothesis) -> Result<Option<VerifiedProof>, FeralError> {
         let location = if hypothesis.location == hypothesis.target {
             format!(
                 "{}{}",
@@ -931,7 +931,7 @@ impl CandidateVerifier for EngineVerifier {
             hypothesis.location.clone()
         };
         let mut template = RequestTemplate::from_location(&location)
-            .map_err(|err| HarnessError::Config(format!("candidate request: {err}")))?;
+            .map_err(|err| FeralError::Config(format!("candidate request: {err}")))?;
         template.method = hypothesis.method.clone();
 
         let candidate = Candidate {
@@ -977,7 +977,7 @@ impl CandidateVerifier for EngineVerifier {
                 },
             })),
             Ok(None) => Ok(None),
-            Err(err) => Err(HarnessError::Config(format!("verification failed: {err}"))),
+            Err(err) => Err(FeralError::Config(format!("verification failed: {err}"))),
         }
     }
 }
@@ -987,14 +987,14 @@ fn configure_engine(
     config: &EngagementConfig,
     engine: VerificationEngine,
     ledger: Option<Ledger>,
-) -> Result<VerificationEngine, HarnessError> {
+) -> Result<VerificationEngine, FeralError> {
     let rate = config
         .scope
         .max_requests_per_sec
         .map(f64::from)
         .or(config.agents.requests_per_second);
     let auth = AuthContext::from_config(&config.verify.auth)
-        .map_err(|err| HarnessError::Config(format!("auth roles: {err}")))?
+        .map_err(|err| FeralError::Config(format!("auth roles: {err}")))?
         .with_pacing(&config.pacing, rate)
         .with_side_effects(config.side_effects.policy());
     let mut engine = engine;
@@ -1033,7 +1033,7 @@ pub(crate) fn build_engine(
     config: &EngagementConfig,
     sandbox: Sandbox,
     ledger: Option<Ledger>,
-) -> Result<VerificationEngine, HarnessError> {
+) -> Result<VerificationEngine, FeralError> {
     let sandbox = sandbox.with_hardening(config.verify.sandbox.clone());
     let scope = Scope::new(config.scope.targets.clone())
         .with_exclude(config.scope.exclude.clone())
@@ -1059,7 +1059,7 @@ fn build_engine_direct(
     config: &EngagementConfig,
     base_url: String,
     ledger: Option<Ledger>,
-) -> Result<VerificationEngine, HarnessError> {
+) -> Result<VerificationEngine, FeralError> {
     let scope = Scope::new(config.scope.targets.clone())
         .with_exclude(config.scope.exclude.clone())
         .with_side_effects(config.side_effects.policy());
@@ -1086,7 +1086,7 @@ struct EmptyPlanner;
 
 #[async_trait]
 impl Planner for EmptyPlanner {
-    async fn decompose(&self, _scope: &Scope) -> Result<Vec<Hypothesis>, HarnessError> {
+    async fn decompose(&self, _scope: &Scope) -> Result<Vec<Hypothesis>, FeralError> {
         Ok(Vec::new())
     }
 }
@@ -1095,7 +1095,7 @@ pub(crate) async fn run_engagement(
     config: &EngagementConfig,
     planner: &dyn Planner,
     workflow: project::Workflow,
-) -> Result<(EngagementSummary, i64), HarnessError> {
+) -> Result<(EngagementSummary, i64), FeralError> {
     let registry = build_registry(config)?;
     let ledger = Ledger::open(&config.ledger.path).await?;
     ingest_config(config, &ledger).await?;
@@ -1182,7 +1182,7 @@ pub(crate) async fn run_engagement(
             .map(f64::from)
             .or(config.agents.requests_per_second);
         let sweep_auth = AuthContext::from_config(&config.verify.auth)
-            .map_err(|err| HarnessError::Config(format!("auth roles: {err}")))?
+            .map_err(|err| FeralError::Config(format!("auth roles: {err}")))?
             .with_pacing(&config.pacing, sweep_rate)
             .with_side_effects(config.side_effects.policy());
         let mut sweep = MatrixSweep::new(sweep_auth);
@@ -1195,7 +1195,7 @@ pub(crate) async fn run_engagement(
     let scope = Scope::new(config.scope.targets.clone())
         .with_exclude(config.scope.exclude.clone())
         .with_rate_limit(config.scope.max_requests_per_sec)
-        .with_authorization(config.scope.authorization().map_err(HarnessError::Config)?)
+        .with_authorization(config.scope.authorization().map_err(FeralError::Config)?)
         .with_destructive(config.scope.allow_destructive)
         .with_side_effects(config.side_effects.policy());
     let mut enabled_tools = config.tools.enabled.clone();
@@ -1224,7 +1224,7 @@ fn skills_for(config: &EngagementConfig) -> SkillSet {
     }
 }
 
-async fn ingest_config(config: &EngagementConfig, ledger: &Ledger) -> Result<(), HarnessError> {
+async fn ingest_config(config: &EngagementConfig, ledger: &Ledger) -> Result<(), FeralError> {
     let scope = Scope::new(config.scope.targets.clone()).with_exclude(config.scope.exclude.clone());
     let mut files: Vec<PathBuf> = Vec::new();
     files.extend(config.ingest.openapi.iter().cloned());
@@ -1234,8 +1234,8 @@ async fn ingest_config(config: &EngagementConfig, ledger: &Ledger) -> Result<(),
     let mut recorded = 0usize;
     let mut skipped = 0usize;
     for file in files {
-        for endpoint in import::import_file(&file)
-            .map_err(|err| HarnessError::Config(format!("ingest {err}")))?
+        for endpoint in
+            import::import_file(&file).map_err(|err| FeralError::Config(format!("ingest {err}")))?
         {
             let target = endpoint
                 .target
@@ -1298,7 +1298,7 @@ fn side_effect_reason(
     policy: &Scope,
 ) -> Option<String> {
     if let Some(raw) = setup {
-        if let Ok(setup) = serde_json::from_str::<harness_core::chain::ChainSetup>(raw) {
+        if let Ok(setup) = serde_json::from_str::<feral_core::chain::ChainSetup>(raw) {
             let target = if setup.location.starts_with("http://")
                 || setup.location.starts_with("https://")
             {
@@ -1365,8 +1365,8 @@ async fn record_graphql_introspection(
     config: &EngagementConfig,
     ledger: &Ledger,
     policy: &Scope,
-) -> Result<(), HarnessError> {
-    let technique = harness_verify::graphql::INTROSPECTION_TECHNIQUE;
+) -> Result<(), FeralError> {
+    let technique = feral_verify::graphql::INTROSPECTION_TECHNIQUE;
     if ledger
         .entries()
         .await?
@@ -1381,7 +1381,7 @@ async fn record_graphql_introspection(
     if guard_in(base, policy).is_err() {
         return Ok(());
     }
-    match harness_verify::graphql::probe_introspection(&config.verify.auth, base).await {
+    match feral_verify::graphql::probe_introspection(&config.verify.auth, base).await {
         Ok(Some(evidence)) => {
             let entry = LedgerEntry::new(
                 format!("{}/graphql", base.trim_end_matches('/')),
@@ -1400,7 +1400,7 @@ async fn record_graphql_introspection(
                 vec![format!(
                     "POST {}/graphql with {} as an anonymous session",
                     base.trim_end_matches('/'),
-                    harness_verify::graphql::INTROSPECTION_QUERY
+                    feral_verify::graphql::INTROSPECTION_QUERY
                 )],
             );
             ledger.record_proof(&proof).await?;
@@ -1412,15 +1412,15 @@ async fn record_graphql_introspection(
     Ok(())
 }
 
-pub(crate) async fn verify_config(config: &EngagementConfig) -> Result<VerifyStats, HarnessError> {
+pub(crate) async fn verify_config(config: &EngagementConfig) -> Result<VerifyStats, FeralError> {
     let ledger = Ledger::open(&config.ledger.path).await?;
     let policy = Scope::new(config.scope.targets.clone())
         .with_exclude(config.scope.exclude.clone())
-        .with_authorization(config.scope.authorization().map_err(HarnessError::Config)?)
+        .with_authorization(config.scope.authorization().map_err(FeralError::Config)?)
         .with_destructive(config.scope.allow_destructive)
         .with_side_effects(config.side_effects.policy());
     if let Some(violation) = policy.time_violation(time::OffsetDateTime::now_utc()) {
-        return Err(HarnessError::Config(format!(
+        return Err(FeralError::Config(format!(
             "engagement authorization policy: {violation}"
         )));
     }
@@ -1448,7 +1448,7 @@ pub(crate) async fn verify_config(config: &EngagementConfig) -> Result<VerifySta
         Duration::from_secs(config.verify.startup_timeout_secs),
     )
     .await
-    .map_err(|err| HarnessError::Config(format!("verification sandbox unavailable: {err}")))?;
+    .map_err(|err| FeralError::Config(format!("verification sandbox unavailable: {err}")))?;
     let engine = Arc::new(build_engine(config, sandbox, Some(ledger.clone()))?);
     let ledger = Arc::new(ledger);
     let has_graphql = !config.ingest.graphql.is_empty()
@@ -1634,12 +1634,12 @@ pub(crate) async fn verify_config(config: &EngagementConfig) -> Result<VerifySta
 
 /// Queue SARIF results for code verification. The location carries the rule id
 /// so the code verifier can find its reproduction recipe.
-async fn seed_sarif(config: &EngagementConfig, path: &Path) -> Result<(), HarnessError> {
+async fn seed_sarif(config: &EngagementConfig, path: &Path) -> Result<(), FeralError> {
     let raw = std::fs::read_to_string(path)
-        .map_err(|err| HarnessError::Config(format!("cannot read {}: {err}", path.display())))?;
+        .map_err(|err| FeralError::Config(format!("cannot read {}: {err}", path.display())))?;
     let document: serde_json::Value = serde_json::from_str(&raw)
-        .map_err(|err| HarnessError::Config(format!("invalid SARIF {}: {err}", path.display())))?;
-    let findings = harness_adapters_sarif::parse_sarif(&document);
+        .map_err(|err| FeralError::Config(format!("invalid SARIF {}: {err}", path.display())))?;
+    let findings = feral_adapters_sarif::parse_sarif(&document);
     if findings.is_empty() {
         println!("SARIF: no results in {}", path.display());
         return Ok(());
@@ -1675,7 +1675,7 @@ async fn code_scan(
     config: &EngagementConfig,
     target: Option<&Path>,
     rules: &str,
-) -> Result<(), HarnessError> {
+) -> Result<(), FeralError> {
     let target = match target {
         Some(path) => path.to_path_buf(),
         None => config
@@ -1684,13 +1684,13 @@ async fn code_scan(
             .first()
             .map(PathBuf::from)
             .ok_or_else(|| {
-                HarnessError::Config(
+                FeralError::Config(
                     "scope.targets is empty: pass --target with a source tree".to_string(),
                 )
             })?,
     };
     if !target.exists() {
-        return Err(HarnessError::Config(format!(
+        return Err(FeralError::Config(format!(
             "code target '{}' does not exist",
             target.display()
         )));
@@ -1704,7 +1704,7 @@ async fn code_scan(
             "semgrep static source analysis",
         ))
         .await
-        .map_err(|err| HarnessError::Config(format!("semgrep scan failed: {err}")))?;
+        .map_err(|err| FeralError::Config(format!("semgrep scan failed: {err}")))?;
 
     let ledger = Ledger::open(&config.ledger.path).await?;
     let mut queued = 0usize;
@@ -1746,13 +1746,13 @@ async fn code_scan(
     Ok(())
 }
 
-async fn ingest(config: &EngagementConfig, files: &[PathBuf]) -> Result<(), HarnessError> {
+async fn ingest(config: &EngagementConfig, files: &[PathBuf]) -> Result<(), FeralError> {
     let scope = Scope::new(config.scope.targets.clone()).with_exclude(config.scope.exclude.clone());
     let ledger = Ledger::open(&config.ledger.path).await?;
     let mut total = 0usize;
     for file in files {
-        let endpoints = import::import_file(file)
-            .map_err(|err| HarnessError::Config(format!("ingest {err}")))?;
+        let endpoints =
+            import::import_file(file).map_err(|err| FeralError::Config(format!("ingest {err}")))?;
         for endpoint in endpoints {
             let target = endpoint
                 .target
@@ -1797,7 +1797,7 @@ async fn ingest(config: &EngagementConfig, files: &[PathBuf]) -> Result<(), Harn
 /// Second pass over confirmed rows: propose steps that were not reachable
 /// before, link them with a shared `chain_id`, and queue them for replay. Each
 /// step still has to survive its own verifier when `verify` runs.
-async fn replay(state: &Path) -> Result<(), HarnessError> {
+async fn replay(state: &Path) -> Result<(), FeralError> {
     let ledger = Ledger::open(state.join("ledger.sqlite")).await?;
     let traces = ledger.llm_traces().await?;
     println!("decision trace timeline ({} traces)", traces.len());
@@ -1812,7 +1812,7 @@ async fn replay(state: &Path) -> Result<(), HarnessError> {
             trace.tokens_in,
             trace.tokens_out,
             trace.latency_ms,
-            harness_core::ledger::rfc3339(trace.timestamp)
+            feral_core::ledger::rfc3339(trace.timestamp)
         );
         println!("  prompt: {}", trace.prompt_redacted.replace('\n', " "));
         println!("  response: {}", trace.response_raw.replace('\n', " "));
@@ -1827,7 +1827,7 @@ async fn replay(state: &Path) -> Result<(), HarnessError> {
     Ok(())
 }
 
-async fn chain_pass_config(config: &EngagementConfig) -> Result<(), HarnessError> {
+async fn chain_pass_config(config: &EngagementConfig) -> Result<(), FeralError> {
     let ledger = Ledger::open(&config.ledger.path).await?;
     let confirmed = ledger.confirmed().await?;
     let mut deterministic = Vec::new();
@@ -1836,7 +1836,7 @@ async fn chain_pass_config(config: &EngagementConfig) -> Result<(), HarnessError
         let bucket = ObjectBucket::from_records(&records);
         let target = config.scope.targets.first().cloned().unwrap_or_default();
         for chain in deterministic_chains(&bucket, &target) {
-            deterministic.push(harness_core::chain::ChainStep {
+            deterministic.push(feral_core::chain::ChainStep {
                 target: chain.target.clone(),
                 class: chain.class,
                 location: chain.location.clone(),
@@ -1844,8 +1844,8 @@ async fn chain_pass_config(config: &EngagementConfig) -> Result<(), HarnessError
                 rationale: format!(
                     "ObjectBucket emitted {} chain for {} {}",
                     match chain.kind {
-                        harness_verify::DeterministicChainKind::CrossRoleBola => "cross-role BOLA",
-                        harness_verify::DeterministicChainKind::PostDeleteUaf => "post-delete UAF",
+                        feral_verify::DeterministicChainKind::CrossRoleBola => "cross-role BOLA",
+                        feral_verify::DeterministicChainKind::PostDeleteUaf => "post-delete UAF",
                     },
                     chain.resource_type,
                     chain.object_id
@@ -1914,7 +1914,7 @@ async fn chain_pass_config(config: &EngagementConfig) -> Result<(), HarnessError
         .with_chain(&chain_id);
         if let Some(setup) = &step.setup {
             let raw = serde_json::to_string(setup)
-                .map_err(|err| HarnessError::Config(format!("chain setup serialization: {err}")))?;
+                .map_err(|err| FeralError::Config(format!("chain setup serialization: {err}")))?;
             entry = entry.with_setup(raw);
         }
         ledger.record(&entry).await?;
@@ -1935,13 +1935,13 @@ async fn serve(
     bind: &str,
     allow_remote: bool,
     auth_token: Option<&str>,
-) -> Result<(), HarnessError> {
-    let options = harness_api::ServeOptions {
+) -> Result<(), FeralError> {
+    let options = feral_api::ServeOptions {
         allow_remote,
         auth_token: auth_token.map(str::to_string),
     };
-    harness_api::validate_bind(bind, options.allow_remote, options.auth_token.as_deref())
-        .map_err(|err| HarnessError::Config(format!("dashboard bind refused: {err}")))?;
+    feral_api::validate_bind(bind, options.allow_remote, options.auth_token.as_deref())
+        .map_err(|err| FeralError::Config(format!("dashboard bind refused: {err}")))?;
     let mut config = EngagementConfig::load(config_path)?;
     project::apply_state(&mut config, state);
     let ledger = Ledger::open(&config.ledger.path).await?;
@@ -1949,9 +1949,9 @@ async fn serve(
         "dashboard: http://{bind}  (ledger {}, read-only)",
         config.ledger.path.display()
     );
-    harness_api::serve_with_options(ledger, bind, options)
+    feral_api::serve_with_options(ledger, bind, options)
         .await
-        .map_err(|err| HarnessError::Config(format!("dashboard failed: {err}")))
+        .map_err(|err| FeralError::Config(format!("dashboard failed: {err}")))
 }
 
 async fn write_report(
@@ -1959,7 +1959,7 @@ async fn write_report(
     state: Option<&Path>,
     out: Option<&Path>,
     format: &str,
-) -> Result<(), HarnessError> {
+) -> Result<(), FeralError> {
     let mut config = EngagementConfig::load(config_path)?;
     project::apply_state(&mut config, state);
     let ledger = Ledger::open(&config.ledger.path).await?;
@@ -1969,11 +1969,11 @@ async fn write_report(
     let rendered = match format.to_ascii_lowercase().as_str() {
         "markdown" | "md" => report::render(&config, &entries, &proofs, None),
         "json" => report::render_json(&config, &entries, &proofs)
-            .map_err(|err| HarnessError::Config(format!("json report: {err}")))?,
+            .map_err(|err| FeralError::Config(format!("json report: {err}")))?,
         "sarif" => report::render_sarif(&config, &entries, &proofs)
-            .map_err(|err| HarnessError::Config(format!("sarif report: {err}")))?,
+            .map_err(|err| FeralError::Config(format!("sarif report: {err}")))?,
         other => {
-            return Err(HarnessError::Config(format!(
+            return Err(FeralError::Config(format!(
                 "unknown report format '{other}' (markdown, json, sarif)"
             )))
         }
@@ -1996,7 +1996,7 @@ async fn write_report(
 
 /// Only adapters that exist today are registered; anything else fails loudly
 /// rather than silently running with fewer tools than configured.
-fn build_registry(config: &EngagementConfig) -> Result<ToolRegistry, HarnessError> {
+fn build_registry(config: &EngagementConfig) -> Result<ToolRegistry, FeralError> {
     let mut registry = ToolRegistry::new();
     for name in &config.tools.enabled {
         if config
@@ -2027,7 +2027,7 @@ fn build_registry(config: &EngagementConfig) -> Result<ToolRegistry, HarnessErro
                     _ => &config.ingest.graphql,
                 };
                 registry.register(Arc::new(
-                    WebImportTool::from_files(name.clone(), files).map_err(HarnessError::Config)?,
+                    WebImportTool::from_files(name.clone(), files).map_err(FeralError::Config)?,
                 ));
             }
             "http" => {
@@ -2039,15 +2039,13 @@ fn build_registry(config: &EngagementConfig) -> Result<ToolRegistry, HarnessErro
                 let mut tool = HttpTool::new().with_pacing(&config.pacing, rate);
                 if let Some(role) = &config.tools.discovery_role {
                     let auth = AuthContext::from_config(&config.verify.auth)
-                        .map_err(|err| {
-                            HarnessError::Config(format!("discovery auth roles: {err}"))
-                        })?
+                        .map_err(|err| FeralError::Config(format!("discovery auth roles: {err}")))?
                         .with_pacing(&config.pacing, rate)
                         .with_side_effects(config.side_effects.policy());
                     tool = tool.with_auth_context(Arc::new(auth), role.clone());
                 }
                 for role in &config.verify.auth.roles {
-                    tool = tool.with_session(harness_adapters_web::Session {
+                    tool = tool.with_session(feral_adapters_web::Session {
                         name: role.name.clone(),
                         headers: role.headers.clone().into_iter().collect(),
                     });
@@ -2069,7 +2067,7 @@ fn build_registry(config: &EngagementConfig) -> Result<ToolRegistry, HarnessErro
                     registry.register(Arc::new(McpTool::new(mcp)));
                     continue;
                 }
-                return Err(HarnessError::Config(format!(
+                return Err(FeralError::Config(format!(
                     "tool adapter '{other}' is not registered (available: mock, nuclei, burp, semgrep, sarif, openapi, har, http, custom tools, and any mcp.servers[].name)"
                 )));
             }
@@ -2078,7 +2076,7 @@ fn build_registry(config: &EngagementConfig) -> Result<ToolRegistry, HarnessErro
     if !config.tools.custom.is_empty() {
         let scope = Scope::new(config.scope.targets.clone())
             .with_exclude(config.scope.exclude.clone())
-            .with_authorization(config.scope.authorization().map_err(HarnessError::Config)?)
+            .with_authorization(config.scope.authorization().map_err(FeralError::Config)?)
             .with_destructive(config.scope.allow_destructive)
             .with_side_effects(config.side_effects.policy());
         for custom in &config.tools.custom {
@@ -2097,7 +2095,7 @@ fn build_secondary_provider(
     model: Option<&str>,
     api_base: Option<&str>,
     api_key_env: Option<&str>,
-) -> Result<Option<Arc<dyn LlmProvider>>, HarnessError> {
+) -> Result<Option<Arc<dyn LlmProvider>>, FeralError> {
     if provider.is_none() && model.is_none() && api_base.is_none() && api_key_env.is_none() {
         return Ok(None);
     }
@@ -2110,7 +2108,7 @@ fn build_secondary_provider(
             }
             "replay" => ProviderKind::Replay,
             other => {
-                return Err(HarnessError::Config(format!(
+                return Err(FeralError::Config(format!(
                     "unknown secondary provider '{other}' (anthropic, openai_compatible, ollama, replay)"
                 )))
             }
@@ -2134,7 +2132,7 @@ fn build_secondary_provider(
 
 pub(crate) fn build_provider(
     config: &EngagementConfig,
-) -> Result<Arc<dyn LlmProvider>, HarnessError> {
+) -> Result<Arc<dyn LlmProvider>, FeralError> {
     Ok(match config.planner.provider {
         ProviderKind::Anthropic => {
             let env_var = config
@@ -2152,7 +2150,7 @@ pub(crate) fn build_provider(
         }
         ProviderKind::OpenaiCompatible => {
             let base_url = config.planner.base_url.clone().ok_or_else(|| {
-                HarnessError::Config(
+                FeralError::Config(
                     "planner.base_url is required for provider = \"openai_compatible\"".to_string(),
                 )
             })?;
@@ -2172,7 +2170,7 @@ pub(crate) fn build_provider(
         }
         ProviderKind::Replay => {
             let path = config.planner.replay_file.clone().ok_or_else(|| {
-                HarnessError::Config(
+                FeralError::Config(
                     "planner.replay_file is required for provider = \"replay\"".to_string(),
                 )
             })?;
@@ -2183,7 +2181,7 @@ pub(crate) fn build_provider(
 
 pub(crate) fn build_triage_provider(
     config: &EngagementConfig,
-) -> Result<Option<Arc<dyn LlmProvider>>, HarnessError> {
+) -> Result<Option<Arc<dyn LlmProvider>>, FeralError> {
     if !config.planner.triage_configured() {
         return Ok(None);
     }
@@ -2215,7 +2213,7 @@ pub(crate) fn build_triage_provider(
         }
         ProviderKind::OpenaiCompatible => {
             let base_url = base_url.ok_or_else(|| {
-                HarnessError::Config(
+                FeralError::Config(
                     "planner.triage_api_base is required for triage provider = \"openai_compatible\""
                         .to_string(),
                 )
@@ -2230,7 +2228,7 @@ pub(crate) fn build_triage_provider(
         }
         ProviderKind::Replay => {
             let path = config.planner.replay_file.clone().ok_or_else(|| {
-                HarnessError::Config(
+                FeralError::Config(
                     "planner.replay_file is required for provider = \"replay\"".to_string(),
                 )
             })?;
@@ -2239,7 +2237,7 @@ pub(crate) fn build_triage_provider(
     }))
 }
 
-pub(crate) fn build_planner(config: &EngagementConfig) -> Result<Box<dyn Planner>, HarnessError> {
+pub(crate) fn build_planner(config: &EngagementConfig) -> Result<Box<dyn Planner>, FeralError> {
     match config.planner.backend {
         PlannerKind::Mock => Ok(Box::new(MockPlanner::new(config.planner.max_hypotheses))),
         PlannerKind::Llm => Ok(Box::new(

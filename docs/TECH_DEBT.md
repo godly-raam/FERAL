@@ -10,7 +10,7 @@ file, the problem and the fix criteria that closes it.
   but each binary uses only part of it, so the crate-level
   `#![allow(dead_code)]` is required. The suppression hides genuinely unused
   fixtures.
-- **Fix:** move the account-seeding helpers into a small `harness-verify-testkit`
+- **Fix:** move the account-seeding helpers into a small `feral-verify-testkit`
   crate (or one module per test via `#[path]`) so unused helpers are visible and
   the allow can be deleted. Close when `#![allow(dead_code)]` no longer appears
   under `crates/`.

@@ -685,6 +685,203 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
 
 [[package]]
+name = "feral-adapters-burp"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "feral-core",
+ "reqwest",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "url",
+]
+
+[[package]]
+name = "feral-adapters-mcp"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "feral-core",
+ "serde_json",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "feral-adapters-mock"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "feral-core",
+ "tokio",
+]
+
+[[package]]
+name = "feral-adapters-nuclei"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "feral-core",
+ "serde_json",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "feral-adapters-sarif"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "feral-core",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "feral-adapters-semgrep"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "feral-core",
+ "serde_json",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "feral-adapters-web"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "base64 0.22.1",
+ "feral-auth",
+ "feral-core",
+ "regex",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "url",
+ "uuid",
+]
+
+[[package]]
+name = "feral-api"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "feral-core",
+ "reqwest",
+ "serde_json",
+ "tokio",
+ "tokio-stream",
+]
+
+[[package]]
+name = "feral-auth"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "base64 0.22.1",
+ "feral-core",
+ "regex",
+ "reqwest",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "url",
+ "uuid",
+]
+
+[[package]]
+name = "feral-cli"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "clap",
+ "clap_complete",
+ "dotenvy",
+ "feral-adapters-burp",
+ "feral-adapters-mcp",
+ "feral-adapters-mock",
+ "feral-adapters-nuclei",
+ "feral-adapters-sarif",
+ "feral-adapters-semgrep",
+ "feral-adapters-web",
+ "feral-api",
+ "feral-auth",
+ "feral-core",
+ "feral-verify",
+ "reqwest",
+ "rmcp",
+ "schemars",
+ "serde",
+ "serde_json",
+ "serde_yaml_ng",
+ "sha2 0.11.3",
+ "time",
+ "tokio",
+ "toml",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+]
+
+[[package]]
+name = "feral-core"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "proptest",
+ "regex",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "sqlx",
+ "thiserror",
+ "time",
+ "tokio",
+ "toml",
+ "tracing",
+ "url",
+ "uuid",
+]
+
+[[package]]
+name = "feral-verify"
+version = "0.1.0"
+dependencies = [
+ "aes",
+ "async-trait",
+ "axum",
+ "base64 0.22.1",
+ "bollard",
+ "cfb-mode",
+ "feral-adapters-semgrep",
+ "feral-auth",
+ "feral-core",
+ "futures-util",
+ "getrandom 0.4.3",
+ "proptest",
+ "regex",
+ "reqwest",
+ "rsa",
+ "serde_json",
+ "sha2 0.11.3",
+ "thiserror",
+ "time",
+ "tokio",
+ "tracing",
+ "url",
+ "uuid",
+]
+
+[[package]]
 name = "find-msvc-tools"
 version = "0.1.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -856,203 +1053,6 @@ dependencies = [
  "r-efi",
  "rand_core",
  "wasm-bindgen",
-]
-
-[[package]]
-name = "harness-adapters-burp"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "harness-core",
- "reqwest",
- "serde_json",
- "tokio",
- "tracing",
- "url",
-]
-
-[[package]]
-name = "harness-adapters-mcp"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "harness-core",
- "serde_json",
- "tokio",
- "tracing",
-]
-
-[[package]]
-name = "harness-adapters-mock"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "harness-core",
- "tokio",
-]
-
-[[package]]
-name = "harness-adapters-nuclei"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "harness-core",
- "serde_json",
- "tokio",
- "tracing",
-]
-
-[[package]]
-name = "harness-adapters-sarif"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "harness-core",
- "serde_json",
- "tokio",
-]
-
-[[package]]
-name = "harness-adapters-semgrep"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "harness-core",
- "serde_json",
- "tokio",
- "tracing",
-]
-
-[[package]]
-name = "harness-adapters-web"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "axum",
- "base64 0.22.1",
- "harness-auth",
- "harness-core",
- "regex",
- "reqwest",
- "serde",
- "serde_json",
- "tokio",
- "tracing",
- "url",
- "uuid",
-]
-
-[[package]]
-name = "harness-api"
-version = "0.1.0"
-dependencies = [
- "axum",
- "harness-core",
- "reqwest",
- "serde_json",
- "tokio",
- "tokio-stream",
-]
-
-[[package]]
-name = "harness-auth"
-version = "0.1.0"
-dependencies = [
- "axum",
- "base64 0.22.1",
- "harness-core",
- "regex",
- "reqwest",
- "serde_json",
- "thiserror",
- "tokio",
- "url",
- "uuid",
-]
-
-[[package]]
-name = "harness-cli"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "axum",
- "clap",
- "clap_complete",
- "dotenvy",
- "harness-adapters-burp",
- "harness-adapters-mcp",
- "harness-adapters-mock",
- "harness-adapters-nuclei",
- "harness-adapters-sarif",
- "harness-adapters-semgrep",
- "harness-adapters-web",
- "harness-api",
- "harness-auth",
- "harness-core",
- "harness-verify",
- "reqwest",
- "rmcp",
- "schemars",
- "serde",
- "serde_json",
- "serde_yaml_ng",
- "sha2 0.11.3",
- "time",
- "tokio",
- "toml",
- "tracing",
- "tracing-subscriber",
- "uuid",
-]
-
-[[package]]
-name = "harness-core"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "proptest",
- "regex",
- "reqwest",
- "serde",
- "serde_json",
- "sha2 0.11.3",
- "sqlx",
- "thiserror",
- "time",
- "tokio",
- "toml",
- "tracing",
- "url",
- "uuid",
-]
-
-[[package]]
-name = "harness-verify"
-version = "0.1.0"
-dependencies = [
- "aes",
- "async-trait",
- "axum",
- "base64 0.22.1",
- "bollard",
- "cfb-mode",
- "futures-util",
- "getrandom 0.4.3",
- "harness-adapters-semgrep",
- "harness-auth",
- "harness-core",
- "proptest",
- "regex",
- "reqwest",
- "rsa",
- "serde_json",
- "sha2 0.11.3",
- "thiserror",
- "time",
- "tokio",
- "tracing",
- "url",
- "uuid",
 ]
 
 [[package]]

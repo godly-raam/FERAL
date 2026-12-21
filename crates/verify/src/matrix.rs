@@ -5,13 +5,13 @@ use async_trait::async_trait;
 use serde_json::{json, Value};
 use time::OffsetDateTime;
 
-use harness_core::ledger::{AttemptResult, Endpoint};
-use harness_core::orchestrator::{SurfaceSweeper, SweepFinding};
-use harness_core::planner::{LlmProvider, LlmRequest};
-use harness_core::scope::{guard_in, HostRateLimiter, Scope};
-use harness_core::task_graph::{summarize_response, ResponseSummaryInput};
-use harness_core::tool::VulnClass;
-use harness_core::HarnessError;
+use feral_core::ledger::{AttemptResult, Endpoint};
+use feral_core::orchestrator::{SurfaceSweeper, SweepFinding};
+use feral_core::planner::{LlmProvider, LlmRequest};
+use feral_core::scope::{guard_in, HostRateLimiter, Scope};
+use feral_core::task_graph::{summarize_response, ResponseSummaryInput};
+use feral_core::tool::VulnClass;
+use feral_core::FeralError;
 
 use crate::auth::{AuthContext, RequestTemplate, ANON, REQUEST_TIMEOUT};
 use crate::diff::{identity_hits, ownership_paths};
@@ -175,7 +175,7 @@ pub fn score_response(body: &Value) -> SensitivityScore {
 
 #[async_trait]
 pub trait SensitivityTriage: Send + Sync {
-    async fn classify(&self, summary: &str) -> Result<Option<SensitivityScore>, HarnessError>;
+    async fn classify(&self, summary: &str) -> Result<Option<SensitivityScore>, FeralError>;
 }
 
 pub struct LlmSensitivityTriage {
@@ -190,7 +190,7 @@ impl LlmSensitivityTriage {
 
 #[async_trait]
 impl SensitivityTriage for LlmSensitivityTriage {
-    async fn classify(&self, summary: &str) -> Result<Option<SensitivityScore>, HarnessError> {
+    async fn classify(&self, summary: &str) -> Result<Option<SensitivityScore>, FeralError> {
         let request = LlmRequest {
             system: "You classify ambiguous authorized-lab HTTP JSON responses. Choose authenticated_metadata when the response contains only non-personal operational metadata, and sensitive_pii_or_owner_data when any field identifies or exposes a person, account, owner or credential. Never confirm a vulnerability; deterministic Rust verification owns confirmation.".to_string(),
             user: format!("Response digest:\n{summary}"),
@@ -299,7 +299,7 @@ impl MatrixSweep {
             .await
         {
             Ok(probe) => Ok(Some(probe)),
-            Err(harness_auth::AuthError::Tarpit(reason)) => Err(reason),
+            Err(feral_auth::AuthError::Tarpit(reason)) => Err(reason),
             Err(_) => Ok(None),
         }
     }
@@ -366,7 +366,7 @@ impl MatrixSweep {
                     .await
                 {
                     Ok(probe) => Some(probe),
-                    Err(harness_auth::AuthError::Tarpit(reason)) => {
+                    Err(feral_auth::AuthError::Tarpit(reason)) => {
                         return Some(tarpit_finding(
                             &url,
                             VulnClass::AuthBypass,
@@ -656,7 +656,7 @@ impl SurfaceSweeper for MatrixSweep {
         &self,
         endpoints: &[Endpoint],
         scope: &Scope,
-    ) -> Result<Vec<SweepFinding>, HarnessError> {
+    ) -> Result<Vec<SweepFinding>, FeralError> {
         if self.auth.role("user_a").is_none() {
             return Ok(Vec::new());
         }
@@ -751,7 +751,7 @@ mod tests {
     use axum::Router;
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use base64::Engine;
-    use harness_core::config::{AuthConfig, RoleConfig};
+    use feral_core::config::{AuthConfig, RoleConfig};
     use serde_json::json;
 
     fn jwt() -> String {
@@ -893,7 +893,7 @@ mod tests {
 
     #[async_trait]
     impl SensitivityTriage for SpyTriage {
-        async fn classify(&self, summary: &str) -> Result<Option<SensitivityScore>, HarnessError> {
+        async fn classify(&self, summary: &str) -> Result<Option<SensitivityScore>, FeralError> {
             self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             self.seen.lock().expect("lock").push(summary.to_string());
             Ok(Some(self.result))
@@ -902,7 +902,7 @@ mod tests {
 
     #[tokio::test]
     async fn llm_triage_parses_classification_tool_call() {
-        use harness_core::planner::ReplayProvider;
+        use feral_core::planner::ReplayProvider;
 
         let provider = std::sync::Arc::new(ReplayProvider::from_responses(vec![json!({
             "classification": "sensitive_pii_or_owner_data"

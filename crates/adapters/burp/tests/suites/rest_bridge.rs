@@ -3,8 +3,8 @@ use std::net::TcpListener;
 use std::sync::mpsc;
 use std::time::Duration;
 
-use harness_adapters_burp::BurpTool;
-use harness_core::tool::{SecurityTool, ToolError, ToolTask, VulnClass};
+use feral_adapters_burp::BurpTool;
+use feral_core::tool::{SecurityTool, ToolError, ToolTask, VulnClass};
 
 #[tokio::test]
 async fn pulls_proxy_history_from_a_loopback_bridge() {

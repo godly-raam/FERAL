@@ -6,7 +6,7 @@ use axum::extract::{Path as AxumPath, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use harness_core::ledger::Ledger;
+use feral_core::ledger::Ledger;
 use serde_json::{json, Value};
 
 struct Fixture;
@@ -99,7 +99,7 @@ fn root_dir(name: &str) -> PathBuf {
 }
 
 async fn run_feral(home: &Path, args: &[&str]) -> std::process::Output {
-    tokio::process::Command::new(env!("CARGO_BIN_EXE_harness"))
+    tokio::process::Command::new(env!("CARGO_BIN_EXE_feral"))
         .env("FERAL_HOME", home)
         .args(args)
         .output()
@@ -285,7 +285,7 @@ async fn full_workflow_project_custom_tool_subagents_graph_and_gc() {
     let proofs = ledger.proofs().await.expect("proofs");
     assert!(proofs
         .iter()
-        .any(|proof| proof.outcome == harness_core::ledger::AttemptResult::Confirmed));
+        .any(|proof| proof.outcome == feral_core::ledger::AttemptResult::Confirmed));
     let entries = ledger.entries().await.expect("entries");
     let chain_entry = entries
         .iter()
@@ -303,7 +303,7 @@ async fn full_workflow_project_custom_tool_subagents_graph_and_gc() {
         .await
         .expect("bind api");
     let api_addr = listener.local_addr().expect("api addr");
-    let app = harness_api::router(ledger);
+    let app = feral_api::router(ledger);
     let server = tokio::spawn(async move {
         axum::serve(listener, app).await.expect("api serve");
     });
@@ -392,7 +392,7 @@ async fn full_workflow_project_custom_tool_subagents_graph_and_gc() {
     let stale = temp_root.join(format!("feral-e2e-gc-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&stale).expect("stale dir");
     std::fs::write(stale.join("sandbox.txt"), b"stale").expect("stale file");
-    let gc = tokio::process::Command::new(env!("CARGO_BIN_EXE_harness"))
+    let gc = tokio::process::Command::new(env!("CARGO_BIN_EXE_feral"))
         .env("FERAL_HOME", &home)
         .env("TMPDIR", &temp_root)
         .args(["gc", "--days", "0"])

@@ -2,9 +2,9 @@ use std::collections::BTreeMap;
 use std::fmt::Write;
 use std::time::Duration;
 
-use harness_core::config::EngagementConfig;
-use harness_core::ledger::{tokens_per_confirmed, AttemptResult, LedgerEntry, ProofRecord};
-use harness_core::tool::VulnClass;
+use feral_core::config::EngagementConfig;
+use feral_core::ledger::{tokens_per_confirmed, AttemptResult, LedgerEntry, ProofRecord};
+use feral_core::tool::VulnClass;
 use time::OffsetDateTime;
 
 pub fn render(
@@ -64,15 +64,15 @@ pub fn render_with_tokens(
     let _ = writeln!(
         out,
         "- Generated: {}",
-        harness_core::ledger::rfc3339(OffsetDateTime::now_utc())
+        feral_core::ledger::rfc3339(OffsetDateTime::now_utc())
     );
     let _ = writeln!(out, "- Scope: {}", config.scope.targets.join(", "));
     let _ = writeln!(
         out,
         "- Planner: {} | adapters: {} | max concurrency: {}",
         match config.planner.backend {
-            harness_core::config::PlannerKind::Mock => "mock (deterministic)",
-            harness_core::config::PlannerKind::Llm => "LLM",
+            feral_core::config::PlannerKind::Mock => "mock (deterministic)",
+            feral_core::config::PlannerKind::Llm => "LLM",
         },
         config.tools.enabled.join(", "),
         config.agents.max_concurrency
@@ -451,7 +451,7 @@ pub fn render_json(
     serde_json::to_string_pretty(&serde_json::json!({
         "tool": "feral",
         "engagement": config.name,
-        "generated": harness_core::ledger::rfc3339(OffsetDateTime::now_utc()),
+        "generated": feral_core::ledger::rfc3339(OffsetDateTime::now_utc()),
         "scope": config.scope.targets,
         "summary": {
             "attempts": entries.len(),
@@ -603,26 +603,26 @@ mod tests {
     fn config() -> EngagementConfig {
         EngagementConfig {
             name: "test-engagement".to_string(),
-            scope: harness_core::config::ScopeConfig {
+            scope: feral_core::config::ScopeConfig {
                 targets: vec!["http://127.0.0.1:3000".to_string()],
                 ..Default::default()
             },
-            planner: harness_core::config::PlannerConfig::default(),
-            agents: harness_core::config::AgentsConfig::default(),
-            tools: harness_core::config::ToolsConfig {
+            planner: feral_core::config::PlannerConfig::default(),
+            agents: feral_core::config::AgentsConfig::default(),
+            tools: feral_core::config::ToolsConfig {
                 enabled: vec!["mock".to_string()],
                 discovery_role: None,
                 custom: Vec::new(),
             },
-            budget: harness_core::config::BudgetConfig::default(),
-            skills: harness_core::config::SkillsConfig::default(),
-            verify: harness_core::config::VerifyConfig::default(),
-            ingest: harness_core::config::IngestConfig::default(),
-            mcp: harness_core::config::McpConfig::default(),
+            budget: feral_core::config::BudgetConfig::default(),
+            skills: feral_core::config::SkillsConfig::default(),
+            verify: feral_core::config::VerifyConfig::default(),
+            ingest: feral_core::config::IngestConfig::default(),
+            mcp: feral_core::config::McpConfig::default(),
             system_clearance: Default::default(),
             side_effects: Default::default(),
             pacing: Default::default(),
-            ledger: harness_core::config::LedgerConfig {
+            ledger: feral_core::config::LedgerConfig {
                 path: "ledger.db".into(),
             },
         }
@@ -704,7 +704,7 @@ mod tests {
     fn sarif_report_dedupes_rules_and_locates_routes_and_files() {
         let http = entry(AttemptResult::Confirmed, VulnClass::Idor);
         let code = LedgerEntry::new(
-            "vuln_app.py:9#semgrep:harness.python.command-injection-shell-true",
+            "vuln_app.py:9#semgrep:feral.python.command-injection-shell-true",
             VulnClass::Rce,
             "generated reproduction",
             "agent-1",

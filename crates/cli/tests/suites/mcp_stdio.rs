@@ -58,7 +58,7 @@ fn mcp_stdio_refuses_mutating_candidates_without_elicitation() {
     )
     .expect("config");
 
-    let mut child = Command::new(env!("CARGO_BIN_EXE_harness"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_feral"))
         .arg("mcp")
         .args(["--config", config.to_str().expect("config path")])
         .args(["--state", state.to_str().expect("state path")])
@@ -66,7 +66,7 @@ fn mcp_stdio_refuses_mutating_candidates_without_elicitation() {
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-        .expect("spawn harness mcp");
+        .expect("spawn feral mcp");
 
     let mut stdin = child.stdin.take().expect("stdin");
     let target = format!("http://127.0.0.1:{port}");
@@ -168,7 +168,7 @@ fn mcp_stdio_advertises_tools_and_guards_scope() {
     )
     .expect("config");
 
-    let mut child = Command::new(env!("CARGO_BIN_EXE_harness"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_feral"))
         .arg("mcp")
         .args(["--config", config.to_str().expect("config path")])
         .args(["--state", state.to_str().expect("state path")])
@@ -176,7 +176,7 @@ fn mcp_stdio_advertises_tools_and_guards_scope() {
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-        .expect("spawn harness mcp");
+        .expect("spawn feral mcp");
 
     let mut stdin = child.stdin.take().expect("stdin");
     let requests = [

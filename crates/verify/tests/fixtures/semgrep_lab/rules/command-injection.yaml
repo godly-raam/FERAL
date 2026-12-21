@@ -1,5 +1,5 @@
 rules:
-  - id: harness.python.command-injection-shell-true
+  - id: feral.python.command-injection-shell-true
     languages: [python]
     message: Attacker-controlled string reaches subprocess with shell=True.
     severity: ERROR

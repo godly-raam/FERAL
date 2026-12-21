@@ -1,4 +1,4 @@
-"""Deliberately vulnerable sample for the harness code-vuln verifier."""
+"""Deliberately vulnerable sample for the FERAL code-vuln verifier."""
 
 import os
 import subprocess

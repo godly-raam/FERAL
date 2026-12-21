@@ -28,7 +28,7 @@ fn project_add_use_list_and_active_resolution() {
     )
     .expect("config");
 
-    let added = Command::new(env!("CARGO_BIN_EXE_harness"))
+    let added = Command::new(env!("CARGO_BIN_EXE_feral"))
         .env("FERAL_HOME", &home)
         .args([
             "project",
@@ -49,7 +49,7 @@ fn project_add_use_list_and_active_resolution() {
         String::from_utf8_lossy(&added.stderr)
     );
 
-    let used = Command::new(env!("CARGO_BIN_EXE_harness"))
+    let used = Command::new(env!("CARGO_BIN_EXE_feral"))
         .env("FERAL_HOME", &home)
         .args(["use", "alpha"])
         .output()
@@ -60,7 +60,7 @@ fn project_add_use_list_and_active_resolution() {
         String::from_utf8_lossy(&used.stderr)
     );
 
-    let listed = Command::new(env!("CARGO_BIN_EXE_harness"))
+    let listed = Command::new(env!("CARGO_BIN_EXE_feral"))
         .env("FERAL_HOME", &home)
         .args(["project", "list"])
         .output()
@@ -72,7 +72,7 @@ fn project_add_use_list_and_active_resolution() {
     assert!(stdout.contains(&state.display().to_string()));
     assert!(home.join("projects.toml").exists());
 
-    let report = Command::new(env!("CARGO_BIN_EXE_harness"))
+    let report = Command::new(env!("CARGO_BIN_EXE_feral"))
         .env("FERAL_HOME", &home)
         .arg("report")
         .output()
@@ -97,7 +97,7 @@ fn setup_project(root: &Path, home: &Path, config_ledger: &str) -> (PathBuf, Pat
     let config = root.join("engagement.toml");
     let state = root.join("state");
     std::fs::write(&config, project_config(config_ledger)).expect("config");
-    let added = Command::new(env!("CARGO_BIN_EXE_harness"))
+    let added = Command::new(env!("CARGO_BIN_EXE_feral"))
         .env("FERAL_HOME", home)
         .args([
             "project",
@@ -111,7 +111,7 @@ fn setup_project(root: &Path, home: &Path, config_ledger: &str) -> (PathBuf, Pat
         .output()
         .expect("project add");
     assert!(added.status.success());
-    let used = Command::new(env!("CARGO_BIN_EXE_harness"))
+    let used = Command::new(env!("CARGO_BIN_EXE_feral"))
         .env("FERAL_HOME", home)
         .args(["use", "alpha"])
         .output()
@@ -171,7 +171,7 @@ fn run_in(
         ),
         None => std::env::var("PATH").unwrap_or_default(),
     };
-    Command::new(env!("CARGO_BIN_EXE_harness"))
+    Command::new(env!("CARGO_BIN_EXE_feral"))
         .env("FERAL_HOME", home)
         .env("PATH", path)
         .current_dir(workspace)
@@ -400,7 +400,7 @@ fn gc_dry_run_and_days_zero_reclaim_stale_temp_and_target() {
     std::fs::write(&stale_rlib, vec![0u8; 4096]).expect("rlib");
     touch_old(&stale_rlib);
 
-    let dry = Command::new(env!("CARGO_BIN_EXE_harness"))
+    let dry = Command::new(env!("CARGO_BIN_EXE_feral"))
         .env("TMPDIR", &tmp)
         .current_dir(&workspace)
         .args(["gc", "--days", "7", "--dry-run"])
@@ -418,7 +418,7 @@ fn gc_dry_run_and_days_zero_reclaim_stale_temp_and_target() {
     assert!(stale_inc.exists());
     assert!(stale_rlib.exists());
 
-    let clean = Command::new(env!("CARGO_BIN_EXE_harness"))
+    let clean = Command::new(env!("CARGO_BIN_EXE_feral"))
         .env("TMPDIR", &tmp)
         .current_dir(&workspace)
         .args(["gc", "--days", "0"])

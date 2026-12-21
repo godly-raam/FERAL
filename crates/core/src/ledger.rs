@@ -11,7 +11,7 @@ use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use crate::error::HarnessError;
+use crate::error::FeralError;
 use crate::orchestrator::route_template;
 use crate::skills::Signals;
 use crate::task_graph::{TaskNode, TaskStatus};
@@ -549,7 +549,7 @@ pub struct Ledger {
 }
 
 impl Ledger {
-    pub async fn open(path: impl AsRef<Path>) -> Result<Self, HarnessError> {
+    pub async fn open(path: impl AsRef<Path>) -> Result<Self, FeralError> {
         let path = path.as_ref();
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
@@ -572,7 +572,7 @@ impl Ledger {
         Ok(ledger)
     }
 
-    pub async fn in_memory() -> Result<Self, HarnessError> {
+    pub async fn in_memory() -> Result<Self, FeralError> {
         let options = SqliteConnectOptions::new().in_memory(true);
         let pool = SqlitePoolOptions::new()
             .max_connections(1)
@@ -584,7 +584,7 @@ impl Ledger {
         Ok(ledger)
     }
 
-    async fn migrate(&self) -> Result<(), HarnessError> {
+    async fn migrate(&self) -> Result<(), FeralError> {
         for statement in SCHEMA {
             sqlx::query(statement).execute(&self.pool).await?;
         }
@@ -635,7 +635,7 @@ impl Ledger {
         &self,
         target: &str,
         vuln_class: VulnClass,
-    ) -> Result<bool, HarnessError> {
+    ) -> Result<bool, FeralError> {
         let row = sqlx::query("SELECT 1 FROM ledger WHERE target = ? AND vuln_class = ? LIMIT 1")
             .bind(target)
             .bind(vuln_class.as_str())
@@ -644,7 +644,7 @@ impl Ledger {
         Ok(row.is_some())
     }
 
-    pub async fn record(&self, entry: &LedgerEntry) -> Result<(), HarnessError> {
+    pub async fn record(&self, entry: &LedgerEntry) -> Result<(), FeralError> {
         sqlx::query(
             "INSERT INTO ledger (id, target, vuln_class, technique, agent_id, result, cost_tokens, duration_ms, chain_id, setup, ts)
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -665,7 +665,7 @@ impl Ledger {
         Ok(())
     }
 
-    pub async fn entries(&self) -> Result<Vec<LedgerEntry>, HarnessError> {
+    pub async fn entries(&self) -> Result<Vec<LedgerEntry>, FeralError> {
         let rows = sqlx::query(
             "SELECT id, target, vuln_class, technique, agent_id, result, cost_tokens, duration_ms, chain_id, setup, ts
              FROM ledger ORDER BY ts ASC, rowid ASC",
@@ -675,7 +675,7 @@ impl Ledger {
         rows.iter().map(map_entry).collect()
     }
 
-    pub async fn candidates(&self) -> Result<Vec<LedgerEntry>, HarnessError> {
+    pub async fn candidates(&self) -> Result<Vec<LedgerEntry>, FeralError> {
         let rows = sqlx::query(
             "SELECT id, target, vuln_class, technique, agent_id, result, cost_tokens, duration_ms, chain_id, setup, ts
              FROM ledger WHERE result = ? ORDER BY ts ASC, rowid ASC",
@@ -686,7 +686,7 @@ impl Ledger {
         rows.iter().map(map_entry).collect()
     }
 
-    pub async fn set_chain(&self, id: Uuid, chain_id: &str) -> Result<(), HarnessError> {
+    pub async fn set_chain(&self, id: Uuid, chain_id: &str) -> Result<(), FeralError> {
         let affected = sqlx::query("UPDATE ledger SET chain_id = ? WHERE id = ?")
             .bind(chain_id)
             .bind(id.to_string())
@@ -694,14 +694,14 @@ impl Ledger {
             .await?
             .rows_affected();
         if affected == 0 {
-            return Err(HarnessError::CorruptRow(format!(
+            return Err(FeralError::CorruptRow(format!(
                 "ledger entry {id} not found"
             )));
         }
         Ok(())
     }
 
-    pub async fn confirmed(&self) -> Result<Vec<LedgerEntry>, HarnessError> {
+    pub async fn confirmed(&self) -> Result<Vec<LedgerEntry>, FeralError> {
         let rows = sqlx::query(
             "SELECT id, target, vuln_class, technique, agent_id, result, cost_tokens, duration_ms, chain_id, setup, ts
              FROM ledger WHERE result = ? ORDER BY ts ASC, rowid ASC",
@@ -712,9 +712,9 @@ impl Ledger {
         rows.iter().map(map_entry).collect()
     }
 
-    pub async fn set_result(&self, id: Uuid, result: AttemptResult) -> Result<(), HarnessError> {
+    pub async fn set_result(&self, id: Uuid, result: AttemptResult) -> Result<(), FeralError> {
         if !result.is_verdict() {
-            return Err(HarnessError::Config(format!(
+            return Err(FeralError::Config(format!(
                 "only verdict states may rewrite a ledger row (got '{}')",
                 result.as_str()
             )));
@@ -727,16 +727,16 @@ impl Ledger {
             .await?
             .rows_affected();
         if affected == 0 {
-            return Err(HarnessError::CorruptRow(format!(
+            return Err(FeralError::CorruptRow(format!(
                 "ledger entry {id} not found"
             )));
         }
         Ok(())
     }
 
-    pub async fn record_proof(&self, proof: &ProofRecord) -> Result<(), HarnessError> {
+    pub async fn record_proof(&self, proof: &ProofRecord) -> Result<(), FeralError> {
         let steps = serde_json::to_string(&proof.steps)
-            .map_err(|err| HarnessError::CorruptRow(format!("proof steps: {err}")))?;
+            .map_err(|err| FeralError::CorruptRow(format!("proof steps: {err}")))?;
         sqlx::query(
             "INSERT INTO proofs (id, ledger_id, outcome, kind, evidence, steps, curl, ts)
              VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
@@ -754,7 +754,7 @@ impl Ledger {
         Ok(())
     }
 
-    pub async fn proofs(&self) -> Result<Vec<ProofRecord>, HarnessError> {
+    pub async fn proofs(&self) -> Result<Vec<ProofRecord>, FeralError> {
         let rows = sqlx::query(
             "SELECT id, ledger_id, outcome, kind, evidence, steps, curl, ts
              FROM proofs ORDER BY ts ASC, rowid ASC",
@@ -771,30 +771,28 @@ impl Ledger {
                 let ts: String = row.try_get("ts")?;
 
                 Ok(ProofRecord {
-                    id: Uuid::parse_str(&id).map_err(|err| {
-                        HarnessError::CorruptRow(format!("proof id '{id}': {err}"))
-                    })?,
+                    id: Uuid::parse_str(&id)
+                        .map_err(|err| FeralError::CorruptRow(format!("proof id '{id}': {err}")))?,
                     ledger_id: Uuid::parse_str(&ledger_id).map_err(|err| {
-                        HarnessError::CorruptRow(format!("proof ledger_id '{ledger_id}': {err}"))
+                        FeralError::CorruptRow(format!("proof ledger_id '{ledger_id}': {err}"))
                     })?,
                     outcome: AttemptResult::from_str(&outcome).map_err(
-                        |err: UnknownAttemptResult| HarnessError::CorruptRow(err.to_string()),
+                        |err: UnknownAttemptResult| FeralError::CorruptRow(err.to_string()),
                     )?,
                     kind: row.try_get("kind")?,
                     evidence: row.try_get("evidence")?,
                     steps: serde_json::from_str(&steps).map_err(|err| {
-                        HarnessError::CorruptRow(format!("proof steps '{steps}': {err}"))
+                        FeralError::CorruptRow(format!("proof steps '{steps}': {err}"))
                     })?,
                     curl: row.try_get("curl")?,
-                    timestamp: OffsetDateTime::parse(&ts, &Rfc3339).map_err(|err| {
-                        HarnessError::CorruptRow(format!("proof ts '{ts}': {err}"))
-                    })?,
+                    timestamp: OffsetDateTime::parse(&ts, &Rfc3339)
+                        .map_err(|err| FeralError::CorruptRow(format!("proof ts '{ts}': {err}")))?,
                 })
             })
             .collect()
     }
 
-    pub async fn entry(&self, id: Uuid) -> Result<Option<LedgerEntry>, HarnessError> {
+    pub async fn entry(&self, id: Uuid) -> Result<Option<LedgerEntry>, FeralError> {
         let row = sqlx::query(
             "SELECT id, target, vuln_class, technique, agent_id, result, cost_tokens, duration_ms, chain_id, setup, ts
              FROM ledger WHERE id = ?",
@@ -808,7 +806,7 @@ impl Ledger {
         }
     }
 
-    pub async fn proof(&self, id: Uuid) -> Result<Option<ProofRecord>, HarnessError> {
+    pub async fn proof(&self, id: Uuid) -> Result<Option<ProofRecord>, FeralError> {
         Ok(self
             .proofs()
             .await?
@@ -816,7 +814,7 @@ impl Ledger {
             .find(|proof| proof.id == id))
     }
 
-    pub async fn confirmed_proofs(&self) -> Result<Vec<ConfirmedProof>, HarnessError> {
+    pub async fn confirmed_proofs(&self) -> Result<Vec<ConfirmedProof>, FeralError> {
         let mut out = Vec::new();
         for proof in self.proofs().await? {
             if proof.outcome != AttemptResult::Confirmed {
@@ -835,7 +833,7 @@ impl Ledger {
     pub async fn confirmed_proof(
         &self,
         proof_id: Uuid,
-    ) -> Result<Option<ConfirmedProof>, HarnessError> {
+    ) -> Result<Option<ConfirmedProof>, FeralError> {
         let Some(proof) = self.proof(proof_id).await? else {
             return Ok(None);
         };
@@ -851,7 +849,7 @@ impl Ledger {
     pub async fn proof_for_finding(
         &self,
         finding_id: Uuid,
-    ) -> Result<Option<ConfirmedProof>, HarnessError> {
+    ) -> Result<Option<ConfirmedProof>, FeralError> {
         let Some(finding) = self.entry(finding_id).await? else {
             return Ok(None);
         };
@@ -863,7 +861,7 @@ impl Ledger {
         Ok(None)
     }
 
-    pub async fn record_retest(&self, record: &RetestRecord) -> Result<(), HarnessError> {
+    pub async fn record_retest(&self, record: &RetestRecord) -> Result<(), FeralError> {
         sqlx::query(
             "INSERT INTO retest_records (retest_id, proof_id, finding_id, outcome, summary, error_detail, created_at)
              VALUES (?, ?, ?, ?, ?, ?, ?)",
@@ -884,7 +882,7 @@ impl Ledger {
         &self,
         violation: &str,
         target: &str,
-    ) -> Result<(), HarnessError> {
+    ) -> Result<(), FeralError> {
         sqlx::query("INSERT INTO policy_blocks (violation, target, ts) VALUES (?, ?, ?)")
             .bind(violation)
             .bind(target)
@@ -894,7 +892,7 @@ impl Ledger {
         Ok(())
     }
 
-    pub async fn policy_blocks(&self) -> Result<Vec<PolicyBlock>, HarnessError> {
+    pub async fn policy_blocks(&self) -> Result<Vec<PolicyBlock>, FeralError> {
         let rows = sqlx::query(
             "SELECT violation, target, ts FROM policy_blocks ORDER BY ts ASC, rowid ASC",
         )
@@ -907,7 +905,7 @@ impl Ledger {
                     violation: row.try_get("violation")?,
                     target: row.try_get("target")?,
                     timestamp: OffsetDateTime::parse(&ts, &Rfc3339).map_err(|err| {
-                        HarnessError::CorruptRow(format!("policy block ts '{ts}': {err}"))
+                        FeralError::CorruptRow(format!("policy block ts '{ts}': {err}"))
                     })?,
                 })
             })
@@ -920,10 +918,10 @@ impl Ledger {
         args: &[String],
         exit_status: Option<i32>,
         output_sha256: &str,
-    ) -> Result<(), HarnessError> {
+    ) -> Result<(), FeralError> {
         let redacted: Vec<String> = args.iter().map(|arg| redact_secrets(arg)).collect();
         let args = serde_json::to_string(&redacted)
-            .map_err(|err| HarnessError::Config(format!("device action args: {err}")))?;
+            .map_err(|err| FeralError::Config(format!("device action args: {err}")))?;
         sqlx::query(
             "INSERT INTO device_actions (binary, args, exit_status, output_sha256, ts)
              VALUES (?, ?, ?, ?, ?)",
@@ -938,7 +936,7 @@ impl Ledger {
         Ok(())
     }
 
-    pub async fn device_actions(&self) -> Result<Vec<DeviceAction>, HarnessError> {
+    pub async fn device_actions(&self) -> Result<Vec<DeviceAction>, FeralError> {
         let rows = sqlx::query(
             "SELECT binary, args, exit_status, output_sha256, ts
              FROM device_actions ORDER BY id ASC",
@@ -952,26 +950,26 @@ impl Ledger {
                 Ok(DeviceAction {
                     binary: row.try_get("binary")?,
                     args: serde_json::from_str(&args).map_err(|err| {
-                        HarnessError::CorruptRow(format!("device action args '{args}': {err}"))
+                        FeralError::CorruptRow(format!("device action args '{args}': {err}"))
                     })?,
                     exit_status: row.try_get("exit_status")?,
                     output_sha256: row.try_get("output_sha256")?,
                     timestamp: OffsetDateTime::parse(&ts, &Rfc3339).map_err(|err| {
-                        HarnessError::CorruptRow(format!("device action ts '{ts}': {err}"))
+                        FeralError::CorruptRow(format!("device action ts '{ts}': {err}"))
                     })?,
                 })
             })
             .collect()
     }
 
-    pub async fn device_action_count(&self) -> Result<u64, HarnessError> {
+    pub async fn device_action_count(&self) -> Result<u64, FeralError> {
         let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM device_actions")
             .fetch_one(&self.pool)
             .await?;
         Ok(count.max(0) as u64)
     }
 
-    pub async fn allocate_probe_marker(&self, kind: &str) -> Result<String, HarnessError> {
+    pub async fn allocate_probe_marker(&self, kind: &str) -> Result<String, FeralError> {
         let mut tx = self.pool.begin().await?;
         let existing: Option<String> =
             sqlx::query_scalar("SELECT run_id FROM probe_run WHERE id = 1")
@@ -1010,7 +1008,7 @@ impl Ledger {
         Ok(marker)
     }
 
-    pub async fn probe_markers(&self) -> Result<Vec<ProbeMarkerRecord>, HarnessError> {
+    pub async fn probe_markers(&self) -> Result<Vec<ProbeMarkerRecord>, FeralError> {
         let rows = sqlx::query(
             "SELECT run_id, seq, marker, kind, status, ts FROM probe_markers ORDER BY id ASC",
         )
@@ -1026,14 +1024,14 @@ impl Ledger {
                     kind: row.try_get("kind")?,
                     status: row.try_get("status")?,
                     timestamp: OffsetDateTime::parse(&ts, &Rfc3339).map_err(|err| {
-                        HarnessError::CorruptRow(format!("probe marker ts '{ts}': {err}"))
+                        FeralError::CorruptRow(format!("probe marker ts '{ts}': {err}"))
                     })?,
                 })
             })
             .collect()
     }
 
-    pub async fn probe_marker_tracked(&self, marker: &str) -> Result<bool, HarnessError> {
+    pub async fn probe_marker_tracked(&self, marker: &str) -> Result<bool, FeralError> {
         let row = sqlx::query("SELECT 1 FROM probe_markers WHERE marker = ? LIMIT 1")
             .bind(marker)
             .fetch_optional(&self.pool)
@@ -1048,7 +1046,7 @@ impl Ledger {
         status: &str,
         detail: &str,
         tokens_used: u64,
-    ) -> Result<(), HarnessError> {
+    ) -> Result<(), FeralError> {
         sqlx::query(
             "INSERT INTO subagent_runs (subagent, stage, status, detail, tokens_used, ts)
              VALUES (?, ?, ?, ?, ?, ?)",
@@ -1064,7 +1062,7 @@ impl Ledger {
         Ok(())
     }
 
-    pub async fn subagent_runs(&self) -> Result<Vec<SubagentRun>, HarnessError> {
+    pub async fn subagent_runs(&self) -> Result<Vec<SubagentRun>, FeralError> {
         let rows = sqlx::query(
             "SELECT id, subagent, stage, status, detail, tokens_used, ts
              FROM subagent_runs ORDER BY id ASC",
@@ -1082,14 +1080,14 @@ impl Ledger {
                     detail: row.try_get("detail")?,
                     tokens_used: row.try_get::<i64, _>("tokens_used")?.max(0) as u64,
                     timestamp: OffsetDateTime::parse(&ts, &Rfc3339).map_err(|err| {
-                        HarnessError::CorruptRow(format!("subagent run ts '{ts}': {err}"))
+                        FeralError::CorruptRow(format!("subagent run ts '{ts}': {err}"))
                     })?,
                 })
             })
             .collect()
     }
 
-    pub async fn retests(&self) -> Result<Vec<RetestRecord>, HarnessError> {
+    pub async fn retests(&self) -> Result<Vec<RetestRecord>, FeralError> {
         let rows = sqlx::query(
             "SELECT retest_id, proof_id, finding_id, outcome, summary, error_detail, created_at
              FROM retest_records ORDER BY created_at ASC, rowid ASC",
@@ -1099,10 +1097,7 @@ impl Ledger {
         rows.iter().map(map_retest).collect()
     }
 
-    pub async fn retests_for_proof(
-        &self,
-        proof_id: Uuid,
-    ) -> Result<Vec<RetestRecord>, HarnessError> {
+    pub async fn retests_for_proof(&self, proof_id: Uuid) -> Result<Vec<RetestRecord>, FeralError> {
         Ok(self
             .retests()
             .await?
@@ -1111,7 +1106,7 @@ impl Ledger {
             .collect())
     }
 
-    pub async fn endpoint_coverage(&self) -> Result<CoverageSummary, HarnessError> {
+    pub async fn endpoint_coverage(&self) -> Result<CoverageSummary, FeralError> {
         let endpoints = self.endpoints().await?;
         let hypotheses = self.hypotheses().await?;
         let entries = self.entries().await?;
@@ -1228,30 +1223,30 @@ impl Ledger {
         })
     }
 
-    pub async fn total_tokens(&self) -> Result<u64, HarnessError> {
+    pub async fn total_tokens(&self) -> Result<u64, FeralError> {
         let total: i64 = sqlx::query_scalar("SELECT COALESCE(SUM(cost_tokens), 0) FROM ledger")
             .fetch_one(&self.pool)
             .await?;
         Ok(total as u64)
     }
 
-    pub async fn tokens_per_confirmed_finding(&self) -> Result<Option<u64>, HarnessError> {
+    pub async fn tokens_per_confirmed_finding(&self) -> Result<Option<u64>, FeralError> {
         let confirmed = self.confirmed().await?.len();
         Ok(tokens_per_confirmed(self.total_tokens().await?, confirmed))
     }
 
-    pub async fn len(&self) -> Result<i64, HarnessError> {
+    pub async fn len(&self) -> Result<i64, FeralError> {
         let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM ledger")
             .fetch_one(&self.pool)
             .await?;
         Ok(count)
     }
 
-    pub async fn is_empty(&self) -> Result<bool, HarnessError> {
+    pub async fn is_empty(&self) -> Result<bool, FeralError> {
         Ok(self.len().await? == 0)
     }
 
-    pub async fn record_shadow_endpoint(&self, endpoint: &Endpoint) -> Result<(), HarnessError> {
+    pub async fn record_shadow_endpoint(&self, endpoint: &Endpoint) -> Result<(), FeralError> {
         sqlx::query(
             "INSERT OR IGNORE INTO shadow_endpoints (target, method, route, ts) VALUES (?, ?, ?, ?)",
         )
@@ -1264,7 +1259,7 @@ impl Ledger {
         Ok(())
     }
 
-    pub async fn shadow_routes(&self) -> Result<Vec<(String, String)>, HarnessError> {
+    pub async fn shadow_routes(&self) -> Result<Vec<(String, String)>, FeralError> {
         let rows = sqlx::query("SELECT target, route FROM shadow_endpoints ORDER BY ts ASC")
             .fetch_all(&self.pool)
             .await?;
@@ -1273,7 +1268,7 @@ impl Ledger {
             .collect()
     }
 
-    pub async fn record_endpoint(&self, endpoint: &Endpoint) -> Result<(), HarnessError> {
+    pub async fn record_endpoint(&self, endpoint: &Endpoint) -> Result<(), FeralError> {
         sqlx::query(
             "INSERT OR IGNORE INTO endpoints (target, method, route, parameter, technology, source, ts)
              VALUES (?, ?, ?, ?, ?, ?, ?)",
@@ -1290,7 +1285,7 @@ impl Ledger {
         Ok(())
     }
 
-    pub async fn endpoints(&self) -> Result<Vec<Endpoint>, HarnessError> {
+    pub async fn endpoints(&self) -> Result<Vec<Endpoint>, FeralError> {
         let rows = sqlx::query(
             "SELECT target, method, route, parameter, technology, source
              FROM endpoints ORDER BY target, route, method",
@@ -1312,9 +1307,9 @@ impl Ledger {
             .collect()
     }
 
-    pub async fn record_identity(&self, identity: &IdentityRecord) -> Result<(), HarnessError> {
+    pub async fn record_identity(&self, identity: &IdentityRecord) -> Result<(), FeralError> {
         let identifiers = serde_json::to_string(&identity.identifiers)
-            .map_err(|err| HarnessError::CorruptRow(format!("identifiers: {err}")))?;
+            .map_err(|err| FeralError::CorruptRow(format!("identifiers: {err}")))?;
         sqlx::query(
             "INSERT INTO identities (target, role, identifiers, ts) VALUES (?, ?, ?, ?)
              ON CONFLICT(target, role) DO UPDATE SET identifiers = excluded.identifiers, ts = excluded.ts",
@@ -1328,7 +1323,7 @@ impl Ledger {
         Ok(())
     }
 
-    pub async fn identities(&self) -> Result<Vec<IdentityRecord>, HarnessError> {
+    pub async fn identities(&self) -> Result<Vec<IdentityRecord>, FeralError> {
         let rows = sqlx::query("SELECT target, role, identifiers FROM identities ORDER BY role")
             .fetch_all(&self.pool)
             .await?;
@@ -1339,7 +1334,7 @@ impl Ledger {
                     target: row.try_get("target")?,
                     role: row.try_get("role")?,
                     identifiers: serde_json::from_str(&identifiers).map_err(|err| {
-                        HarnessError::CorruptRow(format!("identifiers '{identifiers}': {err}"))
+                        FeralError::CorruptRow(format!("identifiers '{identifiers}': {err}"))
                     })?,
                 })
             })
@@ -1349,7 +1344,7 @@ impl Ledger {
     pub async fn record_hypothesis(
         &self,
         hypothesis: &HypothesisRecord,
-    ) -> Result<bool, HarnessError> {
+    ) -> Result<bool, FeralError> {
         let affected = sqlx::query(
             "INSERT OR IGNORE INTO hypotheses
              (id, dedupe_key, target, method, route, parameter, vuln_class, actor_role, technique, priority, status, ts)
@@ -1373,7 +1368,7 @@ impl Ledger {
         Ok(affected > 0)
     }
 
-    pub async fn hypothesis_seen(&self, dedupe_key: &str) -> Result<bool, HarnessError> {
+    pub async fn hypothesis_seen(&self, dedupe_key: &str) -> Result<bool, FeralError> {
         let row = sqlx::query("SELECT 1 FROM hypotheses WHERE dedupe_key = ? LIMIT 1")
             .bind(dedupe_key)
             .fetch_optional(&self.pool)
@@ -1385,7 +1380,7 @@ impl Ledger {
         &self,
         dedupe_key: &str,
         status: &str,
-    ) -> Result<(), HarnessError> {
+    ) -> Result<(), FeralError> {
         sqlx::query("UPDATE hypotheses SET status = ? WHERE dedupe_key = ?")
             .bind(status)
             .bind(dedupe_key)
@@ -1394,7 +1389,7 @@ impl Ledger {
         Ok(())
     }
 
-    pub async fn hypotheses(&self) -> Result<Vec<HypothesisRecord>, HarnessError> {
+    pub async fn hypotheses(&self) -> Result<Vec<HypothesisRecord>, FeralError> {
         let rows = sqlx::query(
             "SELECT id, dedupe_key, target, method, route, parameter, vuln_class, actor_role, technique, priority, status
              FROM hypotheses ORDER BY priority DESC, rowid ASC",
@@ -1408,16 +1403,15 @@ impl Ledger {
                 let parameter: String = row.try_get("parameter")?;
                 Ok(HypothesisRecord {
                     id: Uuid::parse_str(&id).map_err(|err| {
-                        HarnessError::CorruptRow(format!("hypothesis id '{id}': {err}"))
+                        FeralError::CorruptRow(format!("hypothesis id '{id}': {err}"))
                     })?,
                     dedupe_key: row.try_get("dedupe_key")?,
                     target: row.try_get("target")?,
                     method: row.try_get("method")?,
                     route: row.try_get("route")?,
                     parameter: (!parameter.is_empty()).then_some(parameter),
-                    vuln_class: VulnClass::from_str(&class).map_err(|err: UnknownVulnClass| {
-                        HarnessError::CorruptRow(err.to_string())
-                    })?,
+                    vuln_class: VulnClass::from_str(&class)
+                        .map_err(|err: UnknownVulnClass| FeralError::CorruptRow(err.to_string()))?,
                     actor_role: row.try_get("actor_role")?,
                     technique: row.try_get("technique")?,
                     priority: row.try_get::<f64, _>("priority")? as f32,
@@ -1427,7 +1421,7 @@ impl Ledger {
             .collect()
     }
 
-    pub async fn record_verdict(&self, verdict: &VerdictRecord) -> Result<(), HarnessError> {
+    pub async fn record_verdict(&self, verdict: &VerdictRecord) -> Result<(), FeralError> {
         sqlx::query(
             "INSERT INTO verdicts (dedupe_key, ledger_id, outcome, kind, evidence, ts)
              VALUES (?, ?, ?, ?, ?, ?)",
@@ -1443,7 +1437,7 @@ impl Ledger {
         Ok(())
     }
 
-    pub async fn verdicts(&self) -> Result<Vec<VerdictRecord>, HarnessError> {
+    pub async fn verdicts(&self) -> Result<Vec<VerdictRecord>, FeralError> {
         let rows = sqlx::query(
             "SELECT dedupe_key, ledger_id, outcome, kind, evidence FROM verdicts ORDER BY id ASC",
         )
@@ -1457,7 +1451,7 @@ impl Ledger {
                     ledger_id: ledger_id
                         .map(|id| {
                             Uuid::parse_str(&id).map_err(|err| {
-                                HarnessError::CorruptRow(format!("verdict ledger_id '{id}': {err}"))
+                                FeralError::CorruptRow(format!("verdict ledger_id '{id}': {err}"))
                             })
                         })
                         .transpose()?,
@@ -1469,10 +1463,7 @@ impl Ledger {
             .collect()
     }
 
-    pub async fn record_resource_object(
-        &self,
-        object: &ResourceObject,
-    ) -> Result<(), HarnessError> {
+    pub async fn record_resource_object(&self, object: &ResourceObject) -> Result<(), FeralError> {
         sqlx::query(
             "INSERT OR IGNORE INTO resource_objects (target, resource_type, role, object_id, ts)
              VALUES (?, ?, ?, ?, ?)",
@@ -1487,7 +1478,7 @@ impl Ledger {
         Ok(())
     }
 
-    pub async fn resource_objects(&self) -> Result<Vec<ResourceObject>, HarnessError> {
+    pub async fn resource_objects(&self) -> Result<Vec<ResourceObject>, FeralError> {
         let rows = sqlx::query(
             "SELECT target, resource_type, role, object_id, ts
              FROM resource_objects ORDER BY id ASC",
@@ -1503,16 +1494,16 @@ impl Ledger {
                     role: row.try_get("role")?,
                     object_id: row.try_get("object_id")?,
                     timestamp: OffsetDateTime::parse(&ts, &Rfc3339).map_err(|err| {
-                        HarnessError::CorruptRow(format!("resource object ts '{ts}': {err}"))
+                        FeralError::CorruptRow(format!("resource object ts '{ts}': {err}"))
                     })?,
                 })
             })
             .collect()
     }
 
-    pub async fn record_task_node(&self, task: &TaskNode) -> Result<(), HarnessError> {
+    pub async fn record_task_node(&self, task: &TaskNode) -> Result<(), FeralError> {
         let parents = serde_json::to_string(&task.parents)
-            .map_err(|err| HarnessError::CorruptRow(format!("task parents: {err}")))?;
+            .map_err(|err| FeralError::CorruptRow(format!("task parents: {err}")))?;
         sqlx::query(
             "INSERT INTO task_nodes (id, label, parents, target, method, route, vuln_class, status, detail, ts)
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -1542,7 +1533,7 @@ impl Ledger {
         Ok(())
     }
 
-    pub async fn task_nodes(&self) -> Result<Vec<TaskNode>, HarnessError> {
+    pub async fn task_nodes(&self) -> Result<Vec<TaskNode>, FeralError> {
         let rows = sqlx::query(
             "SELECT id, label, parents, target, method, route, vuln_class, status, detail
              FROM task_nodes ORDER BY rowid ASC",
@@ -1557,15 +1548,14 @@ impl Ledger {
                     id: row.try_get("id")?,
                     label: row.try_get("label")?,
                     parents: serde_json::from_str(&parents).map_err(|err| {
-                        HarnessError::CorruptRow(format!("task parents '{parents}': {err}"))
+                        FeralError::CorruptRow(format!("task parents '{parents}': {err}"))
                     })?,
                     target: row.try_get("target")?,
                     method: row.try_get("method")?,
                     route: row.try_get("route")?,
                     vuln_class: row.try_get("vuln_class")?,
-                    status: TaskStatus::parse(&status).ok_or_else(|| {
-                        HarnessError::CorruptRow(format!("task status '{status}'"))
-                    })?,
+                    status: TaskStatus::parse(&status)
+                        .ok_or_else(|| FeralError::CorruptRow(format!("task status '{status}'")))?,
                     detail: row.try_get("detail")?,
                 })
             })
@@ -1577,7 +1567,7 @@ impl Ledger {
         target: &str,
         route: &str,
         digest: &str,
-    ) -> Result<(), HarnessError> {
+    ) -> Result<(), FeralError> {
         sqlx::query("INSERT INTO response_digests (target, route, digest, ts) VALUES (?, ?, ?, ?)")
             .bind(target)
             .bind(route)
@@ -1588,7 +1578,7 @@ impl Ledger {
         Ok(())
     }
 
-    pub async fn response_digests(&self) -> Result<Vec<String>, HarnessError> {
+    pub async fn response_digests(&self) -> Result<Vec<String>, FeralError> {
         let rows =
             sqlx::query("SELECT target, route, digest FROM response_digests ORDER BY id ASC")
                 .fetch_all(&self.pool)
@@ -1601,12 +1591,12 @@ impl Ledger {
                 let digest: String = row.try_get("digest")?;
                 Ok(format!("target={target}; route={route}; {digest}"))
             })
-            .collect::<Result<Vec<_>, HarnessError>>()?;
+            .collect::<Result<Vec<_>, FeralError>>()?;
         let start = digests.len().saturating_sub(MAX_REJECTION_DELTAS);
         Ok(digests.split_off(start))
     }
 
-    pub async fn record_llm_trace(&self, trace: &LlmTrace) -> Result<(), HarnessError> {
+    pub async fn record_llm_trace(&self, trace: &LlmTrace) -> Result<(), FeralError> {
         let prompt = redact_secrets(&trace.prompt_redacted);
         let response = redact_secrets(&trace.response_raw);
         sqlx::query(
@@ -1629,7 +1619,7 @@ impl Ledger {
         Ok(())
     }
 
-    pub async fn llm_traces(&self) -> Result<Vec<LlmTrace>, HarnessError> {
+    pub async fn llm_traces(&self) -> Result<Vec<LlmTrace>, FeralError> {
         let rows = sqlx::query(
             "SELECT id, iteration, subagent, model, prompt_redacted, response_raw, parsed_ok,
                     tokens_in, tokens_out, latency_ms, ts
@@ -1652,14 +1642,14 @@ impl Ledger {
                     tokens_out: row.try_get::<i64, _>("tokens_out")?.max(0) as u64,
                     latency_ms: row.try_get::<i64, _>("latency_ms")?.max(0) as u64,
                     timestamp: OffsetDateTime::parse(&ts, &Rfc3339).map_err(|err| {
-                        HarnessError::CorruptRow(format!("llm trace ts '{ts}': {err}"))
+                        FeralError::CorruptRow(format!("llm trace ts '{ts}': {err}"))
                     })?,
                 })
             })
             .collect()
     }
 
-    pub async fn attack_surface(&self) -> Result<AttackSurface, HarnessError> {
+    pub async fn attack_surface(&self) -> Result<AttackSurface, FeralError> {
         let entries = self.entries().await?;
         let proofs = self.proofs().await?;
         let negative_feedback = proofs
@@ -2017,7 +2007,7 @@ pub fn split_ledger_location(location: &str) -> (String, String) {
     ("GET".to_string(), trimmed.to_string())
 }
 
-fn map_retest(row: &SqliteRow) -> Result<RetestRecord, HarnessError> {
+fn map_retest(row: &SqliteRow) -> Result<RetestRecord, FeralError> {
     let retest_id: String = row.try_get("retest_id")?;
     let proof_id: String = row.try_get("proof_id")?;
     let finding_id: String = row.try_get("finding_id")?;
@@ -2026,24 +2016,24 @@ fn map_retest(row: &SqliteRow) -> Result<RetestRecord, HarnessError> {
 
     Ok(RetestRecord {
         retest_id: Uuid::parse_str(&retest_id)
-            .map_err(|err| HarnessError::CorruptRow(format!("retest_id '{retest_id}': {err}")))?,
+            .map_err(|err| FeralError::CorruptRow(format!("retest_id '{retest_id}': {err}")))?,
         proof_id: Uuid::parse_str(&proof_id).map_err(|err| {
-            HarnessError::CorruptRow(format!("retest proof_id '{proof_id}': {err}"))
+            FeralError::CorruptRow(format!("retest proof_id '{proof_id}': {err}"))
         })?,
         finding_id: Uuid::parse_str(&finding_id).map_err(|err| {
-            HarnessError::CorruptRow(format!("retest finding_id '{finding_id}': {err}"))
+            FeralError::CorruptRow(format!("retest finding_id '{finding_id}': {err}"))
         })?,
         outcome: RetestOutcome::from_str(&outcome)
-            .map_err(|err: UnknownRetestOutcome| HarnessError::CorruptRow(err.to_string()))?,
+            .map_err(|err: UnknownRetestOutcome| FeralError::CorruptRow(err.to_string()))?,
         summary: row.try_get("summary")?,
         error_detail: row.try_get("error_detail")?,
         created_at: OffsetDateTime::parse(&created_at, &Rfc3339).map_err(|err| {
-            HarnessError::CorruptRow(format!("retest created_at '{created_at}': {err}"))
+            FeralError::CorruptRow(format!("retest created_at '{created_at}': {err}"))
         })?,
     })
 }
 
-fn map_entry(row: &SqliteRow) -> Result<LedgerEntry, HarnessError> {
+fn map_entry(row: &SqliteRow) -> Result<LedgerEntry, FeralError> {
     let id: String = row.try_get("id")?;
     let vuln_class: String = row.try_get("vuln_class")?;
     let result: String = row.try_get("result")?;
@@ -2051,20 +2041,20 @@ fn map_entry(row: &SqliteRow) -> Result<LedgerEntry, HarnessError> {
 
     Ok(LedgerEntry {
         id: Uuid::parse_str(&id)
-            .map_err(|err| HarnessError::CorruptRow(format!("id '{id}': {err}")))?,
+            .map_err(|err| FeralError::CorruptRow(format!("id '{id}': {err}")))?,
         endpoint_or_target: row.try_get("target")?,
         hypothesis: VulnClass::from_str(&vuln_class)
-            .map_err(|err: UnknownVulnClass| HarnessError::CorruptRow(err.to_string()))?,
+            .map_err(|err: UnknownVulnClass| FeralError::CorruptRow(err.to_string()))?,
         technique: row.try_get("technique")?,
         agent_id: row.try_get("agent_id")?,
         result: AttemptResult::from_str(&result)
-            .map_err(|err: UnknownAttemptResult| HarnessError::CorruptRow(err.to_string()))?,
+            .map_err(|err: UnknownAttemptResult| FeralError::CorruptRow(err.to_string()))?,
         cost_tokens: row.try_get::<i64, _>("cost_tokens")? as u64,
         duration_ms: row.try_get::<i64, _>("duration_ms")? as u64,
         chain_id: row.try_get("chain_id")?,
         setup: row.try_get("setup")?,
         timestamp: OffsetDateTime::parse(&ts, &Rfc3339)
-            .map_err(|err| HarnessError::CorruptRow(format!("ts '{ts}': {err}")))?,
+            .map_err(|err| FeralError::CorruptRow(format!("ts '{ts}': {err}")))?,
     })
 }
 

@@ -1,15 +1,15 @@
 use std::os::unix::fs::PermissionsExt;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use harness_adapters_semgrep::SemgrepTool;
-use harness_core::tool::{SecurityTool, ToolError, ToolTask, VulnClass};
+use feral_adapters_semgrep::SemgrepTool;
+use feral_core::tool::{SecurityTool, ToolError, ToolTask, VulnClass};
 
 fn temp_dir(label: &str) -> std::path::PathBuf {
     let unique = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .expect("clock")
         .as_nanos();
-    let dir = std::env::temp_dir().join(format!("harness-{label}-{}-{unique}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("feral-{label}-{}-{unique}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("temp dir");
     dir
 }
@@ -22,7 +22,7 @@ async fn runs_scan_and_parses_json_results() {
     let source = dir.join("app.py");
     std::fs::write(&source, "print('hi')\n").expect("source");
 
-    let document = r#"{"results":[{"check_id":"harness.rule","path":"app.py","start":{"line":1},"extra":{"message":"m","severity":"ERROR","metadata":{"category":"security","cwe":["CWE-78: command injection"]}}}],"errors":[]}"#;
+    let document = r#"{"results":[{"check_id":"feral.rule","path":"app.py","start":{"line":1},"extra":{"message":"m","severity":"ERROR","metadata":{"category":"security","cwe":["CWE-78: command injection"]}}}],"errors":[]}"#;
     let body = format!(
         "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\ncat <<'JSON'\n{document}\nJSON\n",
         args_file.display()

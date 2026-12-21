@@ -3,14 +3,14 @@ use std::path::Path;
 use std::process::Command;
 use std::str::FromStr;
 
-use harness_core::ledger::{
+use feral_core::ledger::{
     redact_secrets, AttemptResult, Ledger, LedgerEntry, LlmTrace, ProofRecord, ResourceObject,
     MAX_REJECTION_DELTAS,
 };
-use harness_core::task_graph::{
+use feral_core::task_graph::{
     summarize_response, ResponseSummaryInput, TaskGraph, TaskNode, TaskStatus,
 };
-use harness_core::tool::VulnClass;
+use feral_core::tool::VulnClass;
 
 #[test]
 fn adapters_never_depend_on_verify_or_cli() {
@@ -28,13 +28,13 @@ fn adapters_never_depend_on_verify_or_cli() {
         serde_json::from_slice(&output.stdout).expect("metadata json");
     for package in metadata["packages"].as_array().expect("packages") {
         let name = package["name"].as_str().unwrap_or_default();
-        if !name.starts_with("harness-adapters-") {
+        if !name.starts_with("feral-adapters-") {
             continue;
         }
         for dependency in package["dependencies"].as_array().expect("dependencies") {
             let dep = dependency["name"].as_str().unwrap_or_default();
             assert!(
-                dep != "harness-verify" && dep != "harness-cli",
+                dep != "feral-verify" && dep != "feral-cli",
                 "{name} must not depend on {dep}"
             );
         }
@@ -470,7 +470,7 @@ async fn task_graph_persists_and_replans_only_failed_branches() {
 
 #[test]
 fn planner_config_accepts_optional_triage_fields() {
-    use harness_core::config::{PlannerConfig, ProviderKind};
+    use feral_core::config::{PlannerConfig, ProviderKind};
 
     let omitted: PlannerConfig = toml::from_str("").expect("default planner config");
     assert!(!omitted.triage_configured());
@@ -621,7 +621,7 @@ async fn spawn_mock_llm(
 
 #[tokio::test]
 async fn outbound_llm_requests_redact_secrets_before_network() {
-    use harness_core::planner::{
+    use feral_core::planner::{
         AnthropicProvider, LlmProvider, LlmRequest, OpenAiCompatibleProvider,
     };
     use serde_json::json;

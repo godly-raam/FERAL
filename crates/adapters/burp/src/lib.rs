@@ -5,13 +5,13 @@ use std::time::Duration;
 use async_trait::async_trait;
 use serde_json::Value;
 
-use harness_core::scope;
-use harness_core::tool::{
+use feral_core::scope;
+use feral_core::tool::{
     Finding, SecurityTool, ToolCapabilities, ToolError, ToolMode, ToolOutput, ToolTask, VulnClass,
 };
 
 pub const DEFAULT_BURP_REST_URL: &str = "http://127.0.0.1:9090";
-pub const BURP_URL_ENV: &str = "HARNESS_BURP_URL";
+pub const BURP_URL_ENV: &str = "FERAL_BURP_URL";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const DEFAULT_LIMIT: usize = 200;
 

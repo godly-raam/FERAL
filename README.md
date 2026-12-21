@@ -12,6 +12,12 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/godly-raam/FERAL/actions/workflows/ci.yml"><img src="https://github.com/godly-raam/FERAL/actions/workflows/ci.yml/badge.svg" alt="CI status"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue.svg" alt="License: Apache-2.0"></a>
+  <img src="https://img.shields.io/badge/MSRV-1.89.0-informational.svg" alt="MSRV 1.89.0">
+</p>
+
+<p align="center">
   <a href="#mascot">Mascot</a> ·
   <a href="#install">Install</a> ·
   <a href="#try-it">Try it</a> ·
@@ -44,11 +50,11 @@ FERAL takes candidates from an LLM, scanner, or agent and confirms them only whe
 Needs Rust 1.89 or newer and Docker. Build the one binary from source and put it on `PATH` as `feral`:
 
 ```bash
-cargo build --release --locked -p harness-cli
-install -m 0755 target/release/harness ~/.local/bin/feral
+cargo build --release --locked -p feral-cli
+install -m 0755 target/release/feral ~/.local/bin/feral
 ```
 
-Cargo names the binary `harness`; this command installs it as `feral`. The source build was verified on Linux x86_64. No public release asset exists to verify yet, so source build is the checked path. See [Platform support](#platform-support).
+The source build was verified on Linux x86_64. No public release asset exists to verify yet, so source build is the checked path. See [Platform support](#platform-support).
 
 ## Try it
 
@@ -123,7 +129,7 @@ There is no crash row because no crash verifier is shipped. Confirmed findings i
 The Juice Shop live report records its command and setup: run `docker run -d --name feral-juice-live -p 127.0.0.1:3000:3000 bkimminich/juice-shop:v17.1.1`, run local Ollama with `llama3.2:3b` pulled, then:
 
 ```bash
-./target/debug/harness benchmark --benchmark benchmarks/juice-shop-live.yaml --out benchmarks/reports/juice-shop-live.md
+./target/debug/feral benchmark --benchmark benchmarks/juice-shop-live.yaml --out benchmarks/reports/juice-shop-live.md
 ```
 
 The crAPI and DVGA reports do not record their original command lines. Their specs are [benchmarks/crapi.yaml](benchmarks/crapi.yaml) and [benchmarks/dvga.yaml](benchmarks/dvga.yaml); re-run them with `feral benchmark --benchmark benchmarks/crapi.yaml --out benchmarks/reports/crapi-live.md` and `feral benchmark --benchmark benchmarks/dvga.yaml --out benchmarks/reports/dvga-live.md`. The Juice Shop report emits no precision score (`n/a`). Cost in currency was not recorded; only planner tokens are counted in the reports. The crAPI and DVGA attestation receipts are checked in at [crapi-attestation.json](benchmarks/reports/crapi-attestation.json) and [dvga-attestation.json](benchmarks/reports/dvga-attestation.json).
@@ -146,7 +152,7 @@ The crAPI and DVGA reports do not record their original command lines. Their spe
 | macOS Intel | `x86_64-apple-darwin` | GitHub release workflow target; not verified here |
 | Windows | — | Not supported; no release target |
 
-The [release workflow](.github/workflows/release.yml) builds `feral-${VERSION}-${TARGET}.tar.gz` and a `SHA256SUMS` file on a version tag. The archive contains the `harness` binary, `README.md`, `LICENSE`, and `SECURITY.md`. No public release asset was available to verify during this rewrite.
+The [release workflow](.github/workflows/release.yml) builds `feral-${VERSION}-${TARGET}.tar.gz` and a `SHA256SUMS` file on a version tag. The archive contains the `feral` binary, `README.md`, `LICENSE`, and `SECURITY.md`. No public release asset exists to verify yet.
 
 ## Capability support
 
@@ -181,9 +187,13 @@ Status key: **Done** means implemented and covered by a checked-in test or repor
 
 ## How FERAL compares
 
-Larger multi-service agent platforms such as ARTEX and PentAGI cover much broader workflows, with more services, integrations, deployment surface, and maturity. FERAL is a v0.1.0, 12-crate harness; it does not claim to match their scope, feature breadth, or operational maturity.
+Larger multi-service agent platforms such as ARTEX and PentAGI cover much broader workflows, with more services, integrations, deployment surface, and maturity. FERAL is a v0.1.0, 12-crate workspace; it does not claim to match their scope, feature breadth, or operational maturity.
 
 The property worth comparing is what makes a finding "confirmed." Systems that mark a finding verified by correlating scanner output, model reasoning, or several tool signals rely on an evidence claim. FERAL writes a confirmed verdict only when an independent replay returns a proof artifact: a structured differential with negative controls, a callback nonce with a silent control, or a code-reproduction marker that disappears after a proposed fix. Otherwise the ledger records `rejected`, `likely`, or `inconclusive` with a reason. That boundary lives in Rust in [`crates/verify`](crates/verify) and is specified in [ADR 0002](docs/adr/0002-differential-verification-with-negative-controls.md). A team that needs broad orchestration should compare scope and integrations; a team that needs a small, inspectable confirmation layer should compare this proof boundary.
+
+## License
+
+Apache License 2.0. See [LICENSE](LICENSE).
 
 ## Learn more
 
@@ -193,9 +203,11 @@ The property worth comparing is what makes a finding "confirmed." Systems that m
 
 - [Command reference](docs/commands.md): every `feral` command and flag from real `--help` output
 - [Config example](configs/engagement.example.toml): scope, planner, roles, and adapters
+- [Methodology playbook](methodology/idor-checklist.md): access-control and session checks loaded by skills
 - [Proof schema](schemas/feral.proof.v1.schema.json) and [attestation schema](schemas/feral.attestation.v1.schema.json)
 - [Architecture decision records](docs/adr/README.md)
 - [Benchmark reports](benchmarks/reports/)
+- [Technical debt](docs/TECH_DEBT.md): tracked debt entries and fix criteria
 - [Security policy](SECURITY.md)
 - [Research notes](#research-notes): related work and FERAL's contribution
 

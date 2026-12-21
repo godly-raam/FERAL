@@ -1,7 +1,7 @@
 use async_trait::async_trait;
 
-use harness_core::chain::ChainSetup;
-use harness_core::tool::VulnClass;
+use feral_core::chain::ChainSetup;
+use feral_core::tool::VulnClass;
 
 use crate::auth::{AuthContext, RequestTemplate};
 use crate::error::VerifyError;

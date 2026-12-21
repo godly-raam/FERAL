@@ -11,15 +11,15 @@ dependencies. Adapters likewise must be pluggable without editing the loop.
 All tool interaction goes through `ToolRegistry`/`SecurityTool`; no adapter name
 is hard-coded in the orchestrator. Verification crosses the boundary through the
 `CandidateVerifier` trait, whose `verify` method returns
-`Result<Option<VerifiedProof>, HarnessError>`; the CLI adapts the real engine to
+`Result<Option<VerifiedProof>, FeralError>`; the CLI adapts the real engine to
 it. The concrete `Verifier` trait and its `Verdict` enum stay inside
 `crates/verify`, so `crates/core` never names either. Selection is
 capability-driven, preferring the least intrusive enabled
 adapter that covers a class. The trait stays object-safe because agents hold
 `dyn SecurityTool`, and a compile-time function-pointer binding enforces it.
 
-One deliberate inversion exists: `harness-adapters-web` depends on
-`harness-verify` so discovery can reuse `AuthContext` sessions. It is recorded
+One deliberate inversion exists: `feral-adapters-web` depends on
+`feral-verify` so discovery can reuse `AuthContext` sessions. It is recorded
 as debt because the layering should eventually be fixed by extracting the auth
 context into its own crate.
 

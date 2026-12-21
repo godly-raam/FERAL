@@ -1,14 +1,17 @@
 [package]
-name = "harness-api"
+name = "feral-api"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
 description = "Axum control plane and live ledger dashboard"
 
 [dependencies]
 axum.workspace = true
-harness-core = { version = "0.1.0", path = "../core" }
+feral-core = { version = "0.1.0", path = "../core" }
 serde_json.workspace = true
 tokio.workspace = true
 tokio-stream.workspace = true

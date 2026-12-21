@@ -78,7 +78,7 @@ def workspace_stats():
     )
     workspace = set(metadata["workspace_members"])
     nodes = {node["id"]: node for node in metadata["resolve"]["nodes"]}
-    root = next(p["id"] for p in metadata["packages"] if p["name"] == "harness-cli")
+    root = next(p["id"] for p in metadata["packages"] if p["name"] == "feral-cli")
     seen = set()
     stack = [root]
     while stack:

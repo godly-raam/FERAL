@@ -1,7 +1,7 @@
 use async_trait::async_trait;
 
-use harness_core::scope::Scope;
-use harness_core::tool::VulnClass;
+use feral_core::scope::Scope;
+use feral_core::tool::VulnClass;
 
 use crate::auth::{AuthContext, Role};
 use crate::diff::{diff_json, identity_hits};
@@ -136,7 +136,7 @@ impl Verifier for IdorVerifier {
             format!("{}{}", base.trim_end_matches('/'), attack_template.path)
         };
         let _mutation_lease = if mutating {
-            harness_core::scope::acquire_mutation_lease(&attack_template.method, &attack_url).await
+            feral_core::scope::acquire_mutation_lease(&attack_template.method, &attack_url).await
         } else {
             None
         };

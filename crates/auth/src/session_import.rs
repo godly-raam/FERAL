@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use serde_json::Value;
 
-use harness_core::config::RoleConfig;
+use feral_core::config::RoleConfig;
 
 use crate::error::AuthError;
 

@@ -2,7 +2,7 @@
 
 Deterministic end-to-end run of `docker compose up --build --abort-on-container-exit`
 (mock planner, no API key). The report below is the Markdown export written by
-`harness benchmark --benchmark benchmarks/juice-shop.yaml`; the differential
+`feral benchmark --benchmark benchmarks/juice-shop.yaml`; the differential
 capture after it is a replay of the same confirmed case against the lab image.
 
 - Image: `bkimminich/juice-shop:v17.1.1`

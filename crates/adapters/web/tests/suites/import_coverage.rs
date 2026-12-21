@@ -1,6 +1,6 @@
-use harness_adapters_web::{parse_har, parse_openapi, ImportedEndpoint, WebImportTool};
-use harness_core::ledger::{Endpoint, Ledger};
-use harness_core::scope::{guard_in, Scope};
+use feral_adapters_web::{parse_har, parse_openapi, ImportedEndpoint, WebImportTool};
+use feral_core::ledger::{Endpoint, Ledger};
+use feral_core::scope::{guard_in, Scope};
 use serde_json::{json, Value};
 
 fn scope() -> Scope {

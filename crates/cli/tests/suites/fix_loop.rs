@@ -6,8 +6,8 @@ use std::sync::Arc;
 use axum::extract::State;
 use axum::routing::post;
 use axum::{Json, Router};
-use harness_core::ledger::{AttemptResult, Ledger, LedgerEntry, ProofRecord};
-use harness_core::tool::VulnClass;
+use feral_core::ledger::{AttemptResult, Ledger, LedgerEntry, ProofRecord};
+use feral_core::tool::VulnClass;
 use serde_json::{json, Value};
 
 const HANDLER: &str = r#"import json
@@ -274,7 +274,7 @@ async fn fix_cross_provider_uses_secondary_api_base_and_key_env() {
     let patch_path = root.join("cross.patch");
     let rebuild = format!("sh restart.sh {port} {}", pidfile.display());
     let secondary_base = format!("http://{secondary}/v1");
-    let output = Command::new(env!("CARGO_BIN_EXE_harness"))
+    let output = Command::new(env!("CARGO_BIN_EXE_feral"))
         .env("FERAL_SECONDARY_TEST_KEY", "dummy-local-key")
         .args(["fix", "--config"])
         .arg(&config_path)
@@ -399,7 +399,7 @@ async fn seed_proof(ledger_path: &Path, port: u16) -> ProofRecord {
 async fn seed_order_bola(ledger_path: &Path, port: u16) -> ProofRecord {
     let ledger = Ledger::open(ledger_path).await.unwrap();
     ledger
-        .record_endpoint(&harness_core::ledger::Endpoint {
+        .record_endpoint(&feral_core::ledger::Endpoint {
             target: format!("http://127.0.0.1:{port}"),
             method: "GET".to_string(),
             route: "/api/profile".to_string(),
@@ -455,7 +455,7 @@ async fn fix_selects_the_smallest_candidate_that_passes_tests_and_retest() {
         "{python} -c \"import ast,pathlib; ast.parse(pathlib.Path('handler.py').read_text())\""
     );
 
-    let output = Command::new(env!("CARGO_BIN_EXE_harness"))
+    let output = Command::new(env!("CARGO_BIN_EXE_feral"))
         .args(["fix", "--config"])
         .arg(&config_path)
         .arg("--repo")
@@ -527,7 +527,7 @@ async fn fix_writes_patch_only_after_retest_reports_remediated() {
     std::fs::write(&har_path, serde_json::to_string(&har).unwrap()).unwrap();
 
     let rebuild = format!("sh restart.sh {port} {}", pidfile.display());
-    let output = Command::new(env!("CARGO_BIN_EXE_harness"))
+    let output = Command::new(env!("CARGO_BIN_EXE_feral"))
         .args(["fix", "--config"])
         .arg(&config_path)
         .arg("--repo")
@@ -583,7 +583,7 @@ async fn fix_refuses_when_the_baseline_does_not_reproduce() {
     std::fs::write(&config_path, config_toml(port, &llm, &ledger_path)).unwrap();
     let patch_path = root.join("verified.patch");
 
-    let output = Command::new(env!("CARGO_BIN_EXE_harness"))
+    let output = Command::new(env!("CARGO_BIN_EXE_feral"))
         .args(["fix", "--config"])
         .arg(&config_path)
         .arg("--repo")
@@ -631,7 +631,7 @@ async fn fix_rejects_cheat_patch_that_breaks_benign_baseline() {
     std::fs::write(&har_path, serde_json::to_string(&har).unwrap()).unwrap();
     let patch_path = root.join("cheat.patch");
     let rebuild = format!("sh restart.sh {port} {}", pidfile.display());
-    let output = Command::new(env!("CARGO_BIN_EXE_harness"))
+    let output = Command::new(env!("CARGO_BIN_EXE_feral"))
         .args(["fix", "--config"])
         .arg(&config_path)
         .arg("--repo")
@@ -682,7 +682,7 @@ async fn fix_uses_ledger_benign_baseline_without_har() {
     std::fs::write(&config_path, config).unwrap();
     let patch_path = root.join("selected.patch");
     let rebuild = format!("sh restart.sh {port} {}", pidfile.display());
-    let output = Command::new(env!("CARGO_BIN_EXE_harness"))
+    let output = Command::new(env!("CARGO_BIN_EXE_feral"))
         .args(["fix", "--config"])
         .arg(&config_path)
         .arg("--repo")
@@ -735,7 +735,7 @@ async fn fix_degrades_gracefully_with_no_benign_2xx_baseline() {
     let proof = seed_proof(&ledger_path, port).await;
     let ledger = Ledger::open(&ledger_path).await.unwrap();
     ledger
-        .record_endpoint(&harness_core::ledger::Endpoint {
+        .record_endpoint(&feral_core::ledger::Endpoint {
             target: format!("http://127.0.0.1:{port}"),
             method: "GET".to_string(),
             route: "/api/missing".to_string(),
@@ -754,7 +754,7 @@ async fn fix_degrades_gracefully_with_no_benign_2xx_baseline() {
         marker.display()
     );
     let rebuild = format!("sh restart.sh {port} {}", pidfile.display());
-    let output = Command::new(env!("CARGO_BIN_EXE_harness"))
+    let output = Command::new(env!("CARGO_BIN_EXE_feral"))
         .args(["fix", "--config"])
         .arg(&config_path)
         .arg("--repo")

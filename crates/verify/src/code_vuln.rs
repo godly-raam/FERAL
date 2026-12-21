@@ -5,8 +5,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use async_trait::async_trait;
 use serde_json::Value;
 
-use harness_core::fsutil::copy_tree;
-use harness_core::tool::VulnClass;
+use feral_core::fsutil::copy_tree;
+use feral_core::tool::VulnClass;
 
 use crate::engine::{Candidate, TargetContext, Verifier};
 use crate::error::VerifyError;
@@ -58,7 +58,7 @@ impl CodeVulnVerifier {
             format!("{}:/work:ro", dir.display()),
             self.image.clone(),
             "python".to_string(),
-            "/work/harness_repro.py".to_string(),
+            "/work/feral_repro.py".to_string(),
         ]
     }
 
@@ -156,9 +156,9 @@ impl Verifier for CodeVulnVerifier {
         copy_tree(&self.root, &patched)
             .map_err(|err| VerifyError::Response(format!("cannot copy source tree: {err}")))?;
 
-        std::fs::write(source.join("harness_repro.py"), &script)
+        std::fs::write(source.join("feral_repro.py"), &script)
             .map_err(|err| VerifyError::Response(format!("cannot write reproduction: {err}")))?;
-        std::fs::write(patched.join("harness_repro.py"), &script)
+        std::fs::write(patched.join("feral_repro.py"), &script)
             .map_err(|err| VerifyError::Response(format!("cannot write reproduction: {err}")))?;
 
         let vulnerable = self.run(&source).await?;
@@ -189,7 +189,7 @@ impl Verifier for CodeVulnVerifier {
         }
 
         let evidence = redact_literals(&format!(
-            "semgrep rule '{rule}' at {}:{line} reproduced in an isolated container: generated /work/harness_repro.py exited {} with MARKER_PRESENT; after applying `{find}` -> `{replace}` the same reproduction exited {} with MARKER_ABSENT",
+            "semgrep rule '{rule}' at {}:{line} reproduced in an isolated container: generated /work/feral_repro.py exited {} with MARKER_PRESENT; after applying `{find}` -> `{replace}` the same reproduction exited {} with MARKER_ABSENT",
             relative.display(),
             vulnerable.exit_code,
             fixed.exit_code
@@ -287,7 +287,7 @@ fn reproduction_script(relative: &Path, spec: &Value) -> Result<String, VerifyEr
 sys.dont_write_bytecode = True
 TARGET = "/work/{target}"
 try:
-    spec = importlib.util.spec_from_file_location("harness_target", TARGET)
+    spec = importlib.util.spec_from_file_location("feral_target", TARGET)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
 except Exception as exc:
@@ -422,7 +422,7 @@ fn scratch_dir() -> PathBuf {
         .unwrap_or(0);
     let sequence = SCRATCH_SEQUENCE.fetch_add(1, Ordering::Relaxed);
     std::env::temp_dir().join(format!(
-        "harness-code-{}-{unique}-{sequence}",
+        "feral-code-{}-{unique}-{sequence}",
         std::process::id()
     ))
 }

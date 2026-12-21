@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use harness_core::ledger::{Ledger, LlmTrace};
+use feral_core::ledger::{Ledger, LlmTrace};
 
 fn state_root() -> PathBuf {
     let root = std::env::temp_dir().join(format!("feral-replay-{}", uuid::Uuid::new_v4()));
@@ -27,7 +27,7 @@ async fn replay_prints_redacted_llm_trace_timeline() {
     );
     ledger.record_llm_trace(&trace).await.expect("record trace");
 
-    let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_harness"))
+    let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_feral"))
         .args(["replay", "--state"])
         .arg(&root)
         .output()

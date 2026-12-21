@@ -1,7 +1,7 @@
 use std::path::Path;
 use std::time::{Duration, SystemTime};
 
-use harness_core::HarnessError;
+use feral_core::FeralError;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct GcTotals {
@@ -9,7 +9,7 @@ pub struct GcTotals {
     pub bytes: u64,
 }
 
-pub fn run(days: u64, dry_run: bool) -> Result<(), HarnessError> {
+pub fn run(days: u64, dry_run: bool) -> Result<(), FeralError> {
     let workspace = std::env::current_dir()?;
     let temp = std::env::temp_dir();
     let report = sweep(&temp, &workspace, days, dry_run)?;
@@ -28,7 +28,7 @@ pub fn sweep(
     workspace: &Path,
     days: u64,
     dry_run: bool,
-) -> Result<GcTotals, HarnessError> {
+) -> Result<GcTotals, FeralError> {
     let cutoff = SystemTime::now()
         .checked_sub(Duration::from_secs(days.saturating_mul(24 * 60 * 60)))
         .unwrap_or(SystemTime::UNIX_EPOCH);

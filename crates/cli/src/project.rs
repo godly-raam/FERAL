@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use harness_core::HarnessError;
+use feral_core::FeralError;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Workflow {
@@ -15,13 +15,13 @@ pub enum Workflow {
 }
 
 impl Workflow {
-    pub fn parse(value: &str) -> Result<Self, HarnessError> {
+    pub fn parse(value: &str) -> Result<Self, FeralError> {
         match value.trim().to_ascii_lowercase().as_str() {
             "recon" => Ok(Workflow::Recon),
             "matrix" => Ok(Workflow::Matrix),
             "deep-chain" | "deep_chain" => Ok(Workflow::DeepChain),
             "full" => Ok(Workflow::Full),
-            other => Err(HarnessError::Config(format!(
+            other => Err(FeralError::Config(format!(
                 "unknown workflow '{other}' (recon, matrix, deep-chain, full)"
             ))),
         }
@@ -76,29 +76,29 @@ pub fn registry_path() -> PathBuf {
     home.join(".config").join("feral").join("projects.toml")
 }
 
-pub fn load_registry() -> Result<Registry, HarnessError> {
+pub fn load_registry() -> Result<Registry, FeralError> {
     let path = registry_path();
     if !path.exists() {
         return Ok(Registry::default());
     }
     let raw = std::fs::read_to_string(&path)
-        .map_err(|err| HarnessError::Config(format!("cannot read {}: {err}", path.display())))?;
+        .map_err(|err| FeralError::Config(format!("cannot read {}: {err}", path.display())))?;
     toml::from_str(&raw)
-        .map_err(|err| HarnessError::Config(format!("invalid {}: {err}", path.display())))
+        .map_err(|err| FeralError::Config(format!("invalid {}: {err}", path.display())))
 }
 
-pub fn save_registry(registry: &Registry) -> Result<(), HarnessError> {
+pub fn save_registry(registry: &Registry) -> Result<(), FeralError> {
     let path = registry_path();
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
     let rendered = toml::to_string_pretty(registry)
-        .map_err(|err| HarnessError::Config(format!("projects registry: {err}")))?;
+        .map_err(|err| FeralError::Config(format!("projects registry: {err}")))?;
     std::fs::write(&path, rendered)?;
     Ok(())
 }
 
-fn absolute(path: &Path) -> Result<PathBuf, HarnessError> {
+fn absolute(path: &Path) -> Result<PathBuf, FeralError> {
     if path.is_absolute() {
         return Ok(path.to_path_buf());
     }
@@ -110,9 +110,9 @@ pub fn add(
     config: &Path,
     state: &Path,
     workflow: Option<&str>,
-) -> Result<ProjectEntry, HarnessError> {
+) -> Result<ProjectEntry, FeralError> {
     if name.trim().is_empty() {
-        return Err(HarnessError::Config("project name is empty".to_string()));
+        return Err(FeralError::Config("project name is empty".to_string()));
     }
     let workflow = match workflow {
         Some(value) => Workflow::parse(value)?.as_str().to_string(),
@@ -129,10 +129,10 @@ pub fn add(
     Ok(entry)
 }
 
-pub fn set_active(name: &str) -> Result<(), HarnessError> {
+pub fn set_active(name: &str) -> Result<(), FeralError> {
     let mut registry = load_registry()?;
     if !registry.projects.contains_key(name) {
-        return Err(HarnessError::Config(format!(
+        return Err(FeralError::Config(format!(
             "unknown project '{name}'; add it with `feral project add`"
         )));
     }
@@ -140,19 +140,19 @@ pub fn set_active(name: &str) -> Result<(), HarnessError> {
     save_registry(&registry)
 }
 
-pub fn list() -> Result<Registry, HarnessError> {
+pub fn list() -> Result<Registry, FeralError> {
     load_registry()
 }
 
 pub fn resolve(
     explicit_config: Option<PathBuf>,
     explicit_state: Option<PathBuf>,
-) -> Result<Resolved, HarnessError> {
+) -> Result<Resolved, FeralError> {
     let registry = load_registry()?;
     let active = match &registry.active {
         Some(name) => {
             let entry = registry.projects.get(name).ok_or_else(|| {
-                HarnessError::Config(format!(
+                FeralError::Config(format!(
                     "active project '{name}' is missing from {}",
                     registry_path().display()
                 ))
@@ -164,7 +164,7 @@ pub fn resolve(
     let config = match explicit_config.or_else(|| active.map(|entry| entry.config_path.clone())) {
         Some(path) => path,
         None => {
-            return Err(HarnessError::Config(
+            return Err(FeralError::Config(
                 "no config selected: pass --config <path> or run `feral use <project>`".to_string(),
             ))
         }
@@ -181,18 +181,18 @@ pub fn resolve(
     })
 }
 
-pub fn resolve_state(explicit_state: Option<PathBuf>) -> Result<PathBuf, HarnessError> {
+pub fn resolve_state(explicit_state: Option<PathBuf>) -> Result<PathBuf, FeralError> {
     if let Some(state) = explicit_state {
         return Ok(state);
     }
     let registry = load_registry()?;
     let name = registry.active.ok_or_else(|| {
-        HarnessError::Config(
+        FeralError::Config(
             "no state selected: pass --state <path> or run `feral use <project>`".to_string(),
         )
     })?;
     let entry = registry.projects.get(&name).ok_or_else(|| {
-        HarnessError::Config(format!(
+        FeralError::Config(format!(
             "active project '{name}' is missing from {}",
             registry_path().display()
         ))
@@ -200,7 +200,7 @@ pub fn resolve_state(explicit_state: Option<PathBuf>) -> Result<PathBuf, Harness
     Ok(entry.state_dir.clone())
 }
 
-pub fn apply_state(config: &mut harness_core::config::EngagementConfig, state: Option<&Path>) {
+pub fn apply_state(config: &mut feral_core::config::EngagementConfig, state: Option<&Path>) {
     if let Some(state) = state {
         config.ledger.path = state.join("ledger.sqlite");
     }

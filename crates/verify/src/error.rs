@@ -30,11 +30,11 @@ impl VerifyError {
     }
 }
 
-impl From<harness_auth::AuthError> for VerifyError {
-    fn from(err: harness_auth::AuthError) -> Self {
+impl From<feral_auth::AuthError> for VerifyError {
+    fn from(err: feral_auth::AuthError) -> Self {
         match err {
-            harness_auth::AuthError::Response(message) => VerifyError::Response(message),
-            harness_auth::AuthError::Tarpit(message) => VerifyError::Tarpit(message),
+            feral_auth::AuthError::Response(message) => VerifyError::Response(message),
+            feral_auth::AuthError::Tarpit(message) => VerifyError::Tarpit(message),
         }
     }
 }

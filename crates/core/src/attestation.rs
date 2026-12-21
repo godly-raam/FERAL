@@ -8,7 +8,7 @@ use sha2::{Digest, Sha256};
 use time::format_description::well_known::Rfc3339;
 
 use crate::config::EngagementConfig;
-use crate::error::HarnessError;
+use crate::error::FeralError;
 use crate::ledger::{AttemptResult, Ledger};
 use crate::scope::PolicyViolation;
 
@@ -88,15 +88,15 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     out
 }
 
-fn canonical<T: Serialize>(value: &T) -> Result<String, HarnessError> {
+fn canonical<T: Serialize>(value: &T) -> Result<String, FeralError> {
     let value = serde_json::to_value(value)
-        .map_err(|err| HarnessError::Config(format!("attestation canonical json: {err}")))?;
+        .map_err(|err| FeralError::Config(format!("attestation canonical json: {err}")))?;
     serde_json::to_string(&value)
-        .map_err(|err| HarnessError::Config(format!("attestation canonical json: {err}")))
+        .map_err(|err| FeralError::Config(format!("attestation canonical json: {err}")))
 }
 
-pub fn engagement_manifest(config: &EngagementConfig) -> Result<Value, HarnessError> {
-    let authorization = config.scope.authorization().map_err(HarnessError::Config)?;
+pub fn engagement_manifest(config: &EngagementConfig) -> Result<Value, FeralError> {
+    let authorization = config.scope.authorization().map_err(FeralError::Config)?;
     let targets: Vec<String> = config
         .scope
         .targets
@@ -141,13 +141,13 @@ fn is_cidr(value: &str) -> bool {
     address.parse::<IpAddr>().is_ok() && prefix.parse::<u8>().is_ok()
 }
 
-pub fn manifest_sha256(config: &EngagementConfig) -> Result<String, HarnessError> {
+pub fn manifest_sha256(config: &EngagementConfig) -> Result<String, FeralError> {
     Ok(sha256_hex(
         canonical(&engagement_manifest(config)?)?.as_bytes(),
     ))
 }
 
-fn input_artifacts(config: &EngagementConfig) -> Result<Vec<InputArtifact>, HarnessError> {
+fn input_artifacts(config: &EngagementConfig) -> Result<Vec<InputArtifact>, FeralError> {
     let groups = [
         ("openapi", &config.ingest.openapi),
         ("har", &config.ingest.har),
@@ -164,7 +164,7 @@ fn input_artifacts(config: &EngagementConfig) -> Result<Vec<InputArtifact>, Harn
                     .map(|name| name.to_string_lossy().to_string())
                     .unwrap_or_else(|| "<unknown>".to_string()),
                 sha256: sha256_hex(&std::fs::read(path).map_err(|err| {
-                    HarnessError::Config(format!(
+                    FeralError::Config(format!(
                         "cannot read ingest artifact {}: {err}",
                         path.display()
                     ))
@@ -178,7 +178,7 @@ fn input_artifacts(config: &EngagementConfig) -> Result<Vec<InputArtifact>, Harn
 pub async fn generate(
     config: &EngagementConfig,
     ledger: &Ledger,
-) -> Result<EngagementAttestation, HarnessError> {
+) -> Result<EngagementAttestation, FeralError> {
     let entries = ledger.entries().await?;
     let mut counts: BTreeMap<&'static str, u64> = BTreeMap::new();
     for entry in &entries {
@@ -257,7 +257,7 @@ pub async fn generate(
 }
 
 impl EngagementAttestation {
-    pub fn compute_sha256(&self) -> Result<String, HarnessError> {
+    pub fn compute_sha256(&self) -> Result<String, FeralError> {
         let mut payload = json!({
             "schema_version": self.schema_version,
             "engagement_manifest_sha256": self.engagement_manifest_sha256,
@@ -278,17 +278,16 @@ impl EngagementAttestation {
             .unwrap_or(false)
     }
 
-    pub fn load(path: &Path) -> Result<Self, HarnessError> {
-        let raw = std::fs::read_to_string(path).map_err(|err| {
-            HarnessError::Config(format!("cannot read {}: {err}", path.display()))
-        })?;
+    pub fn load(path: &Path) -> Result<Self, FeralError> {
+        let raw = std::fs::read_to_string(path)
+            .map_err(|err| FeralError::Config(format!("cannot read {}: {err}", path.display())))?;
         serde_json::from_str(&raw)
-            .map_err(|err| HarnessError::Config(format!("invalid {}: {err}", path.display())))
+            .map_err(|err| FeralError::Config(format!("invalid {}: {err}", path.display())))
     }
 
-    pub fn write(&self, path: impl AsRef<Path>) -> Result<(), HarnessError> {
+    pub fn write(&self, path: impl AsRef<Path>) -> Result<(), FeralError> {
         let rendered = serde_json::to_string_pretty(self)
-            .map_err(|err| HarnessError::Config(format!("attestation json: {err}")))?;
+            .map_err(|err| FeralError::Config(format!("attestation json: {err}")))?;
         std::fs::write(path, format!("{rendered}\n"))?;
         Ok(())
     }

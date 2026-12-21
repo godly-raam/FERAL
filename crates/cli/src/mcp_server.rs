@@ -2,13 +2,13 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use harness_auth::{AuthContext, RequestTemplate};
-use harness_core::config::EngagementConfig;
-use harness_core::ledger::{AttemptResult, Ledger, LedgerEntry, ProofRecord};
-use harness_core::scope::{self, HostRateLimiter, Scope};
-use harness_core::tool::VulnClass;
-use harness_core::HarnessError;
-use harness_verify::{Candidate, Sandbox, Verdict};
+use feral_auth::{AuthContext, RequestTemplate};
+use feral_core::config::EngagementConfig;
+use feral_core::ledger::{AttemptResult, Ledger, LedgerEntry, ProofRecord};
+use feral_core::scope::{self, HostRateLimiter, Scope};
+use feral_core::tool::VulnClass;
+use feral_core::FeralError;
+use feral_verify::{Candidate, Sandbox, Verdict};
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{CallToolResult, Implementation, ServerCapabilities, ServerConfig};
@@ -62,7 +62,7 @@ impl FeralServer {
         config: EngagementConfig,
         state: &Path,
         allow_mutations: bool,
-    ) -> Result<Self, HarnessError> {
+    ) -> Result<Self, FeralError> {
         let ledger = Ledger::open(state.join("ledger.sqlite")).await?;
         let rate = config
             .scope
@@ -70,13 +70,13 @@ impl FeralServer {
             .map(f64::from)
             .or(config.agents.requests_per_second);
         let auth = AuthContext::from_config(&config.verify.auth)
-            .map_err(|err| HarnessError::Config(format!("auth roles: {err}")))?
+            .map_err(|err| FeralError::Config(format!("auth roles: {err}")))?
             .with_pacing(&config.pacing, rate)
             .with_side_effects(config.side_effects.policy());
         let scope = Scope::new(config.scope.targets.clone())
             .with_exclude(config.scope.exclude.clone())
             .with_rate_limit(config.scope.max_requests_per_sec)
-            .with_authorization(config.scope.authorization().map_err(HarnessError::Config)?)
+            .with_authorization(config.scope.authorization().map_err(FeralError::Config)?)
             .with_destructive(config.scope.allow_destructive)
             .with_side_effects(config.side_effects.policy());
         Ok(Self {
@@ -472,7 +472,7 @@ impl FeralServer {
                 )
             }
         };
-        let findings = harness_adapters_sarif::parse_sarif(&document);
+        let findings = feral_adapters_sarif::parse_sarif(&document);
         let total = findings.len();
         let mut imported = 0usize;
         let mut skipped = 0usize;
@@ -526,17 +526,17 @@ impl ServerHandler for FeralServer {
     }
 }
 
-pub async fn serve(server: FeralServer) -> Result<(), HarnessError> {
+pub async fn serve(server: FeralServer) -> Result<(), FeralError> {
     use rmcp::ServiceExt;
 
     let service = server
         .serve(rmcp::transport::stdio())
         .await
-        .map_err(|err| HarnessError::Config(format!("mcp initialize: {err}")))?;
+        .map_err(|err| FeralError::Config(format!("mcp initialize: {err}")))?;
     service
         .waiting()
         .await
-        .map_err(|err| HarnessError::Config(format!("mcp server: {err}")))?;
+        .map_err(|err| FeralError::Config(format!("mcp server: {err}")))?;
     Ok(())
 }
 

@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use uuid::Uuid;
 
-use crate::error::HarnessError;
+use crate::error::FeralError;
 use crate::ledger::{split_ledger_location, LedgerEntry};
 use crate::planner::{LlmProvider, LlmRequest};
 use crate::tool::VulnClass;
@@ -39,13 +39,13 @@ pub struct ChainStep {
 
 #[async_trait]
 pub trait ChainReasoner: Send + Sync {
-    async fn propose(&self, confirmed: &[LedgerEntry]) -> Result<Vec<ChainStep>, HarnessError>;
+    async fn propose(&self, confirmed: &[LedgerEntry]) -> Result<Vec<ChainStep>, FeralError>;
 
     async fn propose_with_deltas(
         &self,
         confirmed: &[LedgerEntry],
         _rejection_deltas: &[String],
-    ) -> Result<Vec<ChainStep>, HarnessError> {
+    ) -> Result<Vec<ChainStep>, FeralError> {
         self.propose(confirmed).await
     }
 }
@@ -55,7 +55,7 @@ pub struct RuleChainReasoner;
 
 #[async_trait]
 impl ChainReasoner for RuleChainReasoner {
-    async fn propose(&self, confirmed: &[LedgerEntry]) -> Result<Vec<ChainStep>, HarnessError> {
+    async fn propose(&self, confirmed: &[LedgerEntry]) -> Result<Vec<ChainStep>, FeralError> {
         let mut steps = Vec::new();
         for parent in confirmed {
             match parent.hypothesis {
@@ -106,7 +106,7 @@ fn endpoint_url(location: &str) -> String {
 }
 
 fn system_prompt() -> String {
-    "You are the chaining stage of an authorized lab security harness. \
+    "You are the chaining stage of FERAL, an authorized lab security harness. \
     Each listed finding was already confirmed by an independent verifier. Propose next steps that \
     were NOT reachable before those confirmations, and that combine them into an attack path. \
     Use only the listed targets and locations; never invent hosts. Never propose destructive actions. \
@@ -188,11 +188,11 @@ fn tool_schema() -> Value {
     })
 }
 
-fn parse_steps(input: &Value, confirmed: &[LedgerEntry]) -> Result<Vec<ChainStep>, HarnessError> {
+fn parse_steps(input: &Value, confirmed: &[LedgerEntry]) -> Result<Vec<ChainStep>, FeralError> {
     let items = input
         .get("steps")
         .and_then(Value::as_array)
-        .ok_or_else(|| HarnessError::Planner("chain input has no steps array".to_string()))?;
+        .ok_or_else(|| FeralError::Planner("chain input has no steps array".to_string()))?;
 
     let mut steps = Vec::new();
     for item in items {
@@ -201,13 +201,13 @@ fn parse_steps(input: &Value, confirmed: &[LedgerEntry]) -> Result<Vec<ChainStep
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|value| !value.is_empty())
-            .ok_or_else(|| HarnessError::Planner("chain step is missing a target".to_string()))?;
+            .ok_or_else(|| FeralError::Planner("chain step is missing a target".to_string()))?;
         let class_raw = item
             .get("vuln_class")
             .and_then(Value::as_str)
-            .ok_or_else(|| HarnessError::Planner("chain step is missing vuln_class".to_string()))?;
+            .ok_or_else(|| FeralError::Planner("chain step is missing vuln_class".to_string()))?;
         let class = VulnClass::from_str(class_raw)
-            .map_err(|_| HarnessError::Planner(format!("unknown chain vuln_class: {class_raw}")))?;
+            .map_err(|_| FeralError::Planner(format!("unknown chain vuln_class: {class_raw}")))?;
         let location = item
             .get("location")
             .and_then(Value::as_str)
@@ -301,7 +301,7 @@ impl LlmChainReasoner {
 
 #[async_trait]
 impl ChainReasoner for LlmChainReasoner {
-    async fn propose(&self, confirmed: &[LedgerEntry]) -> Result<Vec<ChainStep>, HarnessError> {
+    async fn propose(&self, confirmed: &[LedgerEntry]) -> Result<Vec<ChainStep>, FeralError> {
         self.propose_with_deltas(confirmed, &[]).await
     }
 
@@ -309,7 +309,7 @@ impl ChainReasoner for LlmChainReasoner {
         &self,
         confirmed: &[LedgerEntry],
         rejection_deltas: &[String],
-    ) -> Result<Vec<ChainStep>, HarnessError> {
+    ) -> Result<Vec<ChainStep>, FeralError> {
         let request = LlmRequest {
             system: system_prompt(),
             user: user_prompt(confirmed, rejection_deltas),
@@ -321,7 +321,7 @@ impl ChainReasoner for LlmChainReasoner {
         };
         let completion = self.provider.complete(request).await?;
         let input = completion.tool_input.ok_or_else(|| {
-            HarnessError::Planner(format!("{} did not call {TOOL_NAME}", self.provider.name()))
+            FeralError::Planner(format!("{} did not call {TOOL_NAME}", self.provider.name()))
         })?;
         parse_steps(&input, confirmed)
     }
@@ -450,7 +450,7 @@ mod tests {
         async fn complete(
             &self,
             request: LlmRequest,
-        ) -> Result<crate::planner::LlmCompletion, HarnessError> {
+        ) -> Result<crate::planner::LlmCompletion, FeralError> {
             *self.seen.lock().unwrap() = Some(request);
             Ok(self.completion.clone())
         }

@@ -4,7 +4,7 @@
 #   docker compose up --build
 #   open reports/juice-shop.md
 #
-# The harness talks to the host Docker daemon to spawn isolation containers, so
+# FERAL talks to the host Docker daemon to spawn isolation containers, so
 # it needs the socket mounted. `network_mode: host` lets it reach the published
 # ports of those containers on loopback.
 services:

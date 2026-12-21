@@ -10,8 +10,8 @@ use bollard::query_parameters::{
     CreateContainerOptions, CreateImageOptions, RemoveContainerOptions, StartContainerOptions,
 };
 use bollard::Docker;
+use feral_core::config::SandboxConfig;
 use futures_util::StreamExt;
-use harness_core::config::SandboxConfig;
 
 use crate::engine::TargetContext;
 use crate::error::VerifyError;
@@ -108,7 +108,7 @@ impl Sandbox {
 
     pub async fn spawn(&self) -> Result<SandboxedTarget, VerifyError> {
         let name = format!(
-            "harness-verify-{}-{}",
+            "feral-verify-{}-{}",
             std::process::id(),
             CONTAINER_SEQUENCE.fetch_add(1, Ordering::Relaxed)
         );

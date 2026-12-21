@@ -1,9 +1,9 @@
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use harness_adapters_semgrep::SemgrepTool;
-use harness_core::tool::{SecurityTool, ToolTask, VulnClass};
-use harness_verify::{Candidate, CodeVulnVerifier, ProofKind, TargetContext, Verdict, Verifier};
+use feral_adapters_semgrep::SemgrepTool;
+use feral_core::tool::{SecurityTool, ToolTask, VulnClass};
+use feral_verify::{Candidate, CodeVulnVerifier, ProofKind, TargetContext, Verdict, Verifier};
 
 fn fixture() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/semgrep_lab")
@@ -35,10 +35,8 @@ fn scratch_fixture() -> Scratch {
         .duration_since(UNIX_EPOCH)
         .expect("clock")
         .as_nanos();
-    let dir = std::env::temp_dir().join(format!(
-        "harness-semgrep-lab-{}-{unique}",
-        std::process::id()
-    ));
+    let dir =
+        std::env::temp_dir().join(format!("feral-semgrep-lab-{}-{unique}", std::process::id()));
     copy_tree(&fixture(), &dir);
     Scratch(dir)
 }
@@ -169,7 +167,7 @@ async fn a_rule_without_a_reproduction_recipe_leaves_the_row_pending() {
             &TargetContext::new("", None),
             &candidate(
                 &root,
-                "vuln_app.py:9#semgrep:harness.python.unmapped-rule",
+                "vuln_app.py:9#semgrep:feral.python.unmapped-rule",
                 VulnClass::Other,
             ),
         )

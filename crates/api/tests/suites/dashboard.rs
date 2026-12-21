@@ -1,6 +1,6 @@
-use harness_core::ledger::{AttemptResult, Endpoint, Ledger, LedgerEntry, ProofRecord};
-use harness_core::task_graph::{TaskNode, TaskStatus};
-use harness_core::tool::VulnClass;
+use feral_core::ledger::{AttemptResult, Endpoint, Ledger, LedgerEntry, ProofRecord};
+use feral_core::task_graph::{TaskNode, TaskStatus};
+use feral_core::tool::VulnClass;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 async fn fetch(url: impl AsRef<str>) -> Result<reqwest::Response, reqwest::Error> {
@@ -50,7 +50,7 @@ async fn serves_the_dashboard_and_summary() {
         .await
         .expect("bind");
     let address = listener.local_addr().expect("addr");
-    let app = harness_api::router(ledger);
+    let app = feral_api::router(ledger);
     let server = tokio::spawn(async move {
         axum::serve(listener, app).await.expect("serve");
     });
@@ -158,7 +158,7 @@ async fn serve(ledger: Ledger) -> (String, tokio::task::JoinHandle<()>) {
         .await
         .expect("bind");
     let address = listener.local_addr().expect("addr");
-    let app = harness_api::router(ledger);
+    let app = feral_api::router(ledger);
     let server = tokio::spawn(async move {
         axum::serve(listener, app).await.expect("serve");
     });
@@ -395,34 +395,34 @@ async fn events_streams_graph_sse_frames() {
 
 #[test]
 fn dashboard_bind_policy_fails_closed_off_loopback() {
-    assert!(harness_api::validate_bind("127.0.0.1:8081", false, None).is_ok());
-    assert!(harness_api::validate_bind("[::1]:8081", false, None).is_ok());
+    assert!(feral_api::validate_bind("127.0.0.1:8081", false, None).is_ok());
+    assert!(feral_api::validate_bind("[::1]:8081", false, None).is_ok());
     for bind in ["0.0.0.0:8081", "[::]:8081", "192.168.1.10:8081"] {
         assert!(
-            harness_api::validate_bind(bind, false, Some("dashboard-secret")).is_err(),
+            feral_api::validate_bind(bind, false, Some("dashboard-secret")).is_err(),
             "{bind} must require --allow-remote"
         );
         assert!(
-            harness_api::validate_bind(bind, false, None).is_err(),
+            feral_api::validate_bind(bind, false, None).is_err(),
             "{bind} must fail closed"
         );
         assert!(
-            harness_api::validate_bind(bind, true, None).is_err(),
+            feral_api::validate_bind(bind, true, None).is_err(),
             "{bind} must require an auth token"
         );
         assert!(
-            harness_api::validate_bind(bind, true, Some("   ")).is_err(),
+            feral_api::validate_bind(bind, true, Some("   ")).is_err(),
             "{bind} must reject an empty auth token"
         );
         assert!(
-            harness_api::validate_bind(bind, true, Some("dashboard-secret")).is_ok(),
+            feral_api::validate_bind(bind, true, Some("dashboard-secret")).is_ok(),
             "{bind} must allow explicit opt-in with token"
         );
     }
     let runtime = tokio::runtime::Runtime::new().expect("runtime");
     let ledger = runtime.block_on(Ledger::in_memory()).expect("ledger");
     let error = runtime
-        .block_on(harness_api::serve(ledger, "0.0.0.0:0"))
+        .block_on(feral_api::serve(ledger, "0.0.0.0:0"))
         .expect_err("non-loopback serve must fail closed");
     assert!(error.to_string().contains("non-loopback"));
 }
@@ -434,7 +434,7 @@ async fn dashboard_auth_router_requires_token_header() {
         .await
         .expect("bind");
     let address = listener.local_addr().expect("addr");
-    let app = harness_api::router_with_token(ledger, Some("dashboard-secret".to_string()));
+    let app = feral_api::router_with_token(ledger, Some("dashboard-secret".to_string()));
     let server = tokio::spawn(async move {
         axum::serve(listener, app).await.expect("serve");
     });

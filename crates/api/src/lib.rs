@@ -12,10 +12,10 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
-use harness_core::ledger::{
+use feral_core::ledger::{
     rfc3339, tokens_per_confirmed, AttemptResult, CoverageSummary, Ledger, LedgerEntry, ProofRecord,
 };
-use harness_core::task_graph::TaskStatus;
+use feral_core::task_graph::TaskStatus;
 use serde_json::{json, Value};
 use tokio_stream::{wrappers::IntervalStream, StreamExt};
 
@@ -323,10 +323,10 @@ fn edge(from: &str, to: &str, active: bool) -> Value {
 }
 
 fn proof_digest(proof: &ProofRecord) -> String {
-    harness_core::attestation::sha256_hex(proof.evidence.as_bytes())
+    feral_core::attestation::sha256_hex(proof.evidence.as_bytes())
 }
 
-async fn graph_payload(ledger: &Ledger) -> Result<Value, harness_core::HarnessError> {
+async fn graph_payload(ledger: &Ledger) -> Result<Value, feral_core::FeralError> {
     let entries = ledger.entries().await?;
     let endpoints = ledger.endpoints().await?;
     let shadows = ledger.shadow_routes().await?;

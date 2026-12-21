@@ -7,8 +7,8 @@ use serde_json::Value;
 use tokio::sync::RwLock;
 use uuid::Uuid;
 
-use harness_core::config::{AuthConfig, PacingConfig, RoleConfig};
-use harness_core::scope::{guard_in, HostRateLimiter, Scope, SideEffectPolicy};
+use feral_core::config::{AuthConfig, PacingConfig, RoleConfig};
+use feral_core::scope::{guard_in, HostRateLimiter, Scope, SideEffectPolicy};
 
 use crate::error::AuthError;
 use crate::http::{self, Probe};
@@ -910,7 +910,7 @@ impl AuthContext {
 
 fn extract_csrf_token(
     probe: &Probe,
-    extract: &harness_core::config::CsrfExtractConfig,
+    extract: &feral_core::config::CsrfExtractConfig,
     compiled: Option<&Regex>,
 ) -> Result<String, AuthError> {
     if let Some(pointer) = &extract.json_pointer {
@@ -1173,7 +1173,7 @@ mod tests {
 
         let role = RoleConfig {
             name: "user_a".to_string(),
-            login: vec![harness_core::config::LoginStepConfig {
+            login: vec![feral_core::config::LoginStepConfig {
                 method: "POST".to_string(),
                 path: "/login".to_string(),
                 headers: [(
@@ -1185,7 +1185,7 @@ mod tests {
                 body: Some(serde_json::json!({"username": "u", "password": "p"})),
                 ..Default::default()
             }],
-            capture: vec![harness_core::config::CaptureConfig {
+            capture: vec![feral_core::config::CaptureConfig {
                 name: "token".to_string(),
                 pointer: "/token".to_string(),
                 header: None,
@@ -1292,13 +1292,13 @@ mod tests {
             headers: [("Cookie".to_string(), "sid=abc".to_string())]
                 .into_iter()
                 .collect(),
-            csrf: Some(harness_core::config::CsrfConfig {
+            csrf: Some(feral_core::config::CsrfConfig {
                 fetch_path: Some("/api/csrf-token".to_string()),
-                extract: harness_core::config::CsrfExtractConfig {
+                extract: feral_core::config::CsrfExtractConfig {
                     json_pointer: Some("/csrfToken".to_string()),
                     ..Default::default()
                 },
-                inject: harness_core::config::CsrfInjectConfig {
+                inject: feral_core::config::CsrfInjectConfig {
                     header: Some("X-CSRF-Token".to_string()),
                     ..Default::default()
                 },
@@ -1391,13 +1391,13 @@ mod tests {
             headers: [("Authorization".to_string(), "Bearer {token}".to_string())]
                 .into_iter()
                 .collect(),
-            login: vec![harness_core::config::LoginStepConfig {
+            login: vec![feral_core::config::LoginStepConfig {
                 method: "POST".to_string(),
                 path: "/login".to_string(),
                 body: Some(serde_json::json!({})),
                 ..Default::default()
             }],
-            capture: vec![harness_core::config::CaptureConfig {
+            capture: vec![feral_core::config::CaptureConfig {
                 name: "token".to_string(),
                 pointer: "/token".to_string(),
                 header: None,

@@ -1,13 +1,16 @@
 [package]
-name = "harness-cli"
+name = "feral-cli"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Clap entrypoint for the AI security harness"
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "FERAL command-line entrypoint"
 
 [[bin]]
-name = "harness"
+name = "feral"
 path = "src/main.rs"
 
 [dependencies]
@@ -16,17 +19,17 @@ time.workspace = true
 clap.workspace = true
 clap_complete.workspace = true
 dotenvy.workspace = true
-harness-api = { version = "0.1.0", path = "../api" }
-harness-adapters-burp = { version = "0.1.0", path = "../adapters/burp" }
-harness-adapters-mock = { version = "0.1.0", path = "../adapters/mock" }
-harness-adapters-nuclei = { version = "0.1.0", path = "../adapters/nuclei" }
-harness-adapters-semgrep = { version = "0.1.0", path = "../adapters/semgrep" }
-harness-adapters-sarif = { version = "0.1.0", path = "../adapters/sarif" }
-harness-adapters-web = { version = "0.1.0", path = "../adapters/web" }
-harness-adapters-mcp = { version = "0.1.0", path = "../adapters/mcp" }
-harness-auth = { version = "0.1.0", path = "../auth" }
-harness-core = { version = "0.1.0", path = "../core" }
-harness-verify = { version = "0.1.0", path = "../verify" }
+feral-api = { version = "0.1.0", path = "../api" }
+feral-adapters-burp = { version = "0.1.0", path = "../adapters/burp" }
+feral-adapters-mock = { version = "0.1.0", path = "../adapters/mock" }
+feral-adapters-nuclei = { version = "0.1.0", path = "../adapters/nuclei" }
+feral-adapters-semgrep = { version = "0.1.0", path = "../adapters/semgrep" }
+feral-adapters-sarif = { version = "0.1.0", path = "../adapters/sarif" }
+feral-adapters-web = { version = "0.1.0", path = "../adapters/web" }
+feral-adapters-mcp = { version = "0.1.0", path = "../adapters/mcp" }
+feral-auth = { version = "0.1.0", path = "../auth" }
+feral-core = { version = "0.1.0", path = "../core" }
+feral-verify = { version = "0.1.0", path = "../verify" }
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true

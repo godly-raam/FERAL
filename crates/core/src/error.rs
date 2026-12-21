@@ -3,7 +3,7 @@ use thiserror::Error;
 use crate::tool::VulnClass;
 
 #[derive(Debug, Error)]
-pub enum HarnessError {
+pub enum FeralError {
     #[error("config error: {0}")]
     Config(String),
 

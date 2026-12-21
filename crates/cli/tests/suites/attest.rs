@@ -1,8 +1,8 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use harness_core::ledger::{AttemptResult, Ledger, LedgerEntry};
-use harness_core::tool::VulnClass;
+use feral_core::ledger::{AttemptResult, Ledger, LedgerEntry};
+use feral_core::tool::VulnClass;
 use serde_json::Value;
 use uuid::Uuid;
 
@@ -69,7 +69,7 @@ async fn attest_generates_a_receipt_that_verify_accepts_and_mutations_fail() {
     drop(ledger);
 
     let out = sandbox.root.join("attestation.json");
-    let generated = Command::new(env!("CARGO_BIN_EXE_harness"))
+    let generated = Command::new(env!("CARGO_BIN_EXE_feral"))
         .args([
             "attest",
             "--config",
@@ -87,7 +87,7 @@ async fn attest_generates_a_receipt_that_verify_accepts_and_mutations_fail() {
         String::from_utf8_lossy(&generated.stderr)
     );
 
-    let untouched = Command::new(env!("CARGO_BIN_EXE_harness"))
+    let untouched = Command::new(env!("CARGO_BIN_EXE_feral"))
         .args(["attest", "--verify", out.to_str().expect("out path")])
         .output()
         .expect("run verify");
@@ -110,7 +110,7 @@ async fn attest_generates_a_receipt_that_verify_accepts_and_mutations_fail() {
         serde_json::to_string_pretty(&verdict).expect("json"),
     )
     .expect("write");
-    let failed = Command::new(env!("CARGO_BIN_EXE_harness"))
+    let failed = Command::new(env!("CARGO_BIN_EXE_feral"))
         .args(["attest", "--verify", verdict_path.to_str().expect("path")])
         .output()
         .expect("run verify");
@@ -124,7 +124,7 @@ async fn attest_generates_a_receipt_that_verify_accepts_and_mutations_fail() {
         serde_json::to_string_pretty(&scope).expect("json"),
     )
     .expect("write");
-    let failed = Command::new(env!("CARGO_BIN_EXE_harness"))
+    let failed = Command::new(env!("CARGO_BIN_EXE_feral"))
         .args(["attest", "--verify", scope_path.to_str().expect("path")])
         .output()
         .expect("run verify");
@@ -151,7 +151,7 @@ async fn attest_includes_device_action_count_and_verifies() {
         .expect("device action");
     drop(ledger);
     let out = sandbox.root.join("attestation.json");
-    let generated = Command::new(env!("CARGO_BIN_EXE_harness"))
+    let generated = Command::new(env!("CARGO_BIN_EXE_feral"))
         .args([
             "attest",
             "--config",
@@ -171,7 +171,7 @@ async fn attest_includes_device_action_count_and_verifies() {
     let receipt: Value =
         serde_json::from_str(&std::fs::read_to_string(&out).expect("receipt")).expect("json");
     assert_eq!(receipt["device_action_count"], 1);
-    let verified = Command::new(env!("CARGO_BIN_EXE_harness"))
+    let verified = Command::new(env!("CARGO_BIN_EXE_feral"))
         .args(["attest", "--verify", out.to_str().expect("out path")])
         .output()
         .expect("run verify");

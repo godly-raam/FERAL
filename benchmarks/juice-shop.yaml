@@ -19,7 +19,7 @@ auth:
   roles:
     - name: user_a
       email_template: "feral-user-a-{nonce}@example.test"
-      password: "Harness-Passw0rd!"
+      password: "Feral-Passw0rd!"
       headers:
         Authorization: "Bearer {token}"
       login:
@@ -48,7 +48,7 @@ auth:
           pointer: /authentication/umail
     - name: user_b
       email_template: "feral-user-b-{nonce}@example.test"
-      password: "Harness-Passw0rd!"
+      password: "Feral-Passw0rd!"
       headers:
         Authorization: "Bearer {token}"
       login:

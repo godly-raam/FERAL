@@ -4,9 +4,17 @@ on:
   push:
   pull_request:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -21,23 +29,24 @@ jobs:
       - name: Format
         run: cargo fmt --all --check
       - name: Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Comment ratchet
-        run: scripts/comment-ratchet.sh
+        run: ./scripts/comment-ratchet.sh
       # semgrep_code_vuln.rs runs the real `semgrep` binary (no stub).
       - name: Install semgrep
         run: |
-          pipx install semgrep
+          pipx install "semgrep==1.190.0"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
       - name: Pull external lab images
         run: |
           docker pull bkimminich/juice-shop:v17.1.1
           docker pull python:3.12-slim
       - name: Run test suite
-        run: cargo test --workspace
+        run: cargo test --workspace --locked
 
   msrv:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@1.89.0

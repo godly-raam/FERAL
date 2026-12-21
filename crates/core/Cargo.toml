@@ -1,10 +1,13 @@
 [package]
-name = "harness-core"
+name = "feral-core"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Core traits, ledger and orchestrator for the AI security harness"
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Core traits, ledger and orchestrator for FERAL"
 
 [dependencies]
 async-trait.workspace = true

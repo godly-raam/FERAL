@@ -14,10 +14,10 @@ use std::time::Duration;
 use async_trait::async_trait;
 use serde_json::Value;
 
-use harness_auth::{AuthContext, RequestTemplate};
-use harness_core::config::PacingConfig;
-use harness_core::scope::HostRateLimiter;
-use harness_core::tool::{
+use feral_auth::{AuthContext, RequestTemplate};
+use feral_core::config::PacingConfig;
+use feral_core::scope::HostRateLimiter;
+use feral_core::tool::{
     Finding, SecurityTool, ToolCapabilities, ToolError, ToolMode, ToolOutput, ToolTask, VulnClass,
 };
 
@@ -133,7 +133,7 @@ impl HttpTool {
     pub fn with_name(name: impl Into<String>) -> Self {
         Self {
             name: name.into(),
-            client: harness_auth::http::client(),
+            client: feral_auth::http::client(),
             sessions: BTreeMap::new(),
             mode: ToolMode::Active,
             limiter: None,
@@ -404,7 +404,7 @@ mod tests {
         });
         let base = format!("http://{addr}");
 
-        let auth = AuthContext::default().with_role(harness_auth::Role {
+        let auth = AuthContext::default().with_role(feral_auth::Role {
             name: "user_a".to_string(),
             headers: [("Authorization".to_string(), "Bearer good".to_string())]
                 .into_iter()

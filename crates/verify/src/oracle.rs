@@ -1,6 +1,6 @@
 use serde_json::Value;
 
-use harness_core::ledger::LedgerEntry;
+use feral_core::ledger::LedgerEntry;
 
 use crate::diff::{diff_json, identity_hits};
 use crate::http::Probe;
@@ -103,7 +103,7 @@ pub fn probe_success(probe: &Probe) -> bool {
 pub fn first_confirmed(entries: &[LedgerEntry]) -> Option<&LedgerEntry> {
     entries
         .iter()
-        .find(|entry| entry.result == harness_core::ledger::AttemptResult::Confirmed)
+        .find(|entry| entry.result == feral_core::ledger::AttemptResult::Confirmed)
 }
 
 #[cfg(test)]

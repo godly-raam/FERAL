@@ -1,10 +1,10 @@
 use std::sync::Arc;
 
-use harness_adapters_mock::MockTool;
-use harness_core::ledger::{AttemptResult, Ledger};
-use harness_core::orchestrator::{MockPlanner, Orchestrator, ToolRegistry};
-use harness_core::scope::Scope;
-use harness_core::tool::{Finding, VulnClass};
+use feral_adapters_mock::MockTool;
+use feral_core::ledger::{AttemptResult, Ledger};
+use feral_core::orchestrator::{MockPlanner, Orchestrator, ToolRegistry};
+use feral_core::scope::Scope;
+use feral_core::tool::{Finding, VulnClass};
 
 fn registry_with(tool: MockTool) -> ToolRegistry {
     let mut registry = ToolRegistry::new();

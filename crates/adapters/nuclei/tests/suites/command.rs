@@ -1,15 +1,15 @@
 use std::os::unix::fs::PermissionsExt;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use harness_adapters_nuclei::NucleiTool;
-use harness_core::tool::{SecurityTool, ToolError, ToolTask, VulnClass};
+use feral_adapters_nuclei::NucleiTool;
+use feral_core::tool::{SecurityTool, ToolError, ToolTask, VulnClass};
 
 fn temp_dir(label: &str) -> std::path::PathBuf {
     let unique = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .expect("clock")
         .as_nanos();
-    let dir = std::env::temp_dir().join(format!("harness-{label}-{}-{unique}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("feral-{label}-{}-{unique}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("temp dir");
     dir
 }

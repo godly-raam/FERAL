@@ -38,7 +38,7 @@ backend = "mock"
 max_hypotheses = 5
 # provider = "anthropic"          # anthropic | openai_compatible | replay
 # model = "claude-sonnet-4-6"
-# api_key_env = "HARNESS_LLM_API_KEY"
+# api_key_env = "FERAL_LLM_API_KEY"
 #
 # Offline / zero-cost options:
 # provider = "openai_compatible"
@@ -126,7 +126,7 @@ provider = "loopback"
 [[verify.auth.roles]]
 name = "user_a"
 email_template = "feral-user-a-{nonce}@example.test"
-password = "Harness-Passw0rd!"
+password = "Feral-Passw0rd!"
 headers = { Authorization = "Bearer {token}" }
 
 [[verify.auth.roles.login]]
@@ -156,7 +156,7 @@ pointer = "/authentication/umail"
 [[verify.auth.roles]]
 name = "user_b"
 email_template = "feral-user-b-{nonce}@example.test"
-password = "Harness-Passw0rd!"
+password = "Feral-Passw0rd!"
 headers = { Authorization = "Bearer {token}" }
 
 [[verify.auth.roles.login]]

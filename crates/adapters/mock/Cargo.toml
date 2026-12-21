@@ -1,14 +1,17 @@
 [package]
-name = "harness-adapters-mock"
+name = "feral-adapters-mock"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
 description = "Deterministic mock adapter used to prove the orchestrator loop"
 
 [dependencies]
 async-trait.workspace = true
-harness-core = { version = "0.1.0", path = "../../core" }
+feral-core = { version = "0.1.0", path = "../../core" }
 tokio.workspace = true
 
 [lints]

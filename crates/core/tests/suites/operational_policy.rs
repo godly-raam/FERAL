@@ -2,16 +2,16 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use harness_core::config::{PacingConfig, SideEffectMode, SideEffectsConfig};
-use harness_core::ledger::{AttemptResult, Ledger};
-use harness_core::orchestrator::{Hypothesis, Orchestrator, Planner, ToolRegistry};
-use harness_core::scope::{
+use feral_core::config::{PacingConfig, SideEffectMode, SideEffectsConfig};
+use feral_core::ledger::{AttemptResult, Ledger};
+use feral_core::orchestrator::{Hypothesis, Orchestrator, Planner, ToolRegistry};
+use feral_core::scope::{
     guard_request_in, HostRateLimiter, Scope, SideEffectMode as PolicyMode, SideEffectPolicy,
 };
-use harness_core::tool::{
+use feral_core::tool::{
     SecurityTool, ToolCapabilities, ToolError, ToolMode, ToolOutput, ToolTask, VulnClass,
 };
-use harness_core::HarnessError;
+use feral_core::FeralError;
 use serde_json::json;
 
 fn host() -> &'static str {
@@ -86,7 +86,7 @@ struct BroadcastPlanner;
 
 #[async_trait]
 impl Planner for BroadcastPlanner {
-    async fn decompose(&self, _scope: &Scope) -> Result<Vec<Hypothesis>, HarnessError> {
+    async fn decompose(&self, _scope: &Scope) -> Result<Vec<Hypothesis>, FeralError> {
         Ok(vec![Hypothesis::new(
             host(),
             VulnClass::Recon,

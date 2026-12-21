@@ -10,7 +10,7 @@ use uuid::Uuid;
 use crate::attestation::sha256_hex;
 use crate::ledger::{redact_secrets, Ledger};
 use crate::scope::{self, Scope};
-use crate::HarnessError;
+use crate::FeralError;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -65,10 +65,10 @@ impl DeviceExecutor {
         &self.clearance
     }
 
-    pub fn validate_args(&self, args: &[String]) -> Result<(), HarnessError> {
+    pub fn validate_args(&self, args: &[String]) -> Result<(), FeralError> {
         for target in extract_targets(args) {
             scope::guard_in(&target, &self.scope).map_err(|err| {
-                HarnessError::Config(format!(
+                FeralError::Config(format!(
                     "system clearance scope guard refused '{target}': {err}"
                 ))
             })?;
@@ -81,16 +81,16 @@ impl DeviceExecutor {
         binary: &str,
         args: &[String],
         ledger: &Ledger,
-    ) -> Result<DeviceOutput, HarnessError> {
+    ) -> Result<DeviceOutput, FeralError> {
         let now = OffsetDateTime::now_utc();
         if let Some(violation) = self.scope.time_violation(now) {
-            return Err(HarnessError::Config(format!(
+            return Err(FeralError::Config(format!(
                 "system clearance authorization policy: {violation}"
             )));
         }
         match self.clearance.level {
             ClearanceLevel::None => {
-                return Err(HarnessError::Config(
+                return Err(FeralError::Config(
                     "system.clearance level is none: host execution refused".to_string(),
                 ))
             }
@@ -101,7 +101,7 @@ impl DeviceExecutor {
                     .iter()
                     .any(|candidate| candidate == binary);
                 if !allowed {
-                    return Err(HarnessError::Config(format!(
+                    return Err(FeralError::Config(format!(
                         "binary '{binary}' is not in system_clearance.allowed_binaries"
                     )));
                 }
@@ -121,10 +121,10 @@ impl DeviceExecutor {
             std::io::stdin()
                 .lock()
                 .read_line(&mut line)
-                .map_err(|err| HarnessError::Config(format!("clearance prompt failed: {err}")))?;
+                .map_err(|err| FeralError::Config(format!("clearance prompt failed: {err}")))?;
             let answer = line.trim().to_ascii_lowercase();
             if answer != "y" && answer != "yes" {
-                return Err(HarnessError::Config(
+                return Err(FeralError::Config(
                     "interactive clearance refused by operator".to_string(),
                 ));
             }
@@ -146,7 +146,7 @@ impl DeviceExecutor {
         {
             Ok(Ok(output)) => output,
             Ok(Err(err)) => {
-                return Err(HarnessError::Config(format!(
+                return Err(FeralError::Config(format!(
                     "device command '{binary}' failed to start: {err}"
                 )))
             }
@@ -154,7 +154,7 @@ impl DeviceExecutor {
                 ledger
                     .record_device_action(binary, &sanitized, None, "")
                     .await?;
-                return Err(HarnessError::Config(format!(
+                return Err(FeralError::Config(format!(
                     "device command '{binary}' timed out after {}s",
                     self.clearance.max_runtime_secs
                 )));

@@ -1,10 +1,10 @@
 use std::path::Path;
 use std::time::Duration;
 
-use harness_core::tool::VulnClass;
-use harness_verify::{CallbackVerifier, Candidate, ProofKind, Sandbox, Verdict, Verifier};
+use feral_core::tool::VulnClass;
+use feral_verify::{CallbackVerifier, Candidate, ProofKind, Sandbox, Verdict, Verifier};
 
-const IMAGE: &str = "harness-ssrf-lab:v1";
+const IMAGE: &str = "feral-ssrf-lab:v1";
 
 fn candidate(location: &str, technique: &str) -> Candidate {
     Candidate {

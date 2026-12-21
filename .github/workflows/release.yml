@@ -7,15 +7,49 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  verify:
+    name: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Supply-chain policy
+        uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check
+          arguments: --all-features
+      - name: Format
+        run: cargo fmt --all --check
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Comment ratchet
+        run: ./scripts/comment-ratchet.sh
+      - name: Install semgrep
+        run: |
+          pipx install "semgrep==1.190.0"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: Pull external lab images
+        run: |
+          docker pull bkimminich/juice-shop:v17.1.1
+          docker pull python:3.12-slim
+      - name: Tests
+        run: cargo test --workspace --locked
+
   build:
     name: build ${{ matrix.target }}
+    needs: verify
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -35,7 +69,7 @@ jobs:
         with:
           key: ${{ matrix.target }}
       - name: Build
-        run: cargo build --release --locked -p harness-cli --target ${{ matrix.target }}
+        run: cargo build --release --locked -p feral-cli --target ${{ matrix.target }}
       - name: Package
         env:
           TARGET: ${{ matrix.target }}
@@ -45,10 +79,10 @@ jobs:
           archive="feral-${VERSION}-${TARGET}.tar.gz"
           mkdir -p dist
           tar -czf "dist/${archive}" \
-            -C "${GITHUB_WORKSPACE}/target/${TARGET}/release" harness \
+            -C "${GITHUB_WORKSPACE}/target/${TARGET}/release" feral \
             -C "${GITHUB_WORKSPACE}" README.md LICENSE SECURITY.md
           tar -tzf "dist/${archive}"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: feral-${{ github.ref_name }}-${{ matrix.target }}
           path: dist/*.tar.gz
@@ -60,8 +94,11 @@ jobs:
     needs: build
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: dist
           merge-multiple: true
@@ -72,7 +109,7 @@ jobs:
           sha256sum *.tar.gz | tee SHA256SUMS
           sha256sum -c SHA256SUMS
       - name: Publish release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ github.ref_name }}
           generate_release_notes: true

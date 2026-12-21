@@ -25,7 +25,7 @@ auth:
   roles:
     - name: user_a
       email_template: "feral-a-1734@example.test"
-      password: "Harness-Passw0rd!"
+      password: "Feral-Passw0rd!"
       headers:
         Authorization: "Bearer {token}"
       login:
@@ -39,7 +39,7 @@ auth:
           pointer: /token
     - name: user_b
       email_template: "feral-b-1734@example.test"
-      password: "Harness-Passw0rd!"
+      password: "Feral-Passw0rd!"
       headers:
         Authorization: "Bearer {token}"
       login:

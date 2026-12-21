@@ -6,8 +6,8 @@ use async_trait::async_trait;
 use serde_json::Value;
 use tokio::process::Command;
 
-use harness_core::fsutil::truncate;
-use harness_core::tool::{
+use feral_core::fsutil::truncate;
+use feral_core::tool::{
     Finding, SecurityTool, ToolCapabilities, ToolError, ToolMode, ToolOutput, ToolTask, VulnClass,
 };
 
@@ -334,9 +334,9 @@ mod tests {
     use super::*;
 
     const RESULTS: &[u8] = br#"{"results":[
-{"check_id":"harness.python.command-injection-shell-true","path":"vuln_app.py","start":{"line":9,"col":5},"end":{"line":9,"col":45},"extra":{"message":"User-controlled string passed to subprocess with shell=True.","severity":"ERROR","metadata":{"category":"security","vulnerability_class":["Command Injection"],"cwe":["CWE-78: Improper Neutralization of Special Elements used in an OS Command"],"confidence":"HIGH"}}},
+{"check_id":"feral.python.command-injection-shell-true","path":"vuln_app.py","start":{"line":9,"col":5},"end":{"line":9,"col":45},"extra":{"message":"User-controlled string passed to subprocess with shell=True.","severity":"ERROR","metadata":{"category":"security","vulnerability_class":["Command Injection"],"cwe":["CWE-78: Improper Neutralization of Special Elements used in an OS Command"],"confidence":"HIGH"}}},
 {"check_id":"python.lang.security.audit.hardcoded-password","path":"vuln_app.py","start":{"line":5,"col":1},"extra":{"message":"Hardcoded credential.","severity":"WARNING","metadata":{"category":"security","cwe":["CWE-798: Use of Hard-coded Credentials"]}}},
-{"check_id":"harness.python.unsafe-pickle-load","path":"loader.py","start":{"line":3,"col":1},"extra":{"message":"Untrusted pickle.","severity":"ERROR","metadata":{"category":"security","cwe":["CWE-502: Deserialization of Untrusted Data"]}}},
+{"check_id":"feral.python.unsafe-pickle-load","path":"loader.py","start":{"line":3,"col":1},"extra":{"message":"Untrusted pickle.","severity":"ERROR","metadata":{"category":"security","cwe":["CWE-502: Deserialization of Untrusted Data"]}}},
 {"check_id":"python.lang.best-practice.unused-import","path":"clean_app.py","start":{"line":2,"col":1},"extra":{"message":"unused import","severity":"INFO","metadata":{"category":"best-practice"}}}
 ],"errors":[]}"#;
 
@@ -348,7 +348,7 @@ mod tests {
         assert_eq!(findings[0].vuln_class, VulnClass::Rce);
         assert_eq!(
             findings[0].location,
-            "vuln_app.py:9#semgrep:harness.python.command-injection-shell-true"
+            "vuln_app.py:9#semgrep:feral.python.command-injection-shell-true"
         );
         assert!(findings[0].evidence.contains("cwe=CWE-78"));
         assert_eq!(findings[0].confidence, 0.7);

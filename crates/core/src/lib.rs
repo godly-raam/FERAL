@@ -16,4 +16,4 @@ pub mod subagent;
 pub mod task_graph;
 pub mod tool;
 
-pub use error::HarnessError;
+pub use error::FeralError;

@@ -4,13 +4,13 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use time::OffsetDateTime;
 
-use harness_core::chain::ChainSetup;
-use harness_core::ledger::{Ledger, ResourceObject};
-use harness_core::resource_graph::resource_type_of;
-use harness_core::scope::{guard_in, Scope};
-use harness_core::tool::VulnClass;
+use feral_core::chain::ChainSetup;
+use feral_core::ledger::{Ledger, ResourceObject};
+use feral_core::resource_graph::resource_type_of;
+use feral_core::scope::{guard_in, Scope};
+use feral_core::tool::VulnClass;
 
-use harness_auth::Extractor;
+use feral_auth::Extractor;
 
 use crate::auth::{AuthContext, RequestTemplate, Role, ANON, REQUEST_TIMEOUT};
 use crate::diff::{diff_json, identity_hits};
@@ -84,7 +84,7 @@ impl ObjectBucket {
         resource_type: &str,
         role: &str,
         object_id: &str,
-    ) -> Result<bool, harness_core::HarnessError> {
+    ) -> Result<bool, feral_core::FeralError> {
         if !self.record(resource_type, role, object_id) {
             return Ok(false);
         }
@@ -374,7 +374,7 @@ impl ChainVerifier {
         )
         .await
         .map_err(|err| match err {
-            harness_auth::AuthError::Tarpit(reason) => {
+            feral_auth::AuthError::Tarpit(reason) => {
                 VerifyError::Tarpit(format!("{label}: {reason}"))
             }
             other => VerifyError::Response(format!("{label} request failed: {other}")),
@@ -525,7 +525,7 @@ impl Verifier for ChainVerifier {
             }
         }
         let _mutation_lease =
-            harness_core::scope::acquire_mutation_lease(&attack_template.method, &attack_url).await;
+            feral_core::scope::acquire_mutation_lease(&attack_template.method, &attack_url).await;
 
         let anon = match self
             .send(auth, base, &attack_template, ANON, "anonymous control")

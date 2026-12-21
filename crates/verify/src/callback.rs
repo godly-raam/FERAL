@@ -15,9 +15,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use uuid::Uuid;
 
-use harness_core::config::OastConfig;
-use harness_core::ledger::{local_probe_marker, Ledger};
-use harness_core::tool::VulnClass;
+use feral_core::config::OastConfig;
+use feral_core::ledger::{local_probe_marker, Ledger};
+use feral_core::tool::VulnClass;
 
 use crate::auth::{RequestTemplate, Role, REQUEST_TIMEOUT};
 use crate::engine::{Candidate, TargetContext, Verifier};

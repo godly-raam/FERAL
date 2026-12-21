@@ -2,8 +2,8 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 
-use harness_core::ledger::{local_probe_marker, Ledger};
-use harness_core::tool::VulnClass;
+use feral_core::ledger::{local_probe_marker, Ledger};
+use feral_core::tool::VulnClass;
 
 use crate::auth::REQUEST_TIMEOUT;
 use crate::callback::CallbackListener;

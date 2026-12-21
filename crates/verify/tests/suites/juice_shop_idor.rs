@@ -2,10 +2,10 @@ use crate::support;
 
 use std::time::Duration;
 
-use harness_verify::AuthContext;
+use feral_verify::AuthContext;
 
-use harness_core::tool::VulnClass;
-use harness_verify::{Candidate, IdorVerifier, ProofKind, Sandbox, Verdict, Verifier};
+use feral_core::tool::VulnClass;
+use feral_verify::{Candidate, IdorVerifier, ProofKind, Sandbox, Verdict, Verifier};
 
 fn candidate(location: &str, technique: &str) -> Candidate {
     Candidate {

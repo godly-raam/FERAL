@@ -7,7 +7,7 @@ use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::error::HarnessError;
+use crate::error::FeralError;
 use crate::ledger::{redact_secrets, AttackSurface, Ledger, LlmTrace};
 use crate::orchestrator::{route_template, Hypothesis, Planner};
 use crate::scope::Scope;
@@ -78,7 +78,7 @@ pub struct LlmCompletion {
 pub trait LlmProvider: Send + Sync {
     fn name(&self) -> &str;
 
-    async fn complete(&self, request: LlmRequest) -> Result<LlmCompletion, HarnessError>;
+    async fn complete(&self, request: LlmRequest) -> Result<LlmCompletion, FeralError>;
 
     fn tokens_used(&self) -> u64 {
         0
@@ -127,7 +127,7 @@ impl LlmProvider for AnthropicProvider {
         self.tokens_used.load(Ordering::Relaxed)
     }
 
-    async fn complete(&self, request: LlmRequest) -> Result<LlmCompletion, HarnessError> {
+    async fn complete(&self, request: LlmRequest) -> Result<LlmCompletion, FeralError> {
         let request = request.redacted();
         let body = json!({
             "model": self.model,
@@ -154,13 +154,13 @@ impl LlmProvider for AnthropicProvider {
             .json(&body)
             .send()
             .await
-            .map_err(|err| HarnessError::Llm(format!("transport error: {err}")))?;
+            .map_err(|err| FeralError::Llm(format!("transport error: {err}")))?;
 
         let status = response.status();
         if !status.is_success() {
             let raw = response.text().await.unwrap_or_default();
             let snippet: String = raw.chars().take(500).collect();
-            return Err(HarnessError::Llm(format!(
+            return Err(FeralError::Llm(format!(
                 "HTTP {} from Messages API: {snippet}",
                 status.as_u16()
             )));
@@ -169,7 +169,7 @@ impl LlmProvider for AnthropicProvider {
         let payload: Value = response
             .json()
             .await
-            .map_err(|err| HarnessError::Llm(format!("invalid JSON response: {err}")))?;
+            .map_err(|err| FeralError::Llm(format!("invalid JSON response: {err}")))?;
 
         let used = payload
             .pointer("/usage/input_tokens")
@@ -184,7 +184,7 @@ impl LlmProvider for AnthropicProvider {
         let blocks = payload
             .get("content")
             .and_then(Value::as_array)
-            .ok_or_else(|| HarnessError::Planner("response has no content blocks".to_string()))?;
+            .ok_or_else(|| FeralError::Planner("response has no content blocks".to_string()))?;
 
         let mut text = String::new();
         for block in blocks {
@@ -194,7 +194,7 @@ impl LlmProvider for AnthropicProvider {
                         == Some(request.tool_name.as_str()) =>
                 {
                     let input = block.get("input").cloned().ok_or_else(|| {
-                        HarnessError::Planner("tool_use block has no input".to_string())
+                        FeralError::Planner("tool_use block has no input".to_string())
                     })?;
                     return Ok(LlmCompletion {
                         tool_input: Some(input),
@@ -267,7 +267,7 @@ impl LlmProvider for OpenAiCompatibleProvider {
         self.tokens_used.load(Ordering::Relaxed)
     }
 
-    async fn complete(&self, request: LlmRequest) -> Result<LlmCompletion, HarnessError> {
+    async fn complete(&self, request: LlmRequest) -> Result<LlmCompletion, FeralError> {
         let request = request.redacted();
         let body = json!({
             "model": self.model,
@@ -301,12 +301,12 @@ impl LlmProvider for OpenAiCompatibleProvider {
             .json(&body)
             .send()
             .await
-            .map_err(|err| HarnessError::Llm(format!("transport error: {err}")))?;
+            .map_err(|err| FeralError::Llm(format!("transport error: {err}")))?;
 
         let status = response.status();
         if !status.is_success() {
             let raw = response.text().await.unwrap_or_default();
-            return Err(HarnessError::Llm(format!(
+            return Err(FeralError::Llm(format!(
                 "HTTP {} from chat/completions: {}",
                 status.as_u16(),
                 raw.chars().take(500).collect::<String>()
@@ -316,7 +316,7 @@ impl LlmProvider for OpenAiCompatibleProvider {
         let payload: Value = response
             .json()
             .await
-            .map_err(|err| HarnessError::Llm(format!("invalid JSON response: {err}")))?;
+            .map_err(|err| FeralError::Llm(format!("invalid JSON response: {err}")))?;
 
         let used = payload
             .pointer("/usage/total_tokens")
@@ -326,7 +326,7 @@ impl LlmProvider for OpenAiCompatibleProvider {
 
         let message = payload
             .pointer("/choices/0/message")
-            .ok_or_else(|| HarnessError::Planner("response has no choices[0].message".into()))?;
+            .ok_or_else(|| FeralError::Planner("response has no choices[0].message".into()))?;
 
         if let Some(calls) = message.get("tool_calls").and_then(Value::as_array) {
             for call in calls {
@@ -338,11 +338,9 @@ impl LlmProvider for OpenAiCompatibleProvider {
                 let arguments = function
                     .get("arguments")
                     .and_then(Value::as_str)
-                    .ok_or_else(|| {
-                        HarnessError::Planner("tool call has no arguments".to_string())
-                    })?;
+                    .ok_or_else(|| FeralError::Planner("tool call has no arguments".to_string()))?;
                 let input: Value = serde_json::from_str(arguments).map_err(|err| {
-                    HarnessError::Planner(format!("tool arguments are not JSON: {err}"))
+                    FeralError::Planner(format!("tool arguments are not JSON: {err}"))
                 })?;
                 return Ok(LlmCompletion {
                     tool_input: Some(input),
@@ -450,22 +448,22 @@ pub struct ReplayProvider {
 }
 
 impl ReplayProvider {
-    pub fn from_file(path: impl AsRef<Path>) -> Result<Self, HarnessError> {
+    pub fn from_file(path: impl AsRef<Path>) -> Result<Self, FeralError> {
         let path = path.as_ref();
         let raw = std::fs::read_to_string(path).map_err(|err| {
-            HarnessError::Config(format!(
+            FeralError::Config(format!(
                 "cannot read replay cassette {}: {err}",
                 path.display()
             ))
         })?;
         let parsed: Value = serde_json::from_str(&raw).map_err(|err| {
-            HarnessError::Config(format!("invalid replay cassette {}: {err}", path.display()))
+            FeralError::Config(format!("invalid replay cassette {}: {err}", path.display()))
         })?;
         let entries = parsed
             .get("responses")
             .and_then(Value::as_array)
             .ok_or_else(|| {
-                HarnessError::Config(format!(
+                FeralError::Config(format!(
                     "replay cassette {} has no responses array",
                     path.display()
                 ))
@@ -478,7 +476,7 @@ impl ReplayProvider {
                 .or_else(|| entry.get("input"))
                 .cloned();
             if tool_input.is_none() {
-                return Err(HarnessError::Config(format!(
+                return Err(FeralError::Config(format!(
                     "replay cassette {} has an entry without tool_input",
                     path.display()
                 )));
@@ -522,10 +520,10 @@ impl LlmProvider for ReplayProvider {
         "replay"
     }
 
-    async fn complete(&self, request: LlmRequest) -> Result<LlmCompletion, HarnessError> {
+    async fn complete(&self, request: LlmRequest) -> Result<LlmCompletion, FeralError> {
         let index = self.next.fetch_add(1, Ordering::SeqCst);
         let Some(completion) = self.responses.get(index).cloned() else {
-            return Err(HarnessError::Llm(format!(
+            return Err(FeralError::Llm(format!(
                 "replay cassette exhausted: no recorded response for tool '{}'",
                 request.tool_name
             )));
@@ -536,7 +534,7 @@ impl LlmProvider for ReplayProvider {
 
 fn system_prompt(max_hypotheses: usize, skills: &str, creativity: Creativity) -> String {
     let mut prompt = format!(
-        "You are the planning stage of an authorized security verification harness. \
+        "You are the planning stage of FERAL, an authorized security verification harness. \
 Decompose the engagement's current attack surface into a small, ranked set of concrete, testable hypotheses.\n\n\
 Rules:\n\
 - Use only the targets listed by the operator, verbatim. Never invent hosts or URLs.\n\
@@ -548,7 +546,7 @@ Rules:\n\
 Always answer with the tool call, never with prose. "
     );
     prompt.push_str(
-        "Scope allowlists, request rate limits and destructive-method blocks are enforced by deterministic policy in the harness; do not add your own caveats.",
+        "Scope allowlists, request rate limits and destructive-method blocks are enforced by deterministic policy in FERAL; do not add your own caveats.",
     );
     if creativity == Creativity::Creative {
         prompt.push_str(
@@ -669,13 +667,11 @@ Produce at most {max_hypotheses} ranked hypotheses."
     }
 }
 
-fn parse_hypotheses(input: &Value, max_hypotheses: usize) -> Result<Vec<Hypothesis>, HarnessError> {
+fn parse_hypotheses(input: &Value, max_hypotheses: usize) -> Result<Vec<Hypothesis>, FeralError> {
     let items = input
         .get("hypotheses")
         .and_then(Value::as_array)
-        .ok_or_else(|| {
-            HarnessError::Planner(format!("{TOOL_NAME} input has no hypotheses array"))
-        })?;
+        .ok_or_else(|| FeralError::Planner(format!("{TOOL_NAME} input has no hypotheses array")))?;
 
     let mut hypotheses = Vec::with_capacity(items.len());
     for item in items {
@@ -684,13 +680,13 @@ fn parse_hypotheses(input: &Value, max_hypotheses: usize) -> Result<Vec<Hypothes
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|target| !target.is_empty())
-            .ok_or_else(|| HarnessError::Planner("hypothesis is missing a target".to_string()))?;
+            .ok_or_else(|| FeralError::Planner("hypothesis is missing a target".to_string()))?;
         let class_raw = item
             .get("vuln_class")
             .and_then(Value::as_str)
-            .ok_or_else(|| HarnessError::Planner("hypothesis is missing vuln_class".to_string()))?;
+            .ok_or_else(|| FeralError::Planner("hypothesis is missing vuln_class".to_string()))?;
         let class = VulnClass::from_str(class_raw).map_err(|_| {
-            HarnessError::Planner(format!("unknown vuln_class from planner: {class_raw}"))
+            FeralError::Planner(format!("unknown vuln_class from planner: {class_raw}"))
         })?;
 
         let method = item
@@ -847,7 +843,7 @@ impl LlmPlanner {
         scope: &Scope,
         surface: &AttackSurface,
         skills: &SkillSet,
-    ) -> Result<Vec<Hypothesis>, HarnessError> {
+    ) -> Result<Vec<Hypothesis>, FeralError> {
         let signals = surface.signals();
         let skill_context = skills.prompt_context(&signals, MAX_SKILL_CHARS);
         let request = build_request(
@@ -894,7 +890,7 @@ impl LlmPlanner {
                 latency_ms,
             )
             .await;
-            return Err(HarnessError::Planner(format!(
+            return Err(FeralError::Planner(format!(
                 "{} did not produce a tool call: {}",
                 self.provider.name(),
                 completion.text.unwrap_or_default()
@@ -927,7 +923,7 @@ impl LlmPlanner {
                 latency_ms,
             )
             .await;
-            return Err(HarnessError::Planner(
+            return Err(FeralError::Planner(
                 "planner produced no in-scope hypotheses".to_string(),
             ));
         }
@@ -946,7 +942,7 @@ impl LlmPlanner {
 
 #[async_trait]
 impl Planner for LlmPlanner {
-    async fn decompose(&self, scope: &Scope) -> Result<Vec<Hypothesis>, HarnessError> {
+    async fn decompose(&self, scope: &Scope) -> Result<Vec<Hypothesis>, FeralError> {
         self.request(scope, &AttackSurface::default(), &SkillSet::default())
             .await
     }
@@ -956,7 +952,7 @@ impl Planner for LlmPlanner {
         scope: &Scope,
         surface: &AttackSurface,
         skills: &SkillSet,
-    ) -> Result<Vec<Hypothesis>, HarnessError> {
+    ) -> Result<Vec<Hypothesis>, FeralError> {
         self.request(scope, surface, skills).await
     }
 

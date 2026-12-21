@@ -1,14 +1,14 @@
 use std::path::Path;
 
-use harness_auth::{AuthContext, RequestTemplate};
-use harness_core::config::EngagementConfig;
-use harness_core::ledger::{
+use feral_auth::{AuthContext, RequestTemplate};
+use feral_core::config::EngagementConfig;
+use feral_core::ledger::{
     split_ledger_location, ConfirmedProof, Ledger, RetestOutcome, RetestRecord,
 };
-use harness_core::scope::{self, HostRateLimiter, Scope};
-use harness_core::tool::VulnClass;
-use harness_core::HarnessError;
-use harness_verify::{
+use feral_core::scope::{self, HostRateLimiter, Scope};
+use feral_core::tool::VulnClass;
+use feral_core::FeralError;
+use feral_verify::{
     AuthBypassVerifier, CallbackVerifier, Candidate, ChainVerifier, CodeExecVerifier, IdorVerifier,
     ProofArtifact, TargetContext, Verdict, Verifier, VerifyError,
 };
@@ -19,9 +19,9 @@ pub(crate) async fn run(
     proof: Option<&str>,
     all: bool,
     json: bool,
-) -> Result<bool, HarnessError> {
+) -> Result<bool, FeralError> {
     if proof.is_none() && !all {
-        return Err(HarnessError::Config(
+        return Err(FeralError::Config(
             "retest needs a proof id or --all".to_string(),
         ));
     }
@@ -38,17 +38,17 @@ pub(crate) async fn run(
         .map(f64::from)
         .or(config.agents.requests_per_second);
     let auth = AuthContext::from_config(&config.verify.auth)
-        .map_err(|err| HarnessError::Config(format!("auth roles: {err}")))?
+        .map_err(|err| FeralError::Config(format!("auth roles: {err}")))?
         .with_pacing(&config.pacing, rate)
         .with_side_effects(config.side_effects.policy());
     let scope = Scope::new(config.scope.targets.clone())
         .with_exclude(config.scope.exclude.clone())
         .with_rate_limit(config.scope.max_requests_per_sec)
-        .with_authorization(config.scope.authorization().map_err(HarnessError::Config)?)
+        .with_authorization(config.scope.authorization().map_err(FeralError::Config)?)
         .with_destructive(config.scope.allow_destructive)
         .with_side_effects(config.side_effects.policy());
     if let Some(violation) = scope.time_violation(time::OffsetDateTime::now_utc()) {
-        return Err(HarnessError::Config(format!(
+        return Err(FeralError::Config(format!(
             "engagement authorization policy: {violation}"
         )));
     }
@@ -71,30 +71,30 @@ async fn select(
     ledger: &Ledger,
     proof: Option<&str>,
     all: bool,
-) -> Result<Vec<ConfirmedProof>, HarnessError> {
+) -> Result<Vec<ConfirmedProof>, FeralError> {
     if all {
         let items = ledger.confirmed_proofs().await?;
         if items.is_empty() {
-            return Err(HarnessError::Config(
+            return Err(FeralError::Config(
                 "ledger has no confirmed proofs to retest".to_string(),
             ));
         }
         return Ok(items);
     }
     let Some(selector) = proof else {
-        return Err(HarnessError::Config(
+        return Err(FeralError::Config(
             "retest needs a proof id or --all".to_string(),
         ));
     };
     let id = uuid::Uuid::parse_str(selector.trim())
-        .map_err(|err| HarnessError::Config(format!("proof id '{selector}': {err}")))?;
+        .map_err(|err| FeralError::Config(format!("proof id '{selector}': {err}")))?;
     if let Some(item) = ledger.confirmed_proof(id).await? {
         return Ok(vec![item]);
     }
     if let Some(item) = ledger.proof_for_finding(id).await? {
         return Ok(vec![item]);
     }
-    Err(HarnessError::Config(format!(
+    Err(FeralError::Config(format!(
         "no confirmed proof or finding matches '{selector}'"
     )))
 }
@@ -105,7 +105,7 @@ pub(crate) async fn retest_proof(
     scope: &Scope,
     rate: &HostRateLimiter,
     item: ConfirmedProof,
-) -> Result<RetestRecord, HarnessError> {
+) -> Result<RetestRecord, FeralError> {
     if let Some(violation) =
         scope.policy_violation(item.finding.hypothesis, time::OffsetDateTime::now_utc())
     {
@@ -286,7 +286,7 @@ async fn dispatch_verifier(
 }
 
 fn confirmed_summary(
-    original: &harness_core::ledger::ProofRecord,
+    original: &feral_core::ledger::ProofRecord,
     artifact: &ProofArtifact,
 ) -> String {
     let mut parts = vec!["still reproduces".to_string()];
@@ -325,7 +325,7 @@ fn status_of(text: &str) -> Option<String> {
 }
 
 async fn reachable(url: &str) -> Result<(), String> {
-    let client = harness_auth::http::client();
+    let client = feral_auth::http::client();
     match client.get(url).send().await {
         Ok(response) if response.status().is_server_error() => {
             Err(format!("target returned HTTP {}", response.status()))
@@ -358,11 +358,11 @@ fn origin(location: &str, fallback: &str) -> String {
     }
 }
 
-fn report(records: &[RetestRecord], json: bool) -> Result<(), HarnessError> {
+fn report(records: &[RetestRecord], json: bool) -> Result<(), FeralError> {
     if json {
         let values: Vec<serde_json::Value> = records.iter().map(record_json).collect();
         let rendered = serde_json::to_string_pretty(&values)
-            .map_err(|err| HarnessError::Config(format!("retest json: {err}")))?;
+            .map_err(|err| FeralError::Config(format!("retest json: {err}")))?;
         println!("{rendered}");
         return Ok(());
     }
@@ -407,7 +407,7 @@ fn record_json(record: &RetestRecord) -> serde_json::Value {
         "outcome": record.outcome.as_str(),
         "summary": record.summary,
         "error_detail": record.error_detail,
-        "created_at": harness_core::ledger::rfc3339(record.created_at),
+        "created_at": feral_core::ledger::rfc3339(record.created_at),
     })
 }
 
@@ -423,9 +423,9 @@ mod tests {
     use axum::http::{HeaderMap, StatusCode};
     use axum::routing::get;
     use axum::{Json, Router};
-    use harness_auth::Role;
-    use harness_core::ledger::{AttemptResult, LedgerEntry, ProofRecord};
-    use harness_core::scope::Authorization;
+    use feral_auth::Role;
+    use feral_core::ledger::{AttemptResult, LedgerEntry, ProofRecord};
+    use feral_core::scope::Authorization;
     use serde_json::{json, Value};
 
     use super::*;
@@ -685,7 +685,7 @@ mod tests {
 
     #[tokio::test]
     async fn setup_candidates_route_to_the_chain_verifier() {
-        use harness_core::chain::ChainSetup;
+        use feral_core::chain::ChainSetup;
 
         let ledger = Ledger::in_memory().await.expect("ledger");
         let router = Router::new()
