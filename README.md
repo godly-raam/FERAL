@@ -1,17 +1,18 @@
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/feral-hero-dark.svg">
-    <img alt="FERAL: a fluffy pixel-art mascot on a scope leash beside the FERAL wordmark and proof pipeline" src="assets/feral-hero-light.svg" width="880">
+    <source media="(prefers-color-scheme: dark)" srcset="assets/feral-hero-dark.gif">
+    <img alt="Animated pixel-art hero: FERAL, an ember fox mascot in an emerald scarf with a gold star badge, blinks and wags her tail beside the FERAL wordmark and the four-step proof gate" src="assets/feral-hero-light.gif" width="900">
   </picture>
 </p>
 
 <h3 align="center">Security findings need independent proof, not LLM self-report.</h3>
 <p align="center">
   One Rust binary. Candidates go in; a proof artifact or a written reason comes out.<br>
-  The wildcat stays on a leash.
+  The fox stays on a leash.
 </p>
 
 <p align="center">
+  <a href="#mascot">Mascot</a> ·
   <a href="#install">Install</a> ·
   <a href="#try-it">Try it</a> ·
   <a href="#how-it-works">How it works</a> ·
@@ -24,6 +25,18 @@ FERAL takes candidates from an LLM, scanner, or agent and confirms them only whe
 
 <p align="center">
   <img src="assets/feral-divider.svg" alt="" width="760">
+</p>
+
+## Mascot
+
+<p align="center">
+  <img src="assets/feral-mascot.gif" alt="Animated pixel-art portrait of FERAL, an ember fox with big emerald eyes, teal inner ears, a gold star hair clip, an emerald scarf, a gold star badge, and a gold chain leash" width="300">
+</p>
+
+<p align="center">
+  <strong>FERAL</strong> is the ember fox of the proof gate. She hunts candidates, wears the emerald scarf of a proof keeper,<br>
+  and keeps her gold star badge bright. She can propose anything. The scope leash stays on her collar,<br>
+  and the gate opens only when replay returns a proof artifact.
 </p>
 
 ## Install
@@ -59,12 +72,12 @@ For your own target, start from [configs/engagement.example.toml](configs/engage
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/feral-flow-dark.svg">
-    <img alt="Animated FERAL proof gate: scope, hunt, replay, then proof or reason" src="assets/feral-flow-light.svg" width="880">
+    <source media="(prefers-color-scheme: dark)" srcset="assets/feral-flow-dark.gif">
+    <img alt="Animated pixel-art FERAL proof gate: the fox mascot hops across four cards for scope, hunt, replay, and proof or reason" src="assets/feral-flow-light.gif" width="900">
   </picture>
 </p>
 
-The wildcat is the planner: it can propose anything. The leash is the scope policy: it cannot leave the named targets. The proof gate is the only way a candidate becomes `confirmed`.
+The fox is the planner: she can propose anything. The leash is the scope policy: she cannot leave the named targets. The proof gate is the only way a candidate becomes `confirmed`.
 
 1. **Propose:** a planner, scanner, imported spec, SARIF file, or MCP client supplies a candidate target, class, and technique.
 2. **Guard:** Rust scope and policy checks run before any adapter or verifier. They enforce named targets and exclusions, disallowed classes, authorization expiry, testing window, destructive-method blocking, and per-host rate limits. See [ADR 0009](docs/adr/0009-rust-enforced-scope-policy.md).
@@ -96,8 +109,8 @@ There is no crash row because no crash verifier is shipped. Confirmed findings i
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/feral-metrics-dark.svg">
-    <img alt="Pixel-art scorecards for the Juice Shop live, OWASP crAPI replay, and DVGA mock runs, plus the engineering footprint" src="assets/feral-metrics-light.svg" width="880">
+    <source media="(prefers-color-scheme: dark)" srcset="assets/feral-metrics-dark.png">
+    <img alt="Pixel-art scorecards for the Juice Shop live, OWASP crAPI replay, and DVGA mock runs, plus the engineering footprint" src="assets/feral-metrics-light.png" width="880">
   </picture>
 </p>
 
