@@ -11,7 +11,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use feral_core::ledger::Ledger;
 use serde_json::{json, Value};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::process::{Child, Command};
 
@@ -82,13 +82,7 @@ fn config_toml(target: &str, extra: &str, ledger: &Path) -> String {
     )
 }
 
-fn free_loopback_addr() -> SocketAddr {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("reserve port");
-    listener.local_addr().expect("reserved addr")
-}
-
 async fn spawn_proxy(config: &Path, token_env: Option<&str>) -> (Child, SocketAddr) {
-    let address = free_loopback_addr();
     let mut command = Command::new(env!("CARGO_BIN_EXE_feral"));
     command
         .args([
@@ -96,24 +90,43 @@ async fn spawn_proxy(config: &Path, token_env: Option<&str>) -> (Child, SocketAd
             "--config",
             config.to_str().expect("config path"),
             "--bind",
-            &address.to_string(),
+            "127.0.0.1:0",
         ])
         .env_remove("FERAL_PROXY_TOKEN")
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true);
     if let Some(token) = token_env {
         command.env("FERAL_PROXY_TOKEN", token);
     }
     let mut child = command.spawn().expect("spawn proxy");
-    for _ in 0..120 {
-        if TcpStream::connect(address).await.is_ok() {
-            return (child, address);
+    let stdout = child.stdout.take().expect("proxy stdout");
+    let mut lines = BufReader::new(stdout).lines();
+    let line = match tokio::time::timeout(Duration::from_secs(15), lines.next_line()).await {
+        Ok(Ok(Some(line))) => line,
+        Ok(Ok(None)) => {
+            let _ = child.kill().await;
+            panic!("proxy exited before reporting its listen address");
         }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-    let _ = child.kill().await;
-    panic!("proxy did not start on {address}");
+        Ok(Err(err)) => {
+            let _ = child.kill().await;
+            panic!("proxy startup output failed: {err}");
+        }
+        Err(_) => {
+            let _ = child.kill().await;
+            panic!("proxy did not report its listen address in time");
+        }
+    };
+    let Some(address) = line
+        .split("http://")
+        .nth(1)
+        .and_then(|value| value.split_whitespace().next())
+        .and_then(|value| value.parse::<SocketAddr>().ok())
+    else {
+        let _ = child.kill().await;
+        panic!("proxy reported an invalid listen address: {line}");
+    };
+    (child, address)
 }
 
 async fn stop_proxy(mut child: Child) {
