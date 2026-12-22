@@ -79,8 +79,20 @@ enabled = ["mock"]
 [budget]
 # Hard caps checked before every dispatch; unset = unlimited. In-flight tasks
 # reserve a lease, so concurrency is bounded by the cap instead of serialized.
+# Example cost cap: USD 25.00 per engagement. Set to 0.0 to disable paid LLM
+# calls; omit max_cost_usd for no USD cap.
+max_cost_usd = 25.0
+warn_at_ratio = 0.8
 # max_tokens = 250000
 # max_tool_invocations = 40
+#
+# Built-in model prices live in prices.json (dated as_of 2025-06-01). Models
+# not listed there fail closed until an explicit override is added below or
+# --allow-unpriced-model is passed (unpriced calls are recorded at USD 0).
+# [budget.model_prices."claude-sonnet-4-6"]
+# input_per_mtok = 3.0
+# output_per_mtok = 15.0
+# cached_input_per_mtok = 0.3
 
 [skills]
 # Progressive Markdown playbooks. Only skills whose frontmatter matches the
@@ -236,6 +248,22 @@ level = "none"
 # working_dir = "/tmp/feral-device-work"
 max_runtime_secs = 60
 
+[mailbox]
+# Self-hosted out-of-band test mailbox for signup, email-verification,
+# magic-link and password-reset chains. Providers: none, mailpit, webhook.
+# Mailpit defaults to http://127.0.0.1:8025 (SMTP 1025); see
+# docker/compose.mailbox.yml for a loopback-only lab container.
+provider = "none"
+# base_url = "http://127.0.0.1:8025"
+# Allocated addresses use feral-<short_run_id>-<label>-<seq>@<domain>.
+domain = "lab.test"
+# Optional bearer token for the mailbox API only; never sent to the target app.
+token_env = "FERAL_MAILBOX_TOKEN"
+# Generic read-only JSON pull: provider = "webhook" with webhook_url.
+# webhook_url = "http://127.0.0.1:8026/inbox"
+# poll_interval_ms = 250
+# poll_timeout_secs = 15
+
 [side_effects]
 # Non-safe HTTP methods are checked against sensitive action terms such as
 # broadcast, notify, email, invite, webhook, charge, billing, refund, bulk and
@@ -245,6 +273,9 @@ mode = "block"
 # allow_patterns = ["/api/notifications/broadcast"]
 # Allow single-recipient email/SMS/notification sends that have no bulk marker.
 # allow_single_recipient = false
+# Allow one-recipient sends only to feral-*@<domain> test-mailbox addresses.
+# Receiving test-mailbox mail works while arbitrary broadcasts stay blocked.
+allowed_recipient_domains = ["lab.test"]
 
 [pacing]
 # Rust-side request pacing below the planner. Unset fields keep the existing
@@ -253,6 +284,18 @@ mode = "block"
 # max_concurrent_per_host = 2
 # max_consecutive_auth_failures = 5
 # max_campaign_requests = 500
+
+[variants]
+# Each Confirmed proof sweeps ResourceGraph sibling routes into bounded TaskGraph
+# follow-ups. Set to 0 to disable post-confirm variant sweeps.
+max_per_confirmed = 5
+
+[proxy]
+# Optional scope-enforcing egress proxy for subprocesses and browsers.
+# Loopback and private lab targets stay blocked unless explicitly enabled.
+# allow_loopback_lab = true
+# Optional attribution header added to plain HTTP proxy requests.
+# engagement_header = "X-Feral-Engagement: <id>"
 
 [ledger]
 path = "state/juice-shop-local.db"

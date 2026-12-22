@@ -199,6 +199,7 @@ impl BenchmarkSpec {
             budget: BudgetConfig {
                 max_tokens: self.budget.max_tokens,
                 max_tool_invocations: self.budget.max_tool_invocations,
+                ..BudgetConfig::default()
             },
             skills: SkillsConfig {
                 dir: self.skills_dir.clone(),
@@ -210,6 +211,9 @@ impl BenchmarkSpec {
             system_clearance: Default::default(),
             side_effects: Default::default(),
             pacing: Default::default(),
+            proxy: Default::default(),
+            mailbox: Default::default(),
+            variants: Default::default(),
             ledger: LedgerConfig {
                 path: self.ledger.clone(),
             },
@@ -420,9 +424,7 @@ pub async fn run(
     }
 
     let started = Instant::now();
-    let planner = crate::build_planner(&config)?;
-    let (summary, _) =
-        crate::run_engagement(&config, planner.as_ref(), crate::project::Workflow::Full).await?;
+    let (summary, _) = crate::run_engagement(&config, crate::project::Workflow::Full).await?;
     summary.report(&config.name, summary.attempted as i64);
 
     let ledger = Ledger::open(&config.ledger.path).await?;
@@ -462,6 +464,7 @@ pub async fn run(
 
     let entries = ledger.entries().await?;
     let proofs = ledger.proofs().await?;
+    let spend = ledger.llm_spend_summary().await?;
     let coverage = ledger.endpoint_coverage().await?;
     let total_tokens = summary.tokens + entries.iter().map(|entry| entry.cost_tokens).sum::<u64>();
     let card = score(
@@ -472,8 +475,14 @@ pub async fn run(
         total_tokens,
     );
     let card_markdown = card.to_markdown();
-    let report_markdown =
-        report::render_with_tokens(&config, &entries, &proofs, Some(elapsed), summary.tokens);
+    let report_markdown = report::render_with_spend(
+        &config,
+        &entries,
+        &proofs,
+        Some(elapsed),
+        summary.tokens,
+        &spend,
+    );
     let report_markdown = report_markdown.replacen(
         "## Summary",
         &format!(

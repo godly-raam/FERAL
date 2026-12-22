@@ -3,10 +3,13 @@ use std::fmt::Write;
 use std::time::Duration;
 
 use feral_core::config::EngagementConfig;
-use feral_core::ledger::{tokens_per_confirmed, AttemptResult, LedgerEntry, ProofRecord};
+use feral_core::ledger::{
+    tokens_per_confirmed, AttemptResult, LedgerEntry, ProofRecord, SpendSummary,
+};
 use feral_core::tool::VulnClass;
 use time::OffsetDateTime;
 
+#[allow(dead_code)]
 pub fn render(
     config: &EngagementConfig,
     entries: &[LedgerEntry],
@@ -16,12 +19,31 @@ pub fn render(
     render_with_tokens(config, entries, proofs, wall_clock, 0)
 }
 
+#[allow(dead_code)]
 pub fn render_with_tokens(
     config: &EngagementConfig,
     entries: &[LedgerEntry],
     proofs: &[ProofRecord],
     wall_clock: Option<Duration>,
     planner_tokens: u64,
+) -> String {
+    render_with_spend(
+        config,
+        entries,
+        proofs,
+        wall_clock,
+        planner_tokens,
+        &SpendSummary::default(),
+    )
+}
+
+pub fn render_with_spend(
+    config: &EngagementConfig,
+    entries: &[LedgerEntry],
+    proofs: &[ProofRecord],
+    wall_clock: Option<Duration>,
+    planner_tokens: u64,
+    spend: &SpendSummary,
 ) -> String {
     let confirmed: Vec<&LedgerEntry> = entries
         .iter()
@@ -86,9 +108,13 @@ pub fn render_with_tokens(
         None => "~/.feral/skills + ./.feral/skills (progressive)".to_string(),
     };
     let _ = writeln!(out, "- Skills: {skills}");
+    let remaining_usd = config
+        .budget
+        .max_cost_usd
+        .map(|max| (max - spend.spent_usd).max(0.0));
     let _ = writeln!(
         out,
-        "- Budgets: tokens {} | tool invocations {}\n",
+        "- Budgets: tokens {} | tool invocations {} | max cost USD {}\n",
         config
             .budget
             .max_tokens
@@ -98,6 +124,11 @@ pub fn render_with_tokens(
             .budget
             .max_tool_invocations
             .map(|value| value.to_string())
+            .unwrap_or_else(|| "unlimited".to_string()),
+        config
+            .budget
+            .max_cost_usd
+            .map(|value| format!("${value:.6}"))
             .unwrap_or_else(|| "unlimited".to_string())
     );
 
@@ -134,6 +165,22 @@ pub fn render_with_tokens(
             .map(|value| value.to_string())
             .unwrap_or_else(|| "n/a".to_string())
     );
+    let _ = writeln!(out, "| LLM spend USD | ${:.6} |", spend.spent_usd);
+    let _ = writeln!(
+        out,
+        "| LLM remaining USD | {} |",
+        remaining_usd
+            .map(|value| format!("${value:.6}"))
+            .unwrap_or_else(|| "unbounded".to_string())
+    );
+    let _ = writeln!(
+        out,
+        "| budget exhausted | {} |",
+        config
+            .budget
+            .max_cost_usd
+            .is_some_and(|max| spend.spent_usd >= max - 1e-9)
+    );
     let _ = writeln!(
         out,
         "| candidate rejection rate | {} |\n",
@@ -141,6 +188,28 @@ pub fn render_with_tokens(
             .map(|rate| format!("{rate:.0}%"))
             .unwrap_or_else(|| "no candidates verified".to_string())
     );
+
+    if !spend.by_phase.is_empty() {
+        let _ = writeln!(out, "## LLM spend\n");
+        let _ = writeln!(
+            out,
+            "| phase | calls | input tokens | output tokens | cached input tokens | spent USD |"
+        );
+        let _ = writeln!(out, "|---|---|---|---|---|---|");
+        for (phase, item) in &spend.by_phase {
+            let _ = writeln!(
+                out,
+                "| {} | {} | {} | {} | {} | ${:.6} |",
+                escape(phase),
+                item.calls,
+                item.input_tokens,
+                item.output_tokens,
+                item.cached_input_tokens,
+                item.spent_usd
+            );
+        }
+        let _ = writeln!(out);
+    }
 
     if !chains.is_empty() {
         let _ = writeln!(out, "## Attack chains\n");
@@ -215,6 +284,12 @@ pub fn render_with_tokens(
                         proof.kind.as_deref().unwrap_or("unspecified")
                     );
                     let _ = writeln!(out, "- Evidence: {}", escape(&proof.evidence));
+                    if let Some(parent) = proof.parent_proof_id {
+                        let _ = writeln!(out, "- Parent proof: `{parent}`");
+                    }
+                    if let Some(variant_of) = &proof.variant_of {
+                        let _ = writeln!(out, "- Variant of: {}", escape(variant_of));
+                    }
                     if let Some(curl) = &proof.curl {
                         let _ = writeln!(out, "- Reproduce with:\n\n```bash\n{curl}\n```\n");
                     }
@@ -321,7 +396,7 @@ pub fn severity_for(class: VulnClass, proof_kind: Option<&str>) -> (&'static str
             "Critical",
             "untrusted deserialization can lead to code execution",
         ),
-        (_, Some("auth_bypass")) | (VulnClass::AuthBypass, _) => (
+        (_, Some("auth_bypass") | Some("browser_spa_auth")) | (VulnClass::AuthBypass, _) => (
             "High",
             "an authentication or authorization boundary is crossed",
         ),
@@ -336,7 +411,7 @@ pub fn severity_for(class: VulnClass, proof_kind: Option<&str>) -> (&'static str
             "Medium",
             "the target makes server-side requests to attacker-chosen destinations",
         ),
-        (VulnClass::Xss, _) => (
+        (_, Some("browser_xss")) | (VulnClass::Xss, _) => (
             "Medium",
             "script executes in another user's browser context",
         ),
@@ -389,10 +464,20 @@ fn escape(text: &str) -> String {
     text.replace('|', "\\|").replace('\n', " ")
 }
 
+#[allow(dead_code)]
 pub fn render_json(
     config: &EngagementConfig,
     entries: &[LedgerEntry],
     proofs: &[ProofRecord],
+) -> Result<String, serde_json::Error> {
+    render_json_with_spend(config, entries, proofs, &SpendSummary::default())
+}
+
+pub fn render_json_with_spend(
+    config: &EngagementConfig,
+    entries: &[LedgerEntry],
+    proofs: &[ProofRecord],
+    spend: &SpendSummary,
 ) -> Result<String, serde_json::Error> {
     let confirmed: Vec<&LedgerEntry> = entries
         .iter()
@@ -427,10 +512,13 @@ pub fn render_json(
                 "technique": entry.technique,
                 "chain_id": entry.chain_id,
                 "proof": proof.map(|proof| serde_json::json!({
+                    "id": proof.id,
                     "kind": proof.kind,
                     "evidence": proof.evidence,
                     "steps": proof.steps,
                     "curl": proof.curl,
+                    "parent_proof_id": proof.parent_proof_id,
+                    "variant_of": proof.variant_of,
                 })),
             })
         })
@@ -448,6 +536,19 @@ pub fn render_json(
         })
         .collect();
 
+    let remaining_usd = config
+        .budget
+        .max_cost_usd
+        .map(|max| (max - spend.spent_usd).max(0.0));
+    let cost_by_phase: BTreeMap<&String, f64> = spend
+        .by_phase
+        .iter()
+        .map(|(phase, item)| (phase, item.spent_usd))
+        .collect();
+    let budget_exhausted = config
+        .budget
+        .max_cost_usd
+        .is_some_and(|max| spend.spent_usd >= max - 1e-9);
     serde_json::to_string_pretty(&serde_json::json!({
         "tool": "feral",
         "engagement": config.name,
@@ -465,6 +566,24 @@ pub fn render_json(
                 rejected.len() as f64 * 100.0
                     / (confirmed.len() + likely.len() + rejected.len()) as f64
             }),
+            "spent_usd": spend.spent_usd,
+            "cost_usd": spend.spent_usd,
+            "remaining_usd": remaining_usd,
+            "max_cost_usd": config.budget.max_cost_usd,
+            "budget_exhausted": budget_exhausted,
+            "cost_by_phase": cost_by_phase,
+            "spend": {
+                "spent_usd": spend.spent_usd,
+                "remaining_usd": remaining_usd,
+                "max_cost_usd": config.budget.max_cost_usd,
+                "warn_at_ratio": config.budget.warn_at_ratio,
+                "budget_exhausted": budget_exhausted,
+                "calls": spend.calls,
+                "input_tokens": spend.input_tokens,
+                "output_tokens": spend.output_tokens,
+                "cached_input_tokens": spend.cached_input_tokens,
+                "by_phase": spend.by_phase,
+            },
         },
         "findings": findings,
         "rejected_candidates": rejected_rows,
@@ -622,6 +741,9 @@ mod tests {
             system_clearance: Default::default(),
             side_effects: Default::default(),
             pacing: Default::default(),
+            proxy: Default::default(),
+            mailbox: Default::default(),
+            variants: Default::default(),
             ledger: feral_core::config::LedgerConfig {
                 path: "ledger.db".into(),
             },

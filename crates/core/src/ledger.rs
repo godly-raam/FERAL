@@ -13,6 +13,7 @@ use uuid::Uuid;
 
 use crate::error::FeralError;
 use crate::orchestrator::route_template;
+use crate::planner::LlmUsage;
 use crate::skills::Signals;
 use crate::task_graph::{TaskNode, TaskStatus};
 use crate::tool::{UnknownVulnClass, VulnClass};
@@ -33,13 +34,16 @@ const SCHEMA: &[&str] = &[
     )",
     "CREATE INDEX IF NOT EXISTS idx_ledger_target_class ON ledger (target, vuln_class)",
     "CREATE TABLE IF NOT EXISTS proofs (
-        id         TEXT PRIMARY KEY,
-        ledger_id  TEXT NOT NULL,
-        outcome    TEXT NOT NULL,
-        kind       TEXT,
-        evidence   TEXT NOT NULL,
-        steps      TEXT NOT NULL,
-        ts         TEXT NOT NULL
+        id              TEXT PRIMARY KEY,
+        ledger_id       TEXT NOT NULL,
+        outcome         TEXT NOT NULL,
+        kind            TEXT,
+        evidence        TEXT NOT NULL,
+        steps           TEXT NOT NULL,
+        curl            TEXT,
+        parent_proof_id TEXT,
+        variant_of      TEXT,
+        ts              TEXT NOT NULL
     )",
     "CREATE INDEX IF NOT EXISTS idx_proofs_ledger ON proofs (ledger_id)",
     "CREATE TABLE IF NOT EXISTS endpoints (
@@ -136,17 +140,38 @@ const SCHEMA: &[&str] = &[
         UNIQUE(target, resource_type, role, object_id)
     )",
     "CREATE TABLE IF NOT EXISTS llm_traces (
-        id              INTEGER PRIMARY KEY AUTOINCREMENT,
-        iteration       INTEGER NOT NULL,
-        subagent        TEXT NOT NULL,
-        model           TEXT NOT NULL,
-        prompt_redacted TEXT NOT NULL,
-        response_raw    TEXT NOT NULL,
-        parsed_ok       INTEGER NOT NULL,
-        tokens_in       INTEGER NOT NULL,
-        tokens_out      INTEGER NOT NULL,
-        latency_ms      INTEGER NOT NULL,
-        ts              TEXT NOT NULL
+        id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+        iteration           INTEGER NOT NULL,
+        subagent            TEXT NOT NULL,
+        model               TEXT NOT NULL,
+        prompt_redacted     TEXT NOT NULL,
+        response_raw        TEXT NOT NULL,
+        parsed_ok           INTEGER NOT NULL,
+        tokens_in           INTEGER NOT NULL,
+        tokens_out          INTEGER NOT NULL,
+        cached_input_tokens INTEGER NOT NULL DEFAULT 0,
+        cost_usd            REAL NOT NULL DEFAULT 0,
+        latency_ms          INTEGER NOT NULL,
+        ts                  TEXT NOT NULL
+    )",
+    "CREATE TABLE IF NOT EXISTS llm_spend (
+        id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+        phase               TEXT NOT NULL,
+        provider            TEXT NOT NULL,
+        model               TEXT NOT NULL,
+        input_tokens        INTEGER NOT NULL,
+        output_tokens       INTEGER NOT NULL,
+        cached_input_tokens INTEGER NOT NULL,
+        cost_usd            REAL NOT NULL,
+        latency_ms          INTEGER NOT NULL DEFAULT 0,
+        ts                  TEXT NOT NULL
+    )",
+    "CREATE INDEX IF NOT EXISTS idx_llm_spend_phase ON llm_spend (phase)",
+    "CREATE TABLE IF NOT EXISTS run_status (
+        id     INTEGER PRIMARY KEY CHECK (id = 1),
+        status TEXT NOT NULL,
+        detail TEXT NOT NULL,
+        ts     TEXT NOT NULL
     )",
     "CREATE TABLE IF NOT EXISTS task_nodes (
         id         TEXT PRIMARY KEY,
@@ -182,6 +207,8 @@ const SCHEMA: &[&str] = &[
         UNIQUE(run_id, seq)
     )",
     "CREATE INDEX IF NOT EXISTS idx_probe_markers_marker ON probe_markers (marker)",
+    "CREATE TABLE IF NOT EXISTS proxy_requests (\n        id          INTEGER PRIMARY KEY AUTOINCREMENT,\n        method      TEXT NOT NULL,\n        target      TEXT NOT NULL,\n        resolved_ip TEXT,\n        status      INTEGER NOT NULL,\n        detail      TEXT NOT NULL,\n        ts          TEXT NOT NULL\n    )",
+    "CREATE INDEX IF NOT EXISTS idx_proxy_requests_ts ON proxy_requests (ts)",
 ];
 
 pub const MAX_REJECTION_DELTAS: usize = 8;
@@ -313,6 +340,8 @@ pub struct ProofRecord {
     pub evidence: String,
     pub steps: Vec<String>,
     pub curl: Option<String>,
+    pub parent_proof_id: Option<Uuid>,
+    pub variant_of: Option<String>,
     pub timestamp: OffsetDateTime,
 }
 
@@ -332,6 +361,8 @@ impl ProofRecord {
             evidence: evidence.into(),
             steps,
             curl: None,
+            parent_proof_id: None,
+            variant_of: None,
             timestamp: OffsetDateTime::now_utc(),
         }
     }
@@ -340,12 +371,28 @@ impl ProofRecord {
         self.curl = Some(curl.into());
         self
     }
+
+    pub fn with_lineage(mut self, parent_proof_id: Uuid, variant_of: impl Into<String>) -> Self {
+        self.parent_proof_id = Some(parent_proof_id);
+        self.variant_of = Some(variant_of.into());
+        self
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PolicyBlock {
     pub violation: String,
     pub target: String,
+    pub timestamp: OffsetDateTime,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProxyRequestLog {
+    pub method: String,
+    pub target: String,
+    pub resolved_ip: Option<String>,
+    pub status: u16,
+    pub detail: String,
     pub timestamp: OffsetDateTime,
 }
 
@@ -377,7 +424,7 @@ pub struct ResourceObject {
     pub timestamp: OffsetDateTime,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct LlmTrace {
     pub id: i64,
     pub iteration: u64,
@@ -388,6 +435,8 @@ pub struct LlmTrace {
     pub parsed_ok: bool,
     pub tokens_in: u64,
     pub tokens_out: u64,
+    pub cached_input_tokens: u64,
+    pub cost_usd: f64,
     pub latency_ms: u64,
     pub timestamp: OffsetDateTime,
 }
@@ -415,10 +464,82 @@ impl LlmTrace {
             parsed_ok,
             tokens_in,
             tokens_out,
+            cached_input_tokens: 0,
+            cost_usd: 0.0,
             latency_ms,
             timestamp: OffsetDateTime::now_utc(),
         }
     }
+
+    pub fn with_spend(mut self, cached_input_tokens: u64, cost_usd: f64) -> Self {
+        self.cached_input_tokens = cached_input_tokens;
+        self.cost_usd = cost_usd;
+        self
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct LlmSpendRecord {
+    pub id: i64,
+    pub phase: String,
+    pub provider: String,
+    pub model: String,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cached_input_tokens: u64,
+    pub cost_usd: f64,
+    pub latency_ms: u64,
+    pub timestamp: OffsetDateTime,
+}
+
+impl LlmSpendRecord {
+    pub fn new(
+        phase: impl Into<String>,
+        provider: impl Into<String>,
+        model: impl Into<String>,
+        usage: LlmUsage,
+        cost_usd: f64,
+        latency_ms: u64,
+    ) -> Self {
+        Self {
+            id: 0,
+            phase: phase.into(),
+            provider: provider.into(),
+            model: model.into(),
+            input_tokens: usage.input_tokens,
+            output_tokens: usage.output_tokens,
+            cached_input_tokens: usage.cached_input_tokens,
+            cost_usd,
+            latency_ms,
+            timestamp: OffsetDateTime::now_utc(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct PhaseSpend {
+    pub spent_usd: f64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cached_input_tokens: u64,
+    pub calls: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct SpendSummary {
+    pub spent_usd: f64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cached_input_tokens: u64,
+    pub calls: u64,
+    pub by_phase: BTreeMap<String, PhaseSpend>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunStatus {
+    pub status: String,
+    pub detail: String,
+    pub timestamp: OffsetDateTime,
 }
 
 pub fn redact_secrets(text: &str) -> String {
@@ -628,6 +749,48 @@ impl Ledger {
                 .execute(&self.pool)
                 .await?;
         }
+        let has_parent_proof: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM pragma_table_info('proofs') WHERE name = 'parent_proof_id'",
+        )
+        .fetch_one(&self.pool)
+        .await?;
+        if has_parent_proof == 0 {
+            sqlx::query("ALTER TABLE proofs ADD COLUMN parent_proof_id TEXT")
+                .execute(&self.pool)
+                .await?;
+        }
+        let has_variant_of: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM pragma_table_info('proofs') WHERE name = 'variant_of'",
+        )
+        .fetch_one(&self.pool)
+        .await?;
+        if has_variant_of == 0 {
+            sqlx::query("ALTER TABLE proofs ADD COLUMN variant_of TEXT")
+                .execute(&self.pool)
+                .await?;
+        }
+        let has_cached_tokens: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM pragma_table_info('llm_traces') WHERE name = 'cached_input_tokens'",
+        )
+        .fetch_one(&self.pool)
+        .await?;
+        if has_cached_tokens == 0 {
+            sqlx::query(
+                "ALTER TABLE llm_traces ADD COLUMN cached_input_tokens INTEGER NOT NULL DEFAULT 0",
+            )
+            .execute(&self.pool)
+            .await?;
+        }
+        let has_trace_cost: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM pragma_table_info('llm_traces') WHERE name = 'cost_usd'",
+        )
+        .fetch_one(&self.pool)
+        .await?;
+        if has_trace_cost == 0 {
+            sqlx::query("ALTER TABLE llm_traces ADD COLUMN cost_usd REAL NOT NULL DEFAULT 0")
+                .execute(&self.pool)
+                .await?;
+        }
         Ok(())
     }
 
@@ -738,8 +901,8 @@ impl Ledger {
         let steps = serde_json::to_string(&proof.steps)
             .map_err(|err| FeralError::CorruptRow(format!("proof steps: {err}")))?;
         sqlx::query(
-            "INSERT INTO proofs (id, ledger_id, outcome, kind, evidence, steps, curl, ts)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO proofs (id, ledger_id, outcome, kind, evidence, steps, curl, parent_proof_id, variant_of, ts)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(proof.id.to_string())
         .bind(proof.ledger_id.to_string())
@@ -748,6 +911,8 @@ impl Ledger {
         .bind(&proof.evidence)
         .bind(steps)
         .bind(proof.curl.as_deref())
+        .bind(proof.parent_proof_id.map(|id| id.to_string()))
+        .bind(proof.variant_of.as_deref())
         .bind(rfc3339(proof.timestamp))
         .execute(&self.pool)
         .await?;
@@ -756,7 +921,7 @@ impl Ledger {
 
     pub async fn proofs(&self) -> Result<Vec<ProofRecord>, FeralError> {
         let rows = sqlx::query(
-            "SELECT id, ledger_id, outcome, kind, evidence, steps, curl, ts
+            "SELECT id, ledger_id, outcome, kind, evidence, steps, curl, parent_proof_id, variant_of, ts
              FROM proofs ORDER BY ts ASC, rowid ASC",
         )
         .fetch_all(&self.pool)
@@ -769,6 +934,7 @@ impl Ledger {
                 let outcome: String = row.try_get("outcome")?;
                 let steps: String = row.try_get("steps")?;
                 let ts: String = row.try_get("ts")?;
+                let parent_proof_id: Option<String> = row.try_get("parent_proof_id")?;
 
                 Ok(ProofRecord {
                     id: Uuid::parse_str(&id)
@@ -785,6 +951,16 @@ impl Ledger {
                         FeralError::CorruptRow(format!("proof steps '{steps}': {err}"))
                     })?,
                     curl: row.try_get("curl")?,
+                    parent_proof_id: parent_proof_id
+                        .map(|id| {
+                            Uuid::parse_str(&id).map_err(|err| {
+                                FeralError::CorruptRow(format!(
+                                    "proof parent_proof_id '{id}': {err}"
+                                ))
+                            })
+                        })
+                        .transpose()?,
+                    variant_of: row.try_get("variant_of")?,
                     timestamp: OffsetDateTime::parse(&ts, &Rfc3339)
                         .map_err(|err| FeralError::CorruptRow(format!("proof ts '{ts}': {err}")))?,
                 })
@@ -812,6 +988,15 @@ impl Ledger {
             .await?
             .into_iter()
             .find(|proof| proof.id == id))
+    }
+
+    pub async fn confirmed_proof_by_key(
+        &self,
+        selector: &str,
+    ) -> Result<Option<ConfirmedProof>, FeralError> {
+        let id = Uuid::parse_str(selector.trim())
+            .map_err(|err| FeralError::Config(format!("proof id '{selector}': {err}")))?;
+        self.confirmed_proof(id).await
     }
 
     pub async fn confirmed_proofs(&self) -> Result<Vec<ConfirmedProof>, FeralError> {
@@ -890,6 +1075,52 @@ impl Ledger {
             .execute(&self.pool)
             .await?;
         Ok(())
+    }
+
+    pub async fn record_proxy_request(
+        &self,
+        method: &str,
+        target: &str,
+        resolved_ip: Option<&str>,
+        status: u16,
+        detail: &str,
+    ) -> Result<(), FeralError> {
+        sqlx::query(
+            "INSERT INTO proxy_requests (method, target, resolved_ip, status, detail, ts)\n             VALUES (?, ?, ?, ?, ?, ?)",
+        )
+        .bind(method)
+        .bind(redact_secrets(target))
+        .bind(resolved_ip.map(redact_secrets))
+        .bind(i64::from(status))
+        .bind(redact_secrets(detail))
+        .bind(rfc3339(OffsetDateTime::now_utc()))
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn proxy_requests(&self) -> Result<Vec<ProxyRequestLog>, FeralError> {
+        let rows = sqlx::query(
+            "SELECT method, target, resolved_ip, status, detail, ts\n             FROM proxy_requests ORDER BY id ASC",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter()
+            .map(|row| {
+                let ts: String = row.try_get("ts")?;
+                let status: i64 = row.try_get("status")?;
+                Ok(ProxyRequestLog {
+                    method: row.try_get("method")?,
+                    target: row.try_get("target")?,
+                    resolved_ip: row.try_get("resolved_ip")?,
+                    status: status.clamp(0, i64::from(u16::MAX)) as u16,
+                    detail: row.try_get("detail")?,
+                    timestamp: OffsetDateTime::parse(&ts, &Rfc3339).map_err(|err| {
+                        FeralError::CorruptRow(format!("proxy request ts '{ts}': {err}"))
+                    })?,
+                })
+            })
+            .collect()
     }
 
     pub async fn policy_blocks(&self) -> Result<Vec<PolicyBlock>, FeralError> {
@@ -1601,8 +1832,8 @@ impl Ledger {
         let response = redact_secrets(&trace.response_raw);
         sqlx::query(
             "INSERT INTO llm_traces
-             (iteration, subagent, model, prompt_redacted, response_raw, parsed_ok, tokens_in, tokens_out, latency_ms, ts)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             (iteration, subagent, model, prompt_redacted, response_raw, parsed_ok, tokens_in, tokens_out, cached_input_tokens, cost_usd, latency_ms, ts)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(trace.iteration as i64)
         .bind(&trace.subagent)
@@ -1612,6 +1843,8 @@ impl Ledger {
         .bind(i64::from(trace.parsed_ok))
         .bind(trace.tokens_in as i64)
         .bind(trace.tokens_out as i64)
+        .bind(trace.cached_input_tokens as i64)
+        .bind(trace.cost_usd)
         .bind(trace.latency_ms as i64)
         .bind(rfc3339(trace.timestamp))
         .execute(&self.pool)
@@ -1622,7 +1855,7 @@ impl Ledger {
     pub async fn llm_traces(&self) -> Result<Vec<LlmTrace>, FeralError> {
         let rows = sqlx::query(
             "SELECT id, iteration, subagent, model, prompt_redacted, response_raw, parsed_ok,
-                    tokens_in, tokens_out, latency_ms, ts
+                    tokens_in, tokens_out, cached_input_tokens, cost_usd, latency_ms, ts
              FROM llm_traces ORDER BY id ASC",
         )
         .fetch_all(&self.pool)
@@ -1640,6 +1873,9 @@ impl Ledger {
                     parsed_ok: row.try_get::<i64, _>("parsed_ok")? != 0,
                     tokens_in: row.try_get::<i64, _>("tokens_in")?.max(0) as u64,
                     tokens_out: row.try_get::<i64, _>("tokens_out")?.max(0) as u64,
+                    cached_input_tokens: row.try_get::<i64, _>("cached_input_tokens")?.max(0)
+                        as u64,
+                    cost_usd: row.try_get("cost_usd")?,
                     latency_ms: row.try_get::<i64, _>("latency_ms")?.max(0) as u64,
                     timestamp: OffsetDateTime::parse(&ts, &Rfc3339).map_err(|err| {
                         FeralError::CorruptRow(format!("llm trace ts '{ts}': {err}"))
@@ -1647,6 +1883,112 @@ impl Ledger {
                 })
             })
             .collect()
+    }
+
+    pub async fn record_llm_spend(&self, record: &LlmSpendRecord) -> Result<(), FeralError> {
+        sqlx::query(
+            "INSERT INTO llm_spend
+             (phase, provider, model, input_tokens, output_tokens, cached_input_tokens, cost_usd, latency_ms, ts)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&record.phase)
+        .bind(&record.provider)
+        .bind(&record.model)
+        .bind(record.input_tokens as i64)
+        .bind(record.output_tokens as i64)
+        .bind(record.cached_input_tokens as i64)
+        .bind(record.cost_usd)
+        .bind(record.latency_ms as i64)
+        .bind(rfc3339(record.timestamp))
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn llm_spend_records(&self) -> Result<Vec<LlmSpendRecord>, FeralError> {
+        let rows = sqlx::query(
+            "SELECT id, phase, provider, model, input_tokens, output_tokens, cached_input_tokens,
+                    cost_usd, latency_ms, ts
+             FROM llm_spend ORDER BY id ASC",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter()
+            .map(|row| {
+                let ts: String = row.try_get("ts")?;
+                Ok(LlmSpendRecord {
+                    id: row.try_get("id")?,
+                    phase: row.try_get("phase")?,
+                    provider: row.try_get("provider")?,
+                    model: row.try_get("model")?,
+                    input_tokens: row.try_get::<i64, _>("input_tokens")?.max(0) as u64,
+                    output_tokens: row.try_get::<i64, _>("output_tokens")?.max(0) as u64,
+                    cached_input_tokens: row.try_get::<i64, _>("cached_input_tokens")?.max(0)
+                        as u64,
+                    cost_usd: row.try_get("cost_usd")?,
+                    latency_ms: row.try_get::<i64, _>("latency_ms")?.max(0) as u64,
+                    timestamp: OffsetDateTime::parse(&ts, &Rfc3339).map_err(|err| {
+                        FeralError::CorruptRow(format!("llm spend ts '{ts}': {err}"))
+                    })?,
+                })
+            })
+            .collect()
+    }
+
+    pub async fn llm_spend_total_cost(&self) -> Result<f64, FeralError> {
+        let total: f64 =
+            sqlx::query_scalar("SELECT CAST(COALESCE(SUM(cost_usd), 0.0) AS REAL) FROM llm_spend")
+                .fetch_one(&self.pool)
+                .await?;
+        Ok(total)
+    }
+
+    pub async fn llm_spend_summary(&self) -> Result<SpendSummary, FeralError> {
+        let records = self.llm_spend_records().await?;
+        let mut summary = SpendSummary::default();
+        for record in records {
+            summary.spent_usd += record.cost_usd;
+            summary.input_tokens += record.input_tokens;
+            summary.output_tokens += record.output_tokens;
+            summary.cached_input_tokens += record.cached_input_tokens;
+            summary.calls += 1;
+            let phase = summary.by_phase.entry(record.phase).or_default();
+            phase.spent_usd += record.cost_usd;
+            phase.input_tokens += record.input_tokens;
+            phase.output_tokens += record.output_tokens;
+            phase.cached_input_tokens += record.cached_input_tokens;
+            phase.calls += 1;
+        }
+        Ok(summary)
+    }
+
+    pub async fn record_run_status(&self, status: &str, detail: &str) -> Result<(), FeralError> {
+        sqlx::query(
+            "INSERT INTO run_status (id, status, detail, ts) VALUES (1, ?, ?, ?)
+             ON CONFLICT(id) DO UPDATE SET status = excluded.status, detail = excluded.detail, ts = excluded.ts",
+        )
+        .bind(status)
+        .bind(redact_secrets(detail))
+        .bind(rfc3339(OffsetDateTime::now_utc()))
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn run_status(&self) -> Result<Option<RunStatus>, FeralError> {
+        let row = sqlx::query("SELECT status, detail, ts FROM run_status WHERE id = 1")
+            .fetch_optional(&self.pool)
+            .await?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let ts: String = row.try_get("ts")?;
+        Ok(Some(RunStatus {
+            status: row.try_get("status")?,
+            detail: row.try_get("detail")?,
+            timestamp: OffsetDateTime::parse(&ts, &Rfc3339)
+                .map_err(|err| FeralError::CorruptRow(format!("run status ts '{ts}': {err}")))?,
+        }))
     }
 
     pub async fn attack_surface(&self) -> Result<AttackSurface, FeralError> {

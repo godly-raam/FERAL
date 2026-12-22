@@ -16,6 +16,7 @@ Commands:
   code         Scan a source tree with semgrep and queue each hit for code verification
   ingest       Import OpenAPI, HAR or Burp XML endpoints into the attack surface
   chain        Second planning pass: propose multi-step chains from confirmed findings
+  proxy        Run an optional scope-enforcing HTTP/HTTPS CONNECT egress proxy
   serve        Serve the live ledger dashboard (read-only, loopback)
   report       Render a report from the ledger and proof artifacts
   auth         Import a browser-captured session and mint a role snippet
@@ -45,17 +46,19 @@ Usage: feral engage [OPTIONS]
 
 Options:
       --config <CONFIG>
-          
+
       --state <STATE>
-          
+
       --workflow <WORKFLOW>
-          
+
       --tools <TOOLS>
           Comma-separated adapter allowlist, overriding tools.enabled
       --budget-tokens <BUDGET_TOKENS>
           Override budget.max_tokens
       --budget-invocations <BUDGET_INVOCATIONS>
           Override budget.max_tool_invocations
+      --allow-unpriced-model
+          Allow models missing from prices.json and budget.model_prices (records zero USD)
   -h, --help
           Print help
 ```
@@ -68,10 +71,13 @@ Re-run FoundCandidate ledger rows in isolated containers before confirming
 Usage: feral verify [OPTIONS]
 
 Options:
-      --config <CONFIG>  
-      --state <STATE>    
-      --sarif <SARIF>    Queue findings from a semgrep SARIF file before replaying
-  -h, --help             Print help
+      --config <CONFIG>
+      --state <STATE>
+      --sarif <SARIF>                  Queue findings from a semgrep SARIF file before replaying
+      --cdp-url <CDP_URL>              External CDP WebSocket URL for browser proof oracles (requires --features browser)
+      --allow-remote-cdp               Allow a non-loopback CDP WebSocket URL
+      --browser-proxy <BROWSER_PROXY>  Route Chromium browser contexts through a FERAL egress proxy URL
+  -h, --help                           Print help
 ```
 
 ## `feral replay`
@@ -82,7 +88,7 @@ Print the recorded decision trace and rejection deltas from a ledger
 Usage: feral replay [OPTIONS]
 
 Options:
-      --state <STATE>  
+      --state <STATE>
   -h, --help           Print help
 ```
 
@@ -94,8 +100,8 @@ Scan a source tree with semgrep and queue each hit for code verification
 Usage: feral code [OPTIONS]
 
 Options:
-      --config <CONFIG>  
-      --state <STATE>    
+      --config <CONFIG>
+      --state <STATE>
       --target <TARGET>  Source tree to scan; defaults to the first scope target
       --rules <RULES>    semgrep rule config: "auto" (registry) or a local file/directory [default: auto]
   -h, --help             Print help
@@ -109,9 +115,9 @@ Import OpenAPI, HAR or Burp XML endpoints into the attack surface
 Usage: feral ingest [OPTIONS] --file <FILES>
 
 Options:
-      --config <CONFIG>  
-      --state <STATE>    
-      --file <FILES>     
+      --config <CONFIG>
+      --state <STATE>
+      --file <FILES>
   -h, --help             Print help
 ```
 
@@ -123,9 +129,25 @@ Second planning pass: propose multi-step chains from confirmed findings
 Usage: feral chain [OPTIONS]
 
 Options:
-      --config <CONFIG>  
-      --state <STATE>    
-  -h, --help             Print help
+      --config <CONFIG>
+      --state <STATE>
+      --allow-unpriced-model  Allow models missing from prices.json and budget.model_prices (records zero USD)
+  -h, --help                  Print help
+```
+
+## `feral proxy`
+
+```text
+Run an optional scope-enforcing HTTP/HTTPS CONNECT egress proxy
+
+Usage: feral proxy [OPTIONS] --config <CONFIG>
+
+Options:
+      --config <CONFIG>
+      --bind <BIND>              [default: 127.0.0.1:8888]
+      --allow-remote             Explicitly allow a non-loopback bind; requires a proxy auth token
+      --auth-token <AUTH_TOKEN>  Require this token for proxy requests; prefer FERAL_PROXY_TOKEN to avoid shell history
+  -h, --help                     Print help
 ```
 
 ## `feral serve`
@@ -136,8 +158,8 @@ Serve the live ledger dashboard (read-only, loopback)
 Usage: feral serve [OPTIONS]
 
 Options:
-      --config <CONFIG>          
-      --state <STATE>            
+      --config <CONFIG>
+      --state <STATE>
       --bind <BIND>              [default: 127.0.0.1:8081]
       --allow-remote             Explicitly allow a non-loopback bind; requires an auth token
       --auth-token <AUTH_TOKEN>  Require this token for dashboard requests; prefer FERAL_DASHBOARD_TOKEN to avoid shell history
@@ -152,11 +174,12 @@ Render a report from the ledger and proof artifacts
 Usage: feral report [OPTIONS]
 
 Options:
-      --config <CONFIG>  
-      --state <STATE>    
-      --out <OUT>        
-      --format <FORMAT>  markdown (default), json or sarif [default: markdown]
-  -h, --help             Print help
+      --config <CONFIG>
+      --state <STATE>
+      --out <OUT>
+      --format <FORMAT>          markdown (default), json or sarif [default: markdown]
+      --export-poc <EXPORT_POC>  Export per-proof repro.sh, repro.py and agent-handoff.md bundles
+  -h, --help                     Print help
 ```
 
 ## `feral auth`
@@ -182,14 +205,14 @@ Replay confirmed proofs and exit non-zero if any still reproduce
 Usage: feral retest [OPTIONS] [PROOF_ID]
 
 Arguments:
-  [PROOF_ID]  
+  [PROOF_ID]
 
 Options:
-      --config <CONFIG>  
-      --state <STATE>    
-      --proof <PROOF>    
-      --all              
-      --json             
+      --config <CONFIG>
+      --state <STATE>
+      --proof <PROOF>
+      --all
+      --json
   -h, --help             Print help
 ```
 
@@ -201,10 +224,10 @@ Run a lab benchmark described by a YAML file, then write its report
 Usage: feral benchmark [OPTIONS] --benchmark <BENCHMARK>
 
 Options:
-      --benchmark <BENCHMARK>  
-      --out <OUT>              
-      --json                   
-      --markdown               
+      --benchmark <BENCHMARK>
+      --out <OUT>
+      --json
+      --markdown
   -h, --help                   Print help
 ```
 
@@ -216,9 +239,9 @@ Serve the FERAL verification tools over stdio MCP
 Usage: feral mcp [OPTIONS]
 
 Options:
-      --config <CONFIG>  
-      --state <STATE>    
-      --allow-mutations  
+      --config <CONFIG>
+      --state <STATE>
+      --allow-mutations
   -h, --help             Print help
 ```
 
@@ -230,19 +253,34 @@ Propose a patch, rebuild, retest the proof, and write the patch on success
 Usage: feral fix [OPTIONS] --repo <REPO> --proof <PROOF> --rebuild-cmd <REBUILD_CMD>
 
 Options:
-      --config <CONFIG>                                
-      --state <STATE>                                  
-      --repo <REPO>                                    
-      --proof <PROOF>                                  
-      --out <OUT>                                      
-      --rebuild-cmd <REBUILD_CMD>                      
-      --secondary-provider <SECONDARY_PROVIDER>        
-      --secondary-model <SECONDARY_MODEL>              
-      --secondary-api-base <SECONDARY_API_BASE>        
-      --secondary-api-key-env <SECONDARY_API_KEY_ENV>  
-      --test-cmd <TEST_CMD>                            
-      --benign-har <BENIGN_HAR>                        
-  -h, --help                                           Print help
+      --config <CONFIG>
+
+      --state <STATE>
+
+      --repo <REPO>
+
+      --proof <PROOF>
+
+      --out <OUT>
+
+      --rebuild-cmd <REBUILD_CMD>
+
+      --secondary-provider <SECONDARY_PROVIDER>
+
+      --secondary-model <SECONDARY_MODEL>
+
+      --secondary-api-base <SECONDARY_API_BASE>
+
+      --secondary-api-key-env <SECONDARY_API_KEY_ENV>
+
+      --test-cmd <TEST_CMD>
+
+      --benign-har <BENIGN_HAR>
+
+      --allow-unpriced-model
+          Allow models missing from prices.json and budget.model_prices (records zero USD)
+  -h, --help
+          Print help
 ```
 
 ## `feral attest`
@@ -253,10 +291,10 @@ Write or verify a tamper-evident engagement attestation
 Usage: feral attest [OPTIONS]
 
 Options:
-      --config <CONFIG>  
-      --state <STATE>    
-      --out <OUT>        
-      --verify <VERIFY>  
+      --config <CONFIG>
+      --state <STATE>
+      --out <OUT>
+      --verify <VERIFY>
   -h, --help             Print help
 ```
 
@@ -269,7 +307,7 @@ Usage: feral gc [OPTIONS]
 
 Options:
       --days <DAYS>  [default: 7]
-      --dry-run      
+      --dry-run
   -h, --help         Print help
 ```
 
@@ -297,7 +335,7 @@ Set the active project for stateful commands
 Usage: feral use <NAME>
 
 Arguments:
-  <NAME>  
+  <NAME>
 
 Options:
   -h, --help  Print help
@@ -311,10 +349,10 @@ Compare OpenAPI routes with observed HAR traffic; --state tags shadow endpoints
 Usage: feral drift [OPTIONS] --openapi <OPENAPI> --har <HAR>
 
 Options:
-      --openapi <OPENAPI>  
-      --har <HAR>          
-      --state <STATE>      
-      --json               
+      --openapi <OPENAPI>
+      --har <HAR>
+      --state <STATE>
+      --json
   -h, --help               Print help
 ```
 
@@ -340,7 +378,7 @@ Import storageState / cookies.txt / DevTools headers as a named role
 Usage: feral auth import [OPTIONS] --role <ROLE>
 
 Options:
-      --role <ROLE>              
+      --role <ROLE>
       --playwright <PLAYWRIGHT>  Playwright `storageState` JSON exported from a logged-in browser
       --token-key <TOKEN_KEY>    localStorage key holding the bearer token
       --cookies <COOKIES>        Netscape cookies.txt (browser extension or `curl -c`)
@@ -357,12 +395,12 @@ Register a project with its config, state directory, and default workflow
 Usage: feral project add [OPTIONS] --config <CONFIG> --state <STATE> <NAME>
 
 Arguments:
-  <NAME>  
+  <NAME>
 
 Options:
-      --config <CONFIG>      
-      --state <STATE>        
-      --workflow <WORKFLOW>  
+      --config <CONFIG>
+      --state <STATE>
+      --workflow <WORKFLOW>
   -h, --help                 Print help
 ```
 

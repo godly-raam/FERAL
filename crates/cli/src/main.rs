@@ -3,10 +3,11 @@ mod fix;
 mod gc;
 mod mcp_server;
 mod project;
+mod proxy;
 mod report;
 mod retest;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -28,6 +29,7 @@ use feral_core::config::{self, EngagementConfig, PlannerKind, ProviderKind};
 use feral_core::ledger::{
     AttemptResult, Endpoint, HypothesisRecord, Ledger, LedgerEntry, ProofRecord, VerdictRecord,
 };
+use feral_core::mailbox::{provider_from_config, MailboxProvider};
 use feral_core::orchestrator::{
     route_template, Budget, CandidateVerifier, EngagementSummary, Hypothesis, MockPlanner,
     Orchestrator, Planner, ToolRegistry, VerifiedProof,
@@ -38,12 +40,14 @@ use feral_core::planner::{
 };
 use feral_core::scope::{guard_in, Scope};
 use feral_core::skills::SkillSet;
+use feral_core::spend::{BudgetedProvider, SpendBudget};
 use feral_core::tool::{Finding, SecurityTool, ToolTask, VulnClass};
 use feral_core::FeralError;
 use feral_verify::{
-    deterministic_chains, AuthBypassVerifier, CallbackVerifier, Candidate, ChainVerifier,
-    CodeExecVerifier, CodeVulnVerifier, IdorVerifier, LlmSensitivityTriage, MatrixSweep,
-    ObjectBucket, Sandbox, Verdict, VerificationEngine,
+    deterministic_chains, tested_routes, verify_variant, AuthBypassVerifier, CallbackVerifier,
+    Candidate, ChainVerifier, CodeExecVerifier, CodeVulnVerifier, IdorVerifier,
+    LlmSensitivityTriage, MatrixSweep, ObjectBucket, Sandbox, VariantSweep, Verdict,
+    VerificationEngine,
 };
 use tracing_subscriber::EnvFilter;
 
@@ -77,6 +81,11 @@ enum Command {
         /// Override budget.max_tool_invocations
         #[arg(long = "budget-invocations")]
         budget_invocations: Option<u64>,
+        #[arg(
+            long = "allow-unpriced-model",
+            help = "Allow models missing from prices.json and budget.model_prices (records zero USD)"
+        )]
+        allow_unpriced_model: bool,
     },
     /// Re-run FoundCandidate ledger rows in isolated containers before confirming
     Verify {
@@ -87,6 +96,21 @@ enum Command {
         /// Queue findings from a semgrep SARIF file before replaying
         #[arg(long)]
         sarif: Option<PathBuf>,
+        #[arg(
+            long = "cdp-url",
+            help = "External CDP WebSocket URL for browser proof oracles (requires --features browser)"
+        )]
+        cdp_url: Option<String>,
+        #[arg(
+            long = "allow-remote-cdp",
+            help = "Allow a non-loopback CDP WebSocket URL"
+        )]
+        allow_remote_cdp: bool,
+        #[arg(
+            long = "browser-proxy",
+            help = "Route Chromium browser contexts through a FERAL egress proxy URL"
+        )]
+        browser_proxy: Option<String>,
     },
     #[command(about = "Print the recorded decision trace and rejection deltas from a ledger")]
     Replay {
@@ -121,6 +145,29 @@ enum Command {
         config: Option<PathBuf>,
         #[arg(long)]
         state: Option<PathBuf>,
+        #[arg(
+            long = "allow-unpriced-model",
+            help = "Allow models missing from prices.json and budget.model_prices (records zero USD)"
+        )]
+        allow_unpriced_model: bool,
+    },
+    #[command(about = "Run an optional scope-enforcing HTTP/HTTPS CONNECT egress proxy")]
+    Proxy {
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long, default_value = "127.0.0.1:8888")]
+        bind: String,
+        #[arg(
+            long,
+            help = "Explicitly allow a non-loopback bind; requires a proxy auth token"
+        )]
+        allow_remote: bool,
+        #[arg(
+            long = "auth-token",
+            alias = "token",
+            help = "Require this token for proxy requests; prefer FERAL_PROXY_TOKEN to avoid shell history"
+        )]
+        auth_token: Option<String>,
     },
     /// Serve the live ledger dashboard (read-only, loopback)
     Serve {
@@ -153,6 +200,11 @@ enum Command {
         /// markdown (default), json or sarif
         #[arg(long, default_value = "markdown")]
         format: String,
+        #[arg(
+            long = "export-poc",
+            help = "Export per-proof repro.sh, repro.py and agent-handoff.md bundles"
+        )]
+        export_poc: Option<PathBuf>,
     },
     /// Import a browser-captured session and mint a role snippet
     Auth {
@@ -221,6 +273,11 @@ enum Command {
         test_cmd: Option<String>,
         #[arg(long = "benign-har")]
         benign_har: Option<PathBuf>,
+        #[arg(
+            long = "allow-unpriced-model",
+            help = "Allow models missing from prices.json and budget.model_prices (records zero USD)"
+        )]
+        allow_unpriced_model: bool,
     },
     #[command(about = "Write or verify a tamper-evident engagement attestation")]
     Attest {
@@ -310,6 +367,7 @@ struct EngageOverrides {
     tools: Option<String>,
     budget_tokens: Option<u64>,
     budget_invocations: Option<u64>,
+    allow_unpriced_model: bool,
     workflow: project::Workflow,
 }
 
@@ -342,6 +400,7 @@ async fn run(cli: Cli) -> Result<(), FeralError> {
             tools,
             budget_tokens,
             budget_invocations,
+            allow_unpriced_model,
         } => {
             let resolved = project::resolve(config, state)?;
             let workflow = match workflow {
@@ -355,6 +414,7 @@ async fn run(cli: Cli) -> Result<(), FeralError> {
                     tools,
                     budget_tokens,
                     budget_invocations,
+                    allow_unpriced_model,
                     workflow,
                 },
             )
@@ -364,6 +424,9 @@ async fn run(cli: Cli) -> Result<(), FeralError> {
             config,
             state,
             sarif,
+            cdp_url,
+            allow_remote_cdp,
+            browser_proxy,
         } => {
             let resolved = project::resolve(config, state)?;
             let mut config = EngagementConfig::load(&resolved.config)?;
@@ -371,7 +434,12 @@ async fn run(cli: Cli) -> Result<(), FeralError> {
             if let Some(sarif) = sarif.as_deref() {
                 seed_sarif(&config, sarif).await?;
             }
-            let stats = verify_config(&config).await?;
+            let browser = BrowserCliOptions {
+                cdp_url,
+                allow_remote_cdp,
+                proxy_url: browser_proxy,
+            };
+            let stats = verify_config_with_browser(&config, browser).await?;
             stats.report();
             Ok(())
         }
@@ -400,11 +468,25 @@ async fn run(cli: Cli) -> Result<(), FeralError> {
             project::apply_state(&mut config, resolved.state.as_deref());
             ingest(&config, &files).await
         }
-        Command::Chain { config, state } => {
+        Command::Chain {
+            config,
+            state,
+            allow_unpriced_model,
+        } => {
             let resolved = project::resolve(config, state)?;
             let mut config = EngagementConfig::load(&resolved.config)?;
             project::apply_state(&mut config, resolved.state.as_deref());
+            config.budget.allow_unpriced_model |= allow_unpriced_model;
             chain_pass_config(&config).await
+        }
+        Command::Proxy {
+            config,
+            bind,
+            allow_remote,
+            auth_token,
+        } => {
+            let token = auth_token.or_else(|| std::env::var("FERAL_PROXY_TOKEN").ok());
+            proxy::run(&config, &bind, allow_remote, token.as_deref()).await
         }
         Command::Serve {
             config,
@@ -429,6 +511,7 @@ async fn run(cli: Cli) -> Result<(), FeralError> {
             state,
             out,
             format,
+            export_poc,
         } => {
             let resolved = project::resolve(config, state)?;
             write_report(
@@ -436,6 +519,7 @@ async fn run(cli: Cli) -> Result<(), FeralError> {
                 resolved.state.as_deref(),
                 out.as_deref(),
                 &format,
+                export_poc.as_deref(),
             )
             .await
         }
@@ -517,17 +601,20 @@ async fn run(cli: Cli) -> Result<(), FeralError> {
             secondary_api_key_env,
             test_cmd,
             benign_har,
+            allow_unpriced_model,
         } => {
             let resolved = project::resolve(config, state)?;
             let mut config = EngagementConfig::load(&resolved.config)?;
             project::apply_state(&mut config, resolved.state.as_deref());
+            config.budget.allow_unpriced_model |= allow_unpriced_model;
             let secondary = build_secondary_provider(
                 &config,
                 secondary_provider.as_deref(),
                 secondary_model.as_deref(),
                 secondary_api_base.as_deref(),
                 secondary_api_key_env.as_deref(),
-            )?;
+            )
+            .await?;
             fix::run(
                 &resolved.config,
                 resolved.state.as_deref(),
@@ -538,6 +625,7 @@ async fn run(cli: Cli) -> Result<(), FeralError> {
                 secondary.as_deref(),
                 test_cmd.as_deref(),
                 benign_har.as_deref(),
+                allow_unpriced_model,
             )
             .await
         }
@@ -870,9 +958,8 @@ async fn engage(
     project::apply_state(&mut config, state);
     apply_overrides(&mut config, overrides);
 
-    let planner = build_planner(&config)?;
     tracing::info!(engagement = %config.name, provider = planner_provider_name(&config), workflow = workflow.as_str(), "starting engagement");
-    let (summary, ledger_entries) = run_engagement(&config, planner.as_ref(), workflow).await?;
+    let (summary, ledger_entries) = run_engagement(&config, workflow).await?;
 
     println!();
     summary.report(&config.name, ledger_entries);
@@ -911,6 +998,7 @@ fn apply_overrides(config: &mut EngagementConfig, overrides: EngageOverrides) {
     if let Some(invocations) = overrides.budget_invocations {
         config.budget.max_tool_invocations = Some(invocations);
     }
+    config.budget.allow_unpriced_model |= overrides.allow_unpriced_model;
 }
 
 /// Adapts the verification engine to the core loop's verifier seam.
@@ -948,7 +1036,7 @@ impl CandidateVerifier for EngineVerifier {
                 Verdict::Confirmed(proof) => VerifiedProof {
                     verdict: AttemptResult::Confirmed,
                     kind: Some(proof.kind.as_str().to_string()),
-                    evidence: proof.evidence,
+                    evidence: append_warnings(proof.evidence, &proof.warnings),
                     steps: proof.reproducible_steps,
                     curl: proof.curl,
                 },
@@ -982,11 +1070,20 @@ impl CandidateVerifier for EngineVerifier {
     }
 }
 
+fn append_warnings(evidence: String, warnings: &[String]) -> String {
+    if warnings.is_empty() {
+        evidence
+    } else {
+        format!("{evidence} [warnings: {}]", warnings.join("; "))
+    }
+}
+
 /// Build the verification engine (code verifier first, then web verifiers).
 fn configure_engine(
     config: &EngagementConfig,
     engine: VerificationEngine,
     ledger: Option<Ledger>,
+    browser: &BrowserCliOptions,
 ) -> Result<VerificationEngine, FeralError> {
     let rate = config
         .scope
@@ -1006,6 +1103,10 @@ fn configure_engine(
         if let Some(ledger) = &ledger {
             chain = chain.with_ledger(ledger.clone());
         }
+        if let Some(mailbox) = mailbox_for(config)? {
+            chain = chain.with_mailbox(mailbox);
+        }
+        chain = chain.with_mailbox_timeout(Duration::from_secs(config.mailbox.poll_timeout_secs));
         engine = engine.with_verifier(Box::new(chain));
     }
     engine = engine.with_verifier(Box::new(
@@ -1022,8 +1123,34 @@ fn configure_engine(
     if let Some(ledger) = &ledger {
         code_exec = code_exec.with_ledger(ledger.clone());
     }
+    #[cfg(feature = "browser")]
+    let engine = {
+        let mut engine = engine.with_verifier(Box::new(callback));
+        if let Some(cdp_url) = browser.cdp_url.as_deref() {
+            let mut browser_verifier = feral_verify::BrowserVerifier::new(cdp_url)
+                .allow_remote_cdp(browser.allow_remote_cdp)
+                .with_scope(guard_scope.clone());
+            if let Some(proxy_url) = browser.proxy_url.as_deref() {
+                browser_verifier = browser_verifier.with_proxy(proxy_url);
+            }
+            if let Some(ledger) = &ledger {
+                browser_verifier = browser_verifier.with_ledger(ledger.clone());
+            }
+            engine = engine.with_verifier(Box::new(browser_verifier));
+        }
+        engine
+    };
+    #[cfg(not(feature = "browser"))]
+    let engine = {
+        if browser.cdp_url.is_some() || browser.allow_remote_cdp || browser.proxy_url.is_some() {
+            return Err(FeralError::Config(
+                "browser verification requires rebuilding feral with --features browser"
+                    .to_string(),
+            ));
+        }
+        engine.with_verifier(Box::new(callback))
+    };
     Ok(engine
-        .with_verifier(Box::new(callback))
         .with_verifier(Box::new(AuthBypassVerifier::new().with_scope(guard_scope)))
         .with_verifier(Box::new(code_exec))
         .with_auth(auth))
@@ -1033,6 +1160,15 @@ pub(crate) fn build_engine(
     config: &EngagementConfig,
     sandbox: Sandbox,
     ledger: Option<Ledger>,
+) -> Result<VerificationEngine, FeralError> {
+    build_engine_with_browser(config, sandbox, ledger, &BrowserCliOptions::default())
+}
+
+fn build_engine_with_browser(
+    config: &EngagementConfig,
+    sandbox: Sandbox,
+    ledger: Option<Ledger>,
+    browser: &BrowserCliOptions,
 ) -> Result<VerificationEngine, FeralError> {
     let sandbox = sandbox.with_hardening(config.verify.sandbox.clone());
     let scope = Scope::new(config.scope.targets.clone())
@@ -1050,9 +1186,21 @@ pub(crate) fn build_engine(
                 Box::new(CodeVulnVerifier::new(image.clone(), root)),
             )
         }
-        None => VerificationEngine::new(sandbox, Box::new(ChainVerifier::new().with_scope(scope))),
+        None => {
+            let mut chain = ChainVerifier::new().with_scope(scope);
+            if let Some(mailbox) = mailbox_for(config)? {
+                chain = chain.with_mailbox(mailbox);
+            }
+            chain =
+                chain.with_mailbox_timeout(Duration::from_secs(config.mailbox.poll_timeout_secs));
+            VerificationEngine::new(sandbox, Box::new(chain))
+        }
     };
-    configure_engine(config, engine, ledger)
+    configure_engine(config, engine, ledger, browser)
+}
+
+fn mailbox_for(config: &EngagementConfig) -> Result<Option<Arc<dyn MailboxProvider>>, FeralError> {
+    provider_from_config(&config.mailbox)
 }
 
 fn build_engine_direct(
@@ -1076,10 +1224,16 @@ fn build_engine_direct(
             )
         }
         None => {
-            VerificationEngine::direct(base_url, Box::new(ChainVerifier::new().with_scope(scope)))
+            let mut chain = ChainVerifier::new().with_scope(scope);
+            if let Some(mailbox) = mailbox_for(config)? {
+                chain = chain.with_mailbox(mailbox);
+            }
+            chain =
+                chain.with_mailbox_timeout(Duration::from_secs(config.mailbox.poll_timeout_secs));
+            VerificationEngine::direct(base_url, Box::new(chain))
         }
     };
-    configure_engine(config, engine, ledger)
+    configure_engine(config, engine, ledger, &BrowserCliOptions::default())
 }
 
 struct EmptyPlanner;
@@ -1093,28 +1247,47 @@ impl Planner for EmptyPlanner {
 
 pub(crate) async fn run_engagement(
     config: &EngagementConfig,
-    planner: &dyn Planner,
     workflow: project::Workflow,
 ) -> Result<(EngagementSummary, i64), FeralError> {
     let registry = build_registry(config)?;
     let ledger = Ledger::open(&config.ledger.path).await?;
+    let spend = SpendBudget::new(&config.budget, Some(ledger.clone())).await?;
     ingest_config(config, &ledger).await?;
+    let existing_proof_ids = ledger
+        .proofs()
+        .await?
+        .into_iter()
+        .map(|proof| proof.id)
+        .collect::<BTreeSet<_>>();
 
     let run_planner = matches!(
         workflow,
         project::Workflow::DeepChain | project::Workflow::Full
     );
     let empty = EmptyPlanner;
-    let planner: &dyn Planner = if run_planner { planner } else { &empty };
-    let verifier = if run_planner {
+    let planner_box: Option<Box<dyn Planner>> = if run_planner {
+        match config.planner.backend {
+            PlannerKind::Mock => Some(Box::new(MockPlanner::new(config.planner.max_hypotheses))),
+            PlannerKind::Llm => Some(Box::new(
+                LlmPlanner::new(
+                    build_provider_with_spend(config, spend.clone(), "planner").await?,
+                    config.planner.max_hypotheses,
+                )
+                .with_creativity(config.planner.creativity)
+                .with_trace(ledger.clone()),
+            )),
+        }
+    } else {
+        None
+    };
+    let planner: &dyn Planner = planner_box.as_deref().unwrap_or(&empty);
+    let verifier_engine: Option<Arc<VerificationEngine>> = if run_planner {
         if let Some(base) = &config.verify.direct_base {
-            Some(Arc::new(EngineVerifier {
-                engine: Arc::new(build_engine_direct(
-                    config,
-                    base.clone(),
-                    Some(ledger.clone()),
-                )?),
-            }) as Arc<dyn CandidateVerifier>)
+            Some(Arc::new(build_engine_direct(
+                config,
+                base.clone(),
+                Some(ledger.clone()),
+            )?))
         } else {
             let sandbox = Sandbox::connect(
                 &config.verify.image,
@@ -1123,9 +1296,11 @@ pub(crate) async fn run_engagement(
             )
             .await;
             match sandbox {
-                Ok(sandbox) => Some(Arc::new(EngineVerifier {
-                    engine: Arc::new(build_engine(config, sandbox, Some(ledger.clone()))?),
-                }) as Arc<dyn CandidateVerifier>),
+                Ok(sandbox) => Some(Arc::new(build_engine(
+                    config,
+                    sandbox,
+                    Some(ledger.clone()),
+                )?)),
                 Err(err) => {
                     tracing::warn!(%err, "verification sandbox unavailable; candidates stay pending");
                     None
@@ -1135,6 +1310,12 @@ pub(crate) async fn run_engagement(
     } else {
         None
     };
+    let verifier = verifier_engine.as_ref().map(|engine| {
+        Arc::new(EngineVerifier {
+            engine: engine.clone(),
+        }) as Arc<dyn CandidateVerifier>
+    });
+    let sweep_ledger = ledger.clone();
 
     let mut orchestrator = Orchestrator::new(registry, ledger, "agent-1")
         .with_max_concurrency(config.agents.max_concurrency)
@@ -1186,7 +1367,7 @@ pub(crate) async fn run_engagement(
             .with_pacing(&config.pacing, sweep_rate)
             .with_side_effects(config.side_effects.policy());
         let mut sweep = MatrixSweep::new(sweep_auth);
-        if let Some(triage) = build_triage_provider(config)? {
+        if let Some(triage) = build_triage_provider_with_spend(config, spend.clone()).await? {
             sweep = sweep.with_triage(Arc::new(LlmSensitivityTriage::new(triage)));
         }
         orchestrator = orchestrator.with_sweeper(Arc::new(sweep));
@@ -1204,7 +1385,79 @@ pub(crate) async fn run_engagement(
             enabled_tools.push(custom.name.clone());
         }
     }
-    let summary = orchestrator.run(planner, &scope, &enabled_tools).await?;
+    let mut summary = orchestrator.run(planner, &scope, &enabled_tools).await?;
+    let confirmed_now: Vec<_> = sweep_ledger
+        .confirmed_proofs()
+        .await?
+        .into_iter()
+        .filter(|item| !existing_proof_ids.contains(&item.proof.id))
+        .collect();
+    for item in confirmed_now {
+        let endpoints = sweep_ledger.endpoints().await?;
+        let existing_routes = tested_routes(&sweep_ledger).await?;
+        let task_graph =
+            &mut feral_core::task_graph::TaskGraph::from_nodes(sweep_ledger.task_nodes().await?);
+        let sweep = VariantSweep::new(&config.variants);
+        let plans = sweep
+            .enqueue(
+                &sweep_ledger,
+                task_graph,
+                &item.finding,
+                &item.proof,
+                &endpoints,
+                &existing_routes,
+                Some(&scope),
+            )
+            .await?;
+        for plan in plans {
+            summary.attempted += 1;
+            println!(
+                "variant: {} {} {} from proof {}",
+                plan.method, plan.route, plan.relation, plan.parent_proof_id
+            );
+            if let Some(engine) = &verifier_engine {
+                let outcome = verify_variant(engine, &sweep_ledger, &plan, &scope).await?;
+                match outcome {
+                    AttemptResult::Confirmed => summary.confirmed += 1,
+                    AttemptResult::Likely => summary.likely += 1,
+                    AttemptResult::Rejected => summary.rejected += 1,
+                    _ => summary.inconclusive += 1,
+                }
+                println!(
+                    "{}: {} {} -- variant of {}",
+                    outcome.as_str(),
+                    plan.method,
+                    plan.location,
+                    plan.parent_proof_id
+                );
+            }
+        }
+    }
+    let spend_summary = sweep_ledger.llm_spend_summary().await?;
+    let snapshot = spend.snapshot();
+    summary.spent_usd = spend_summary.spent_usd;
+    summary.remaining_usd = snapshot.remaining_usd;
+    summary.max_cost_usd = config.budget.max_cost_usd;
+    summary.spend_by_phase = spend_summary
+        .by_phase
+        .iter()
+        .map(|(phase, item)| (phase.clone(), item.spent_usd))
+        .collect();
+    summary.budget_exhausted = summary.budget_exhausted || snapshot.budget_exhausted;
+    summary.budget_halted = summary.budget_halted || summary.budget_exhausted;
+    if summary.budget_exhausted {
+        sweep_ledger
+            .record_run_status("Partial", "budget_exhausted")
+            .await?;
+    } else if !sweep_ledger
+        .run_status()
+        .await?
+        .is_some_and(|status| status.status.eq_ignore_ascii_case("partial"))
+    {
+        sweep_ledger
+            .record_run_status("Completed", "engagement finished within budget")
+            .await?;
+    }
     let entries = orchestrator.ledger().len().await?;
     Ok((summary, entries))
 }
@@ -1412,7 +1665,27 @@ async fn record_graphql_introspection(
     Ok(())
 }
 
+#[derive(Debug, Default, Clone)]
+struct BrowserCliOptions {
+    cdp_url: Option<String>,
+    allow_remote_cdp: bool,
+    proxy_url: Option<String>,
+}
+
 pub(crate) async fn verify_config(config: &EngagementConfig) -> Result<VerifyStats, FeralError> {
+    verify_config_with_browser(config, BrowserCliOptions::default()).await
+}
+
+async fn verify_config_with_browser(
+    config: &EngagementConfig,
+    browser: BrowserCliOptions,
+) -> Result<VerifyStats, FeralError> {
+    #[cfg(not(feature = "browser"))]
+    if browser.cdp_url.is_some() || browser.allow_remote_cdp || browser.proxy_url.is_some() {
+        return Err(FeralError::Config(
+            "browser verification requires rebuilding feral with --features browser".to_string(),
+        ));
+    }
     let ledger = Ledger::open(&config.ledger.path).await?;
     let policy = Scope::new(config.scope.targets.clone())
         .with_exclude(config.scope.exclude.clone())
@@ -1442,14 +1715,33 @@ pub(crate) async fn verify_config(config: &EngagementConfig) -> Result<VerifySta
         return Ok(stats);
     }
 
-    let sandbox = Sandbox::connect(
-        &config.verify.image,
-        config.verify.port,
-        Duration::from_secs(config.verify.startup_timeout_secs),
-    )
-    .await
-    .map_err(|err| FeralError::Config(format!("verification sandbox unavailable: {err}")))?;
-    let engine = Arc::new(build_engine(config, sandbox, Some(ledger.clone()))?);
+    let existing_proof_ids = ledger
+        .proofs()
+        .await?
+        .into_iter()
+        .map(|proof| proof.id)
+        .collect::<BTreeSet<_>>();
+    let engine = if let Some(base) = &config.verify.direct_base {
+        Arc::new(build_engine_direct(
+            config,
+            base.clone(),
+            Some(ledger.clone()),
+        )?)
+    } else {
+        let sandbox = Sandbox::connect(
+            &config.verify.image,
+            config.verify.port,
+            Duration::from_secs(config.verify.startup_timeout_secs),
+        )
+        .await
+        .map_err(|err| FeralError::Config(format!("verification sandbox unavailable: {err}")))?;
+        Arc::new(build_engine_with_browser(
+            config,
+            sandbox,
+            Some(ledger.clone()),
+            &browser,
+        )?)
+    };
     let ledger = Arc::new(ledger);
     let has_graphql = !config.ingest.graphql.is_empty()
         || candidates
@@ -1522,17 +1814,17 @@ pub(crate) async fn verify_config(config: &EngagementConfig) -> Result<VerifySta
             match engine.verify(&candidate).await {
                 Ok(Some(Verdict::Confirmed(artifact))) => {
                     let kind = Some(artifact.kind.as_str().to_string());
+                    let evidence = append_warnings(artifact.evidence.clone(), &artifact.warnings);
                     let mut proof = ProofRecord::new(
                         entry.id,
                         AttemptResult::Confirmed,
                         kind.clone(),
-                        artifact.evidence.clone(),
+                        evidence.clone(),
                         artifact.reproducible_steps.clone(),
                     );
                     if let Some(curl) = artifact.curl.clone() {
                         proof = proof.with_curl(curl);
                     }
-                    let evidence = artifact.evidence.clone();
                     let outcome = AttemptResult::Confirmed;
                     if let Err(err) = ledger.record_proof(&proof).await {
                         return Outcome::Error(location, err.to_string());
@@ -1627,6 +1919,51 @@ pub(crate) async fn verify_config(config: &EngagementConfig) -> Result<VerifySta
                 stats.errors += 1;
                 eprintln!("error verifying candidate: {err}");
             }
+        }
+    }
+    let confirmed_now: Vec<_> = ledger
+        .confirmed_proofs()
+        .await?
+        .into_iter()
+        .filter(|item| !existing_proof_ids.contains(&item.proof.id))
+        .collect();
+    for item in confirmed_now {
+        let endpoints = ledger.endpoints().await?;
+        let existing_routes = tested_routes(&ledger).await?;
+        let task_graph =
+            &mut feral_core::task_graph::TaskGraph::from_nodes(ledger.task_nodes().await?);
+        let sweep = VariantSweep::new(&config.variants);
+        let plans = sweep
+            .enqueue(
+                &ledger,
+                task_graph,
+                &item.finding,
+                &item.proof,
+                &endpoints,
+                &existing_routes,
+                Some(&policy),
+            )
+            .await?;
+        for plan in plans {
+            stats.total += 1;
+            println!(
+                "variant: {} {} {} from proof {}",
+                plan.method, plan.route, plan.relation, plan.parent_proof_id
+            );
+            let outcome = verify_variant(&engine, &ledger, &plan, &policy).await?;
+            match outcome {
+                AttemptResult::Confirmed => stats.confirmed += 1,
+                AttemptResult::Likely => stats.likely += 1,
+                AttemptResult::Rejected => stats.rejected += 1,
+                _ => stats.inconclusive += 1,
+            }
+            println!(
+                "{}: {} {} -- variant of {}",
+                outcome.as_str(),
+                plan.method,
+                plan.location,
+                plan.parent_proof_id
+            );
         }
     }
     Ok(stats)
@@ -1829,6 +2166,7 @@ async fn replay(state: &Path) -> Result<(), FeralError> {
 
 async fn chain_pass_config(config: &EngagementConfig) -> Result<(), FeralError> {
     let ledger = Ledger::open(&config.ledger.path).await?;
+    let spend = SpendBudget::new(&config.budget, Some(ledger.clone())).await?;
     let confirmed = ledger.confirmed().await?;
     let mut deterministic = Vec::new();
     let records = ledger.resource_objects().await?;
@@ -1861,13 +2199,22 @@ async fn chain_pass_config(config: &EngagementConfig) -> Result<(), FeralError> 
     }
 
     let reasoner: Box<dyn ChainReasoner> = match config.planner.backend {
-        PlannerKind::Llm => Box::new(LlmChainReasoner::new(build_provider(config)?)),
+        PlannerKind::Llm => Box::new(LlmChainReasoner::new(
+            build_provider_with_spend(config, spend.clone(), "chain").await?,
+        )),
         PlannerKind::Mock => Box::new(RuleChainReasoner),
     };
 
     let mut steps = deterministic;
     if !confirmed.is_empty() {
-        steps.extend(reasoner.propose(&confirmed).await?);
+        match reasoner.propose(&confirmed).await {
+            Ok(proposed) => steps.extend(proposed),
+            Err(FeralError::BudgetExhausted(detail)) => {
+                println!("budget_exhausted: {detail}");
+                ledger.record_run_status("Partial", &detail).await?;
+            }
+            Err(err) => return Err(err),
+        }
     }
     if steps.is_empty() {
         println!(
@@ -1936,14 +2283,16 @@ async fn serve(
     allow_remote: bool,
     auth_token: Option<&str>,
 ) -> Result<(), FeralError> {
+    let mut config = EngagementConfig::load(config_path)?;
+    project::apply_state(&mut config, state);
     let options = feral_api::ServeOptions {
         allow_remote,
         auth_token: auth_token.map(str::to_string),
+        max_cost_usd: config.budget.max_cost_usd,
+        warn_at_ratio: config.budget.warn_at_ratio,
     };
     feral_api::validate_bind(bind, options.allow_remote, options.auth_token.as_deref())
         .map_err(|err| FeralError::Config(format!("dashboard bind refused: {err}")))?;
-    let mut config = EngagementConfig::load(config_path)?;
-    project::apply_state(&mut config, state);
     let ledger = Ledger::open(&config.ledger.path).await?;
     println!(
         "dashboard: http://{bind}  (ledger {}, read-only)",
@@ -1959,16 +2308,18 @@ async fn write_report(
     state: Option<&Path>,
     out: Option<&Path>,
     format: &str,
+    export_poc: Option<&Path>,
 ) -> Result<(), FeralError> {
     let mut config = EngagementConfig::load(config_path)?;
     project::apply_state(&mut config, state);
     let ledger = Ledger::open(&config.ledger.path).await?;
     let entries = ledger.entries().await?;
     let proofs = ledger.proofs().await?;
+    let spend = ledger.llm_spend_summary().await?;
 
     let rendered = match format.to_ascii_lowercase().as_str() {
-        "markdown" | "md" => report::render(&config, &entries, &proofs, None),
-        "json" => report::render_json(&config, &entries, &proofs)
+        "markdown" | "md" => report::render_with_spend(&config, &entries, &proofs, None, 0, &spend),
+        "json" => report::render_json_with_spend(&config, &entries, &proofs, &spend)
             .map_err(|err| FeralError::Config(format!("json report: {err}")))?,
         "sarif" => report::render_sarif(&config, &entries, &proofs)
             .map_err(|err| FeralError::Config(format!("sarif report: {err}")))?,
@@ -1990,6 +2341,16 @@ async fn write_report(
             println!("report: {}", path.display());
         }
         None => print!("{rendered}"),
+    }
+    if let Some(dir) = export_poc {
+        let confirmed = ledger.confirmed_proofs().await?;
+        let written = feral_core::poc::export_confirmed(dir, &confirmed)?;
+        println!(
+            "poc bundles: {} files for {} confirmed proof(s) in {}",
+            written.len(),
+            confirmed.len(),
+            dir.display()
+        );
     }
     Ok(())
 }
@@ -2089,7 +2450,7 @@ fn build_registry(config: &EngagementConfig) -> Result<ToolRegistry, FeralError>
     Ok(registry)
 }
 
-fn build_secondary_provider(
+async fn build_secondary_provider(
     config: &EngagementConfig,
     provider: Option<&str>,
     model: Option<&str>,
@@ -2127,12 +2488,30 @@ fn build_secondary_provider(
     {
         config.planner.api_key_env = Some(String::new());
     }
-    Ok(Some(build_provider(&config)?))
+    Ok(Some(build_provider(&config).await?))
 }
 
-pub(crate) fn build_provider(
+pub(crate) async fn build_provider(
     config: &EngagementConfig,
 ) -> Result<Arc<dyn LlmProvider>, FeralError> {
+    let ledger = Ledger::open(&config.ledger.path).await.ok();
+    let spend = SpendBudget::new(&config.budget, ledger).await?;
+    build_provider_with_spend(config, spend, "planner").await
+}
+
+pub(crate) async fn build_provider_with_spend(
+    config: &EngagementConfig,
+    spend: Arc<SpendBudget>,
+    phase: &str,
+) -> Result<Arc<dyn LlmProvider>, FeralError> {
+    Ok(Arc::new(BudgetedProvider::new(
+        build_raw_provider(config)?,
+        spend,
+        phase,
+    )))
+}
+
+fn build_raw_provider(config: &EngagementConfig) -> Result<Arc<dyn LlmProvider>, FeralError> {
     Ok(match config.planner.provider {
         ProviderKind::Anthropic => {
             let env_var = config
@@ -2179,8 +2558,9 @@ pub(crate) fn build_provider(
     })
 }
 
-pub(crate) fn build_triage_provider(
+pub(crate) async fn build_triage_provider_with_spend(
     config: &EngagementConfig,
+    spend: Arc<SpendBudget>,
 ) -> Result<Option<Arc<dyn LlmProvider>>, FeralError> {
     if !config.planner.triage_configured() {
         return Ok(None);
@@ -2200,7 +2580,7 @@ pub(crate) fn build_triage_provider(
         .triage_api_key_env
         .clone()
         .or_else(|| config.planner.api_key_env.clone());
-    Ok(Some(match kind {
+    let inner: Arc<dyn LlmProvider> = match kind {
         ProviderKind::Anthropic => {
             let env_var = key_env.unwrap_or_else(|| config::LLM_KEY_ENV.to_string());
             let api_key = config::llm_api_key_from(&env_var)?;
@@ -2234,16 +2614,8 @@ pub(crate) fn build_triage_provider(
             })?;
             Arc::new(ReplayProvider::from_file(path)?)
         }
-    }))
-}
-
-pub(crate) fn build_planner(config: &EngagementConfig) -> Result<Box<dyn Planner>, FeralError> {
-    match config.planner.backend {
-        PlannerKind::Mock => Ok(Box::new(MockPlanner::new(config.planner.max_hypotheses))),
-        PlannerKind::Llm => Ok(Box::new(
-            LlmPlanner::new(build_provider(config)?, config.planner.max_hypotheses)
-                .with_creativity(config.planner.creativity)
-                .with_trace_path(config.ledger.path.clone()),
-        )),
-    }
+    };
+    Ok(Some(Arc::new(BudgetedProvider::new(
+        inner, spend, "triage",
+    ))))
 }

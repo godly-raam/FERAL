@@ -1,0 +1,43 @@
+# Example isolated-lab topology for the FERAL egress proxy.
+#
+#   FERAL_PROXY_TOKEN=change-me docker compose -f docker/compose.proxy.yml --profile agent up --build
+#
+# Only the proxy joins both networks. Agent and browser containers join the
+# internal `isolated` network, which has no route to the host or the internet.
+# They must send HTTP and HTTPS traffic through HTTP_PROXY/HTTPS_PROXY.
+# The mounted engagement config must enable `[proxy] allow_loopback_lab = true`
+# only when its lab targets live on private container addresses.
+services:
+  proxy:
+    build:
+      context: ..
+      dockerfile: docker/proxy.Dockerfile
+    environment:
+      FERAL_PROXY_TOKEN: ${FERAL_PROXY_TOKEN:?set FERAL_PROXY_TOKEN}
+    volumes:
+      - ../configs/engagement.example.toml:/work/configs/engagement.toml:ro
+      - ../state:/work/state
+    ports:
+      - "127.0.0.1:8888:8888"
+    networks:
+      - isolated
+      - egress
+
+  agent:
+    image: curlimages/curl:8.11.1
+    profiles: ["agent"]
+    depends_on:
+      - proxy
+    environment:
+      HTTP_PROXY: http://proxy:8888
+      HTTPS_PROXY: http://proxy:8888
+      NO_PROXY: ""
+      FERAL_PROXY_TOKEN: ${FERAL_PROXY_TOKEN:?set FERAL_PROXY_TOKEN}
+    command: ["sh", "-c", "sleep infinity"]
+    networks:
+      - isolated
+
+networks:
+  isolated:
+    internal: true
+  egress: {}

@@ -36,6 +36,12 @@ pub struct EngagementConfig {
     pub side_effects: SideEffectsConfig,
     #[serde(default)]
     pub pacing: PacingConfig,
+    #[serde(default)]
+    pub proxy: ProxyConfig,
+    #[serde(default)]
+    pub mailbox: MailboxConfig,
+    #[serde(default)]
+    pub variants: VariantsConfig,
     pub ledger: LedgerConfig,
 }
 
@@ -53,6 +59,7 @@ pub struct SideEffectsConfig {
     pub mode: SideEffectMode,
     pub allow_patterns: Vec<String>,
     pub allow_single_recipient: bool,
+    pub allowed_recipient_domains: Vec<String>,
 }
 
 impl SideEffectsConfig {
@@ -64,6 +71,7 @@ impl SideEffectsConfig {
             },
             allow_patterns: self.allow_patterns.clone(),
             allow_single_recipient: self.allow_single_recipient,
+            allowed_recipient_domains: self.allowed_recipient_domains.clone(),
         }
     }
 }
@@ -80,6 +88,55 @@ pub struct PacingConfig {
 impl PacingConfig {
     pub fn rate_per_second(&self, fallback: Option<f64>) -> Option<f64> {
         self.max_rps.filter(|rate| *rate > 0.0).or(fallback)
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct VariantsConfig {
+    pub max_per_confirmed: usize,
+}
+
+impl Default for VariantsConfig {
+    fn default() -> Self {
+        Self {
+            max_per_confirmed: 5,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(deny_unknown_fields, default)]
+pub struct ProxyConfig {
+    pub allow_loopback_lab: bool,
+    pub engagement_header: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct MailboxConfig {
+    pub provider: String,
+    pub base_url: Option<String>,
+    pub domain: String,
+    pub token_env: Option<String>,
+    pub webhook_url: Option<String>,
+    pub poll_interval_ms: u64,
+    pub poll_timeout_secs: u64,
+    pub run_id: Option<String>,
+}
+
+impl Default for MailboxConfig {
+    fn default() -> Self {
+        Self {
+            provider: "none".to_string(),
+            base_url: None,
+            domain: "feral.test".to_string(),
+            token_env: Some(crate::mailbox::MAILBOX_TOKEN_ENV.to_string()),
+            webhook_url: None,
+            poll_interval_ms: 250,
+            poll_timeout_secs: 15,
+            run_id: None,
+        }
     }
 }
 
@@ -198,11 +255,37 @@ impl Default for AgentsConfig {
     }
 }
 
-#[derive(Debug, Clone, Deserialize, Default)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct BudgetConfig {
     pub max_tokens: Option<u64>,
     pub max_tool_invocations: Option<u64>,
+    pub max_cost_usd: Option<f64>,
+    pub warn_at_ratio: f64,
+    pub model_prices: BTreeMap<String, ModelPriceConfig>,
+    pub allow_unpriced_model: bool,
+}
+
+impl Default for BudgetConfig {
+    fn default() -> Self {
+        Self {
+            max_tokens: None,
+            max_tool_invocations: None,
+            max_cost_usd: None,
+            warn_at_ratio: 0.8,
+            model_prices: BTreeMap::new(),
+            allow_unpriced_model: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelPriceConfig {
+    pub input_per_mtok: f64,
+    pub output_per_mtok: f64,
+    #[serde(default)]
+    pub cached_input_per_mtok: Option<f64>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -766,11 +849,159 @@ impl EngagementConfig {
                 "pacing.max_campaign_requests must be at least 1".to_string(),
             ));
         }
+        if let Some(header) = self
+            .proxy
+            .engagement_header
+            .as_deref()
+            .map(str::trim)
+            .filter(|header| !header.is_empty())
+        {
+            let (name, value) = header.split_once(':').ok_or_else(|| {
+                FeralError::Config(
+                    "proxy.engagement_header must use the 'Name: value' format".to_string(),
+                )
+            })?;
+            let name = name.trim();
+            let valid_name = !name.is_empty()
+                && name
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte));
+            if !valid_name {
+                return Err(FeralError::Config(
+                    "proxy.engagement_header has an invalid header name".to_string(),
+                ));
+            }
+            let value = value.trim();
+            if value.is_empty() || value.contains(['\r', '\n']) {
+                return Err(FeralError::Config(
+                    "proxy.engagement_header needs a single-line value".to_string(),
+                ));
+            }
+        }
         for (index, pattern) in self.side_effects.allow_patterns.iter().enumerate() {
             if pattern.trim().is_empty() {
                 return Err(FeralError::Config(format!(
                     "side_effects.allow_patterns[{index}] is empty"
                 )));
+            }
+        }
+        for (index, domain) in self
+            .side_effects
+            .allowed_recipient_domains
+            .iter()
+            .enumerate()
+        {
+            let domain = domain.trim();
+            if domain.is_empty() || domain.contains(['@', '/', ':', ' ']) || !domain.contains('.') {
+                return Err(FeralError::Config(format!(
+                    "side_effects.allowed_recipient_domains[{index}] is not a plain email domain"
+                )));
+            }
+        }
+        let mailbox_provider = self.mailbox.provider.trim().to_ascii_lowercase();
+        if !matches!(
+            mailbox_provider.as_str(),
+            "" | "none" | "disabled" | "mailpit" | "webhook"
+        ) {
+            return Err(FeralError::Config(format!(
+                "mailbox.provider must be \"none\", \"mailpit\" or \"webhook\", not '{}'",
+                self.mailbox.provider
+            )));
+        }
+        if mailbox_provider == "webhook"
+            && self
+                .mailbox
+                .webhook_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .is_none()
+            && self
+                .mailbox
+                .base_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .is_none()
+        {
+            return Err(FeralError::Config(
+                "mailbox.webhook_url is required for provider = \"webhook\"".to_string(),
+            ));
+        }
+        if mailbox_provider == "mailpit" {
+            if let Some(base) = self.mailbox.base_url.as_deref() {
+                let base = base.trim();
+                if !base.is_empty() && !base.starts_with("http://") && !base.starts_with("https://")
+                {
+                    return Err(FeralError::Config(
+                        "mailbox.base_url must be an http(s) URL".to_string(),
+                    ));
+                }
+            }
+        }
+        if !matches!(mailbox_provider.as_str(), "none" | "" | "disabled") {
+            let domain = self.mailbox.domain.trim();
+            if domain.is_empty() || domain.contains(['@', '/', ':', ' ']) {
+                return Err(FeralError::Config(
+                    "mailbox.domain must be a plain email domain".to_string(),
+                ));
+            }
+        }
+        if self.mailbox.poll_interval_ms == 0 {
+            return Err(FeralError::Config(
+                "mailbox.poll_interval_ms must be at least 1".to_string(),
+            ));
+        }
+        if self.mailbox.poll_timeout_secs == 0 {
+            return Err(FeralError::Config(
+                "mailbox.poll_timeout_secs must be at least 1".to_string(),
+            ));
+        }
+        if self
+            .mailbox
+            .token_env
+            .as_deref()
+            .is_some_and(|name| name.trim().is_empty())
+        {
+            return Err(FeralError::Config(
+                "mailbox.token_env is set but empty".to_string(),
+            ));
+        }
+        if let Some(max_cost) = self.budget.max_cost_usd {
+            if !max_cost.is_finite() || max_cost < 0.0 {
+                return Err(FeralError::Config(
+                    "budget.max_cost_usd must be a finite value >= 0".to_string(),
+                ));
+            }
+        }
+        if !self.budget.warn_at_ratio.is_finite()
+            || !(0.0..=1.0).contains(&self.budget.warn_at_ratio)
+        {
+            return Err(FeralError::Config(
+                "budget.warn_at_ratio must be between 0 and 1".to_string(),
+            ));
+        }
+        for (model, price) in &self.budget.model_prices {
+            if model.trim().is_empty() {
+                return Err(FeralError::Config(
+                    "budget.model_prices contains an empty model name".to_string(),
+                ));
+            }
+            if !price.input_per_mtok.is_finite()
+                || price.input_per_mtok < 0.0
+                || !price.output_per_mtok.is_finite()
+                || price.output_per_mtok < 0.0
+            {
+                return Err(FeralError::Config(format!(
+                    "budget.model_prices.{model} rates must be finite values >= 0"
+                )));
+            }
+            if let Some(cached) = price.cached_input_per_mtok {
+                if !cached.is_finite() || cached < 0.0 {
+                    return Err(FeralError::Config(format!(
+                        "budget.model_prices.{model}.cached_input_per_mtok must be a finite value >= 0"
+                    )));
+                }
             }
         }
         if self.ledger.path.as_os_str().is_empty() {
