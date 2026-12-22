@@ -1,4 +1,7 @@
-use feral_core::ledger::{AttemptResult, Endpoint, Ledger, LedgerEntry, ProofRecord};
+use feral_core::ledger::{
+    AttemptResult, Endpoint, Ledger, LedgerEntry, LlmSpendRecord, ProofRecord,
+};
+use feral_core::planner::LlmUsage;
 use feral_core::task_graph::{TaskNode, TaskStatus};
 use feral_core::tool::VulnClass;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -163,6 +166,105 @@ async fn serve(ledger: Ledger) -> (String, tokio::task::JoinHandle<()>) {
         axum::serve(listener, app).await.expect("serve");
     });
     (format!("http://{address}"), server)
+}
+
+#[tokio::test]
+async fn dashboard_surfaces_live_spend_remaining_and_phase_breakdown() {
+    let ledger = Ledger::in_memory().await.expect("ledger");
+    ledger
+        .record_llm_spend(&LlmSpendRecord::new(
+            "planner",
+            "mock",
+            "priced-model",
+            LlmUsage {
+                input_tokens: 1000,
+                output_tokens: 200,
+                cached_input_tokens: 100,
+            },
+            0.75,
+            10,
+        ))
+        .await
+        .expect("planner spend");
+    ledger
+        .record_llm_spend(&LlmSpendRecord::new(
+            "triage",
+            "mock",
+            "priced-model",
+            LlmUsage {
+                input_tokens: 500,
+                output_tokens: 100,
+                cached_input_tokens: 50,
+            },
+            0.25,
+            4,
+        ))
+        .await
+        .expect("triage spend");
+    ledger
+        .record_run_status("Completed", "within budget")
+        .await
+        .expect("status");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let address = listener.local_addr().expect("addr");
+    let app = feral_api::router_with_budget(ledger.clone(), None, Some(2.0), 0.8);
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.expect("serve");
+    });
+    let base = format!("http://{address}");
+    let summary: serde_json::Value = fetch(format!("{base}/api/summary"))
+        .await
+        .expect("summary")
+        .json()
+        .await
+        .expect("json");
+    assert_eq!(summary["spent_usd"], 1.0);
+    assert_eq!(summary["cost_usd"], 1.0);
+    assert_eq!(summary["remaining_usd"], 1.0);
+    assert_eq!(summary["max_cost_usd"], 2.0);
+    assert_eq!(summary["budget_exhausted"], false);
+    assert_eq!(summary["cost_by_phase"]["planner"], 0.75);
+    assert_eq!(summary["cost_by_phase"]["triage"], 0.25);
+    assert_eq!(summary["spend"]["by_phase"]["planner"]["spent_usd"], 0.75);
+    assert_eq!(summary["spend"]["by_phase"]["triage"]["spent_usd"], 0.25);
+    assert_eq!(summary["spend"]["cached_input_tokens"], 150);
+    assert_eq!(summary["spend"]["calls"], 2);
+    assert_eq!(summary["spend"]["run_status"]["status"], "Completed");
+
+    let graph: serde_json::Value = fetch(format!("{base}/api/graph"))
+        .await
+        .expect("graph")
+        .json()
+        .await
+        .expect("graph json");
+    assert_eq!(graph["metrics"]["spent_usd"], 1.0);
+    assert_eq!(graph["metrics"]["remaining_usd"], 1.0);
+    assert_eq!(graph["metrics"]["max_cost_usd"], 2.0);
+    assert_eq!(graph["spend"]["by_phase"]["triage"]["spent_usd"], 0.25);
+    let page = fetch(format!("{base}/"))
+        .await
+        .expect("page")
+        .text()
+        .await
+        .expect("html");
+    assert!(page.contains("spent"));
+    assert!(page.contains("remaining"));
+
+    ledger
+        .record_run_status("Partial", "budget_exhausted")
+        .await
+        .expect("partial status");
+    let updated: serde_json::Value = fetch(format!("{base}/api/summary"))
+        .await
+        .expect("summary")
+        .json()
+        .await
+        .expect("json");
+    assert_eq!(updated["budget_exhausted"], true);
+    assert_eq!(updated["spend"]["run_status"]["status"], "Partial");
+    server.abort();
 }
 
 #[tokio::test]
@@ -337,6 +439,89 @@ async fn escapes_routes_rendered_into_the_coverage_table() {
         .expect("html");
     assert!(!page.contains("<script>alert(1)</script>"));
 
+    server.abort();
+}
+
+#[tokio::test]
+async fn proof_agent_endpoint_returns_redacted_bundle_and_ui_action() {
+    let ledger = Ledger::in_memory().await.expect("ledger");
+    let entry = LedgerEntry::new(
+        "GET http://127.0.0.1:3000/api/v1/orders/2",
+        VulnClass::Idor,
+        "cross-account order read",
+        "agent-1",
+        AttemptResult::Confirmed,
+        12,
+    );
+    ledger.record(&entry).await.expect("record");
+    let curl = "curl -i -sS -X GET 'http://127.0.0.1:3000/api/v1/orders/2' -H 'Authorization: Bearer raw-bearer-secret' -H 'Cookie: sid=raw-cookie-secret'";
+    let proof = ProofRecord::new(
+        entry.id,
+        AttemptResult::Confirmed,
+        Some("data_leak".to_string()),
+        "cross-account read exposed another account",
+        vec![format!("Replay: {curl}")],
+    )
+    .with_curl(curl);
+    ledger.record_proof(&proof).await.expect("proof");
+    let (base, server) = serve(ledger).await;
+
+    let page = fetch(format!("{base}/"))
+        .await
+        .expect("page")
+        .text()
+        .await
+        .expect("html");
+    assert!(page.contains("Copy for agent"));
+
+    let response = fetch(format!("{base}/api/proofs/{}/agent", proof.id))
+        .await
+        .expect("agent endpoint");
+    assert_eq!(response.status().as_u16(), 200);
+    let body = response.text().await.expect("agent body");
+    for secret in ["raw-bearer-secret", "raw-cookie-secret"] {
+        assert!(!body.contains(secret), "agent JSON leaked {secret}: {body}");
+    }
+    let payload: serde_json::Value = serde_json::from_str(&body).expect("agent json");
+    assert_eq!(payload["proof_id"], proof.id.to_string());
+    assert_eq!(payload["verdict"], "confirmed");
+    assert_eq!(payload["kind"], "data_leak");
+    assert_eq!(payload["vuln_class"], "idor");
+    assert_eq!(payload["redacted"], true);
+    assert!(payload["root_cause_summary"]
+        .as_str()
+        .unwrap_or_default()
+        .contains("ownership"));
+    assert!(payload["diff_summary"]
+        .as_str()
+        .unwrap_or_default()
+        .contains("No source diff"));
+    assert_eq!(payload["affected"]["endpoint"], entry.endpoint_or_target);
+    assert!(payload["suggested_fix"]
+        .as_str()
+        .unwrap_or_default()
+        .contains("owner"));
+    assert_eq!(payload["commands"]["replay"], "feral replay");
+    assert!(payload["commands"]["fix"]
+        .as_str()
+        .unwrap_or_default()
+        .contains(&proof.id.to_string()));
+    for key in ["repro_sh", "repro_py"] {
+        let script = payload[key].as_str().expect("script");
+        assert!(script.contains("TARGET_BASE_URL"), "{key}: {script}");
+        assert!(script.contains("FERAL_TOKEN_A"), "{key}: {script}");
+    }
+    assert!(payload["agent_handoff_markdown"]
+        .as_str()
+        .unwrap_or_default()
+        .contains("feral replay"));
+
+    let missing = fetch(format!(
+        "{base}/api/proofs/00000000-0000-4000-8000-000000000000/agent"
+    ))
+    .await
+    .expect("missing proof");
+    assert_eq!(missing.status().as_u16(), 404);
     server.abort();
 }
 
