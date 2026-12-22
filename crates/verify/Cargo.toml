@@ -9,6 +9,10 @@ repository.workspace = true
 homepage.workspace = true
 description = "Isolated replay sandbox and proof-artifact engine"
 
+[features]
+default = []
+browser = []
+
 [dependencies]
 aes.workspace = true
 async-trait.workspace = true

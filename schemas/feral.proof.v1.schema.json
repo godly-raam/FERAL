@@ -12,7 +12,7 @@
     },
     "kind": {
       "type": "string",
-      "enum": ["data_leak", "auth_bypass", "callback", "code_exec", "code_vuln"]
+      "enum": ["data_leak", "auth_bypass", "callback", "code_exec", "code_vuln", "browser_xss", "browser_spa_auth"]
     },
     "evidence": {
       "type": "string",
@@ -27,6 +27,12 @@
       }
     },
     "curl": {
+      "type": ["string", "null"]
+    },
+    "parent_proof_id": {
+      "type": ["string", "null"]
+    },
+    "variant_of": {
       "type": ["string", "null"]
     },
     "warnings": {
