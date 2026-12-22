@@ -3,6 +3,8 @@
 pub use feral_auth::{auth, http, session_import};
 
 pub mod auth_bypass;
+#[cfg(feature = "browser")]
+pub mod browser;
 pub mod callback;
 pub mod chain;
 pub mod code_exec;
@@ -18,8 +20,14 @@ pub mod oracle;
 pub mod proof;
 pub mod sandbox;
 pub mod state_diff;
+pub mod variants;
 
 pub use auth_bypass::AuthBypassVerifier;
+#[cfg(feature = "browser")]
+pub use browser::{
+    validate_cdp_url, BrowserOptions, BrowserOracle, BrowserTimeouts, BrowserVerifier,
+    PageSnapshot, SpaAuthResult, XssOracleResult,
+};
 pub use callback::CallbackVerifier;
 pub use chain::{
     deterministic_chains, ChainVerifier, DeterministicChain, DeterministicChainKind, ObjectBucket,
@@ -42,3 +50,4 @@ pub use matrix::{
 };
 pub use proof::{ProofArtifact, ProofKind, Verdict};
 pub use sandbox::{Sandbox, SandboxGuard, SandboxedTarget};
+pub use variants::{tested_routes, verify_variant, VariantPlan, VariantSweep};

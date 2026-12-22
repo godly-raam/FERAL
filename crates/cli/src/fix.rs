@@ -248,6 +248,7 @@ pub async fn run(
     secondary_provider: Option<&dyn LlmProvider>,
     test_cmd: Option<&str>,
     benign_har: Option<&Path>,
+    allow_unpriced_model: bool,
 ) -> Result<(), FeralError> {
     if !repo.is_dir() {
         return Err(FeralError::Config(format!(
@@ -260,6 +261,7 @@ pub async fn run(
     }
     let mut config = EngagementConfig::load(config_path)?;
     crate::project::apply_state(&mut config, state);
+    config.budget.allow_unpriced_model |= allow_unpriced_model;
     let ledger = Ledger::open(&config.ledger.path).await?;
     let item = load_proof(&ledger, proof_id).await?;
     let source = locate_source(repo, &item)?;
@@ -272,7 +274,7 @@ pub async fn run(
     );
     println!("source:   {}:{}", source.relative.display(), source.line);
 
-    let provider = crate::build_provider(&config)?;
+    let provider = crate::build_provider(&config).await?;
     let (primary, secondary) = match secondary_provider {
         Some(second) => {
             let (primary, secondary) = tokio::join!(

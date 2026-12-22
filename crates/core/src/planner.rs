@@ -67,16 +67,57 @@ impl LlmRequest {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LlmUsage {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cached_input_tokens: u64,
+}
+
+impl LlmUsage {
+    pub fn total_tokens(&self) -> u64 {
+        self.input_tokens
+            .saturating_add(self.output_tokens)
+            .saturating_add(self.cached_input_tokens)
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct LlmCompletion {
     pub tool_input: Option<Value>,
     pub text: Option<String>,
     pub tokens: u64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cached_input_tokens: u64,
+    pub cost_usd: f64,
+}
+
+impl LlmCompletion {
+    pub fn usage(&self) -> LlmUsage {
+        LlmUsage {
+            input_tokens: self.input_tokens,
+            output_tokens: self.output_tokens,
+            cached_input_tokens: self.cached_input_tokens,
+        }
+    }
+
+    pub fn with_usage(mut self, usage: LlmUsage) -> Self {
+        self.tokens = usage.total_tokens();
+        self.input_tokens = usage.input_tokens;
+        self.output_tokens = usage.output_tokens;
+        self.cached_input_tokens = usage.cached_input_tokens;
+        self
+    }
 }
 
 #[async_trait]
 pub trait LlmProvider: Send + Sync {
     fn name(&self) -> &str;
+
+    fn model_name(&self) -> &str {
+        self.name()
+    }
 
     async fn complete(&self, request: LlmRequest) -> Result<LlmCompletion, FeralError>;
 
@@ -121,6 +162,10 @@ impl AnthropicProvider {
 impl LlmProvider for AnthropicProvider {
     fn name(&self) -> &str {
         "anthropic"
+    }
+
+    fn model_name(&self) -> &str {
+        &self.model
     }
 
     fn tokens_used(&self) -> u64 {
@@ -171,14 +216,27 @@ impl LlmProvider for AnthropicProvider {
             .await
             .map_err(|err| FeralError::Llm(format!("invalid JSON response: {err}")))?;
 
-        let used = payload
-            .pointer("/usage/input_tokens")
-            .and_then(Value::as_u64)
-            .unwrap_or(0)
-            + payload
+        let usage = LlmUsage {
+            input_tokens: payload
+                .pointer("/usage/input_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+                .saturating_add(
+                    payload
+                        .pointer("/usage/cache_creation_input_tokens")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0),
+                ),
+            output_tokens: payload
                 .pointer("/usage/output_tokens")
                 .and_then(Value::as_u64)
-                .unwrap_or(0);
+                .unwrap_or(0),
+            cached_input_tokens: payload
+                .pointer("/usage/cache_read_input_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+        };
+        let used = usage.total_tokens();
         self.tokens_used.fetch_add(used, Ordering::Relaxed);
 
         let blocks = payload
@@ -199,8 +257,9 @@ impl LlmProvider for AnthropicProvider {
                     return Ok(LlmCompletion {
                         tool_input: Some(input),
                         text: None,
-                        tokens: used,
-                    });
+                        ..LlmCompletion::default()
+                    }
+                    .with_usage(usage));
                 }
                 Some("text") => {
                     if let Some(chunk) = block.get("text").and_then(Value::as_str) {
@@ -221,8 +280,9 @@ impl LlmProvider for AnthropicProvider {
                 "model did not call {} (stop_reason: {stop}): {}",
                 request.tool_name, text
             )),
-            tokens: used,
-        })
+            ..LlmCompletion::default()
+        }
+        .with_usage(usage))
     }
 }
 
@@ -261,6 +321,10 @@ impl OpenAiCompatibleProvider {
 impl LlmProvider for OpenAiCompatibleProvider {
     fn name(&self) -> &str {
         "openai_compatible"
+    }
+
+    fn model_name(&self) -> &str {
+        &self.model
     }
 
     fn tokens_used(&self) -> u64 {
@@ -318,10 +382,31 @@ impl LlmProvider for OpenAiCompatibleProvider {
             .await
             .map_err(|err| FeralError::Llm(format!("invalid JSON response: {err}")))?;
 
-        let used = payload
-            .pointer("/usage/total_tokens")
+        let prompt_tokens = payload
+            .pointer("/usage/prompt_tokens")
             .and_then(Value::as_u64)
             .unwrap_or(0);
+        let cached_input_tokens = payload
+            .pointer("/usage/prompt_tokens_details/cached_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+            .min(prompt_tokens);
+        let output_tokens = payload
+            .pointer("/usage/completion_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or_else(|| {
+                payload
+                    .pointer("/usage/total_tokens")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0)
+                    .saturating_sub(prompt_tokens)
+            });
+        let usage = LlmUsage {
+            input_tokens: prompt_tokens.saturating_sub(cached_input_tokens),
+            output_tokens,
+            cached_input_tokens,
+        };
+        let used = usage.total_tokens();
         self.tokens_used.fetch_add(used, Ordering::Relaxed);
 
         let message = payload
@@ -345,8 +430,9 @@ impl LlmProvider for OpenAiCompatibleProvider {
                 return Ok(LlmCompletion {
                     tool_input: Some(input),
                     text: None,
-                    tokens: used,
-                });
+                    ..LlmCompletion::default()
+                }
+                .with_usage(usage));
             }
         }
 
@@ -359,8 +445,9 @@ impl LlmProvider for OpenAiCompatibleProvider {
                 .get("content")
                 .and_then(Value::as_str)
                 .map(str::to_string),
-            tokens: used,
-        })
+            ..LlmCompletion::default()
+        }
+        .with_usage(usage))
     }
 }
 
@@ -481,11 +568,29 @@ impl ReplayProvider {
                     path.display()
                 )));
             }
-            responses.push(LlmCompletion {
-                tool_input,
-                text: None,
-                tokens: entry.get("tokens").and_then(Value::as_u64).unwrap_or(0),
-            });
+            let tokens = entry.get("tokens").and_then(Value::as_u64).unwrap_or(0);
+            let usage = LlmUsage {
+                input_tokens: entry
+                    .get("input_tokens")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(tokens),
+                output_tokens: entry
+                    .get("output_tokens")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0),
+                cached_input_tokens: entry
+                    .get("cached_input_tokens")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0),
+            };
+            responses.push(
+                LlmCompletion {
+                    tool_input,
+                    text: None,
+                    ..LlmCompletion::default()
+                }
+                .with_usage(usage),
+            );
         }
         Ok(Self {
             responses,
@@ -500,7 +605,7 @@ impl ReplayProvider {
                 .map(|tool_input| LlmCompletion {
                     tool_input: Some(tool_input),
                     text: None,
-                    tokens: 0,
+                    ..LlmCompletion::default()
                 })
                 .collect(),
             next: AtomicUsize::new(0),
@@ -517,6 +622,10 @@ impl ReplayProvider {
 #[async_trait]
 impl LlmProvider for ReplayProvider {
     fn name(&self) -> &str {
+        "replay"
+    }
+
+    fn model_name(&self) -> &str {
         "replay"
     }
 
@@ -799,13 +908,15 @@ impl LlmPlanner {
         self
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn record_trace(
         &self,
         iteration: u64,
         prompt: &str,
         response: &str,
         parsed_ok: bool,
-        tokens: u64,
+        usage: LlmUsage,
+        cost_usd: f64,
         latency_ms: u64,
     ) {
         let trace = LlmTrace::new(
@@ -815,10 +926,11 @@ impl LlmPlanner {
             prompt,
             response,
             parsed_ok,
-            tokens,
-            0,
+            usage.input_tokens,
+            usage.output_tokens,
             latency_ms,
-        );
+        )
+        .with_spend(usage.cached_input_tokens, cost_usd);
         let result = if let Some(ledger) = &self.ledger {
             ledger.record_llm_trace(&trace).await
         } else if let Some(path) = &self.trace_path {
@@ -866,7 +978,8 @@ impl LlmPlanner {
                     &prompt,
                     &err.to_string(),
                     false,
-                    0,
+                    LlmUsage::default(),
+                    0.0,
                     started.elapsed().as_millis() as u64,
                 )
                 .await;
@@ -880,13 +993,14 @@ impl LlmPlanner {
             .map(Value::to_string)
             .or_else(|| completion.text.clone())
             .unwrap_or_default();
-        let Some(input) = completion.tool_input else {
+        let Some(input) = completion.tool_input.clone() else {
             self.record_trace(
                 iteration,
                 &prompt,
                 &response_raw,
                 false,
-                completion.tokens,
+                completion.usage(),
+                completion.cost_usd,
                 latency_ms,
             )
             .await;
@@ -905,7 +1019,8 @@ impl LlmPlanner {
                     &prompt,
                     &response_raw,
                     false,
-                    completion.tokens,
+                    completion.usage(),
+                    completion.cost_usd,
                     latency_ms,
                 )
                 .await;
@@ -919,7 +1034,8 @@ impl LlmPlanner {
                 &prompt,
                 &response_raw,
                 false,
-                completion.tokens,
+                completion.usage(),
+                completion.cost_usd,
                 latency_ms,
             )
             .await;
@@ -932,7 +1048,8 @@ impl LlmPlanner {
             &prompt,
             &response_raw,
             true,
-            completion.tokens,
+            completion.usage(),
+            completion.cost_usd,
             latency_ms,
         )
         .await;

@@ -22,6 +22,10 @@ pub struct Proof {
     pub evidence: String,
     pub reproducible_steps: Vec<String>,
     pub curl: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_proof_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub variant_of: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
 }
@@ -53,6 +57,31 @@ pub struct VerdictSummary {
     pub tokens_per_confirmed_finding: Option<u64>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct PhaseBudget {
+    pub spent_usd: f64,
+    pub calls: u64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cached_input_tokens: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct BudgetMetadata {
+    pub max_cost_usd: Option<f64>,
+    pub spent_usd: f64,
+    pub remaining_usd: Option<f64>,
+    pub warn_at_ratio: f64,
+    pub budget_exhausted: bool,
+    pub calls: u64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cached_input_tokens: u64,
+    pub by_phase: BTreeMap<String, PhaseBudget>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProofDigest {
@@ -63,7 +92,7 @@ pub struct ProofDigest {
     pub evidence_sha256: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EngagementAttestation {
     pub schema_version: String,
@@ -74,6 +103,8 @@ pub struct EngagementAttestation {
     pub proof_digests: Vec<ProofDigest>,
     #[serde(default)]
     pub device_action_count: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget: Option<BudgetMetadata>,
     pub attestation_sha256: String,
 }
 
@@ -242,6 +273,40 @@ pub async fn generate(
     }
 
     let device_action_count = ledger.device_action_count().await?;
+    let spend = ledger.llm_spend_summary().await?;
+    let max_cost_usd = config.budget.max_cost_usd;
+    let run_status = ledger.run_status().await?;
+    let budget_exhausted = run_status
+        .as_ref()
+        .is_some_and(|status| status.status.eq_ignore_ascii_case("partial"))
+        || max_cost_usd.is_some_and(|max| spend.spent_usd >= max - 1e-9);
+    let budget = BudgetMetadata {
+        max_cost_usd,
+        spent_usd: spend.spent_usd,
+        remaining_usd: max_cost_usd.map(|max| (max - spend.spent_usd).max(0.0)),
+        warn_at_ratio: config.budget.warn_at_ratio,
+        budget_exhausted,
+        calls: spend.calls,
+        input_tokens: spend.input_tokens,
+        output_tokens: spend.output_tokens,
+        cached_input_tokens: spend.cached_input_tokens,
+        by_phase: spend
+            .by_phase
+            .into_iter()
+            .map(|(phase, item)| {
+                (
+                    phase,
+                    PhaseBudget {
+                        spent_usd: item.spent_usd,
+                        calls: item.calls,
+                        input_tokens: item.input_tokens,
+                        output_tokens: item.output_tokens,
+                        cached_input_tokens: item.cached_input_tokens,
+                    },
+                )
+            })
+            .collect(),
+    };
     let mut attestation = EngagementAttestation {
         schema_version: SCHEMA_VERSION.to_string(),
         engagement_manifest_sha256: manifest_sha256(config)?,
@@ -250,6 +315,7 @@ pub async fn generate(
         verdict_summary,
         proof_digests,
         device_action_count,
+        budget: Some(budget),
         attestation_sha256: String::new(),
     };
     attestation.attestation_sha256 = attestation.compute_sha256()?;
@@ -268,6 +334,9 @@ impl EngagementAttestation {
         });
         if self.device_action_count > 0 {
             payload["device_action_count"] = json!(self.device_action_count);
+        }
+        if let Some(budget) = &self.budget {
+            payload["budget"] = json!(budget);
         }
         Ok(sha256_hex(canonical(&payload)?.as_bytes()))
     }
@@ -300,7 +369,8 @@ pub fn default_output(state: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ledger::{LedgerEntry, ProofRecord};
+    use crate::ledger::{LedgerEntry, LlmSpendRecord, ProofRecord};
+    use crate::planner::LlmUsage;
     use crate::tool::VulnClass;
     use uuid::Uuid;
 
@@ -395,6 +465,21 @@ sarif = ["{}"]
             .await
             .expect("policy block");
 
+        ledger
+            .record_llm_spend(&LlmSpendRecord::new(
+                "planner",
+                "mock",
+                "priced-model",
+                LlmUsage {
+                    input_tokens: 1000,
+                    output_tokens: 250,
+                    cached_input_tokens: 100,
+                },
+                0.5,
+                7,
+            ))
+            .await
+            .expect("spend");
         let attestation = generate(&config, &ledger).await.expect("attest");
         assert_eq!(attestation.schema_version, SCHEMA_VERSION);
         assert_eq!(attestation.attestation_sha256.len(), 64);
@@ -402,6 +487,14 @@ sarif = ["{}"]
         assert_eq!(attestation.verdict_summary.confirmed, 1);
         assert_eq!(attestation.verdict_summary.rejected, 1);
         assert_eq!(attestation.verdict_summary.total_tokens, 200);
+        let budget = attestation.budget.as_ref().expect("budget metadata");
+        assert_eq!(budget.spent_usd, 0.5);
+        assert_eq!(budget.calls, 1);
+        assert_eq!(budget.input_tokens, 1000);
+        assert_eq!(budget.output_tokens, 250);
+        assert_eq!(budget.cached_input_tokens, 100);
+        assert_eq!(budget.by_phase["planner"].spent_usd, 0.5);
+        assert!(!budget.budget_exhausted);
         assert_eq!(attestation.policy_audit.disallowed_class, 1);
         assert_eq!(attestation.input_artifacts.len(), 1);
         assert_eq!(
@@ -531,6 +624,8 @@ sarif = ["{}"]
             evidence: "cross-account read of basket 7".to_string(),
             reproducible_steps: vec!["GET /rest/basket/7 as user_b".to_string()],
             curl: Some("curl -H 'Authorization: Bearer test' /rest/basket/7".to_string()),
+            parent_proof_id: Some("00000000-0000-4000-8000-000000000001".to_string()),
+            variant_of: Some("rest_sibling /api/v1/invoices/{id}".to_string()),
             warnings: vec!["suspected_decoy: canary baseline matched".to_string()],
         };
         validate(
@@ -538,6 +633,22 @@ sarif = ["{}"]
             &proof_schema,
             "$",
         );
+        for kind in ["browser_xss", "browser_spa_auth"] {
+            let browser_proof = Proof {
+                kind: kind.to_string(),
+                evidence: "deterministic browser CDP oracle proved marker execution".to_string(),
+                reproducible_steps: vec!["Replay the browser oracle against the target".to_string()],
+                curl: None,
+                parent_proof_id: None,
+                variant_of: None,
+                warnings: vec!["csp_blocked: inline script warning".to_string()],
+            };
+            validate(
+                &serde_json::to_value(&browser_proof).expect("browser proof json"),
+                &proof_schema,
+                "$",
+            );
+        }
 
         let receipt_schema: Value = serde_json::from_str(include_str!(
             "../../../schemas/feral.attestation.v1.schema.json"
@@ -566,6 +677,27 @@ sarif = ["{}"]
                 evidence_sha256: "d".repeat(64),
             }],
             device_action_count: 1,
+            budget: Some(BudgetMetadata {
+                max_cost_usd: Some(25.0),
+                spent_usd: 0.42,
+                remaining_usd: Some(24.58),
+                warn_at_ratio: 0.8,
+                budget_exhausted: false,
+                calls: 3,
+                input_tokens: 1200,
+                output_tokens: 300,
+                cached_input_tokens: 200,
+                by_phase: BTreeMap::from([(
+                    "planner".to_string(),
+                    PhaseBudget {
+                        spent_usd: 0.42,
+                        calls: 3,
+                        input_tokens: 1200,
+                        output_tokens: 300,
+                        cached_input_tokens: 200,
+                    },
+                )]),
+            }),
             attestation_sha256: "b".repeat(64),
         };
         validate(

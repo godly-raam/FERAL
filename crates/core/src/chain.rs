@@ -473,6 +473,7 @@ mod tests {
                 })),
                 text: None,
                 tokens: 7,
+                ..Default::default()
             },
             seen: std::sync::Mutex::new(None),
         });

@@ -1,11 +1,13 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use time::OffsetDateTime;
 
 use feral_core::chain::ChainSetup;
-use feral_core::ledger::{Ledger, ResourceObject};
+use feral_core::ledger::{redact_secrets, Ledger, ResourceObject};
+use feral_core::mailbox::{MailMessage, MailboxProvider};
 use feral_core::resource_graph::resource_type_of;
 use feral_core::scope::{guard_in, Scope};
 use feral_core::tool::VulnClass;
@@ -281,6 +283,8 @@ pub struct ChainVerifier {
     scope: Option<Scope>,
     ledger: Option<Ledger>,
     bucket: Arc<Mutex<ObjectBucket>>,
+    mailbox: Option<Arc<dyn MailboxProvider>>,
+    mailbox_timeout: Duration,
 }
 
 impl Default for ChainVerifier {
@@ -296,6 +300,8 @@ impl ChainVerifier {
             scope: None,
             ledger: None,
             bucket: Arc::new(Mutex::new(ObjectBucket::new())),
+            mailbox: None,
+            mailbox_timeout: Duration::from_secs(15),
         }
     }
 
@@ -311,6 +317,16 @@ impl ChainVerifier {
 
     pub fn with_bucket(mut self, bucket: Arc<Mutex<ObjectBucket>>) -> Self {
         self.bucket = bucket;
+        self
+    }
+
+    pub fn with_mailbox(mut self, mailbox: Arc<dyn MailboxProvider>) -> Self {
+        self.mailbox = Some(mailbox);
+        self
+    }
+
+    pub fn with_mailbox_timeout(mut self, timeout: Duration) -> Self {
+        self.mailbox_timeout = timeout;
         self
     }
 
@@ -409,12 +425,66 @@ fn setup_template(setup: &ChainSetup) -> Result<RequestTemplate, VerifyError> {
     })
 }
 
+fn mailbox_kind(spec: &str) -> Option<String> {
+    let trimmed = spec.trim();
+    let (kind, rest) = trimmed.split_once(':')?;
+    if !kind.eq_ignore_ascii_case("mailbox") {
+        return None;
+    }
+    Some(rest.trim().to_ascii_lowercase().replace('-', "_"))
+}
+
+fn setup_uses_mailbox(setup: &ChainSetup) -> bool {
+    let body = setup.body.as_deref().unwrap_or_default();
+    setup.location.contains("{{mailbox_address}}")
+        || setup.location.contains("{{mailbox}}")
+        || body.contains("{{mailbox_address}}")
+        || body.contains("{{mailbox}}")
+        || setup
+            .extract
+            .values()
+            .any(|spec| mailbox_kind(spec).is_some())
+}
+
+fn mailbox_value(kind: &str, message: &MailMessage) -> Option<String> {
+    match kind {
+        "otp" | "code" | "pin" => message.primary_otp().map(str::to_string),
+        "url" | "link" | "verification_url" | "magic_link" => {
+            message.primary_verification_url().map(str::to_string)
+        }
+        "subject" => Some(message.subject.clone()),
+        "from" | "sender" => Some(message.sender.clone()),
+        "id" => Some(message.id.clone()),
+        _ => None,
+    }
+}
+
 fn extract_values(
     probe: &Probe,
     setup: &ChainSetup,
+    message: Option<&MailMessage>,
 ) -> Result<BTreeMap<String, String>, VerifyError> {
     let mut values = BTreeMap::new();
     for (name, spec) in &setup.extract {
+        if let Some(kind) = mailbox_kind(spec) {
+            let message = message.ok_or_else(|| {
+                VerifyError::Response(format!(
+                    "extractor '{spec}' for '{name}' needs a polled mailbox message"
+                ))
+            })?;
+            let value = mailbox_value(&kind, message).filter(|value| !value.trim().is_empty());
+            let Some(value) = value else {
+                return Err(VerifyError::Response(
+                    if mailbox_value(&kind, message).is_some() {
+                        format!("mailbox extractor '{spec}' found no value for '{name}' in the latest message")
+                    } else {
+                        format!("unsupported mailbox extractor '{spec}' for '{name}'")
+                    },
+                ));
+            };
+            values.insert(name.clone(), value);
+            continue;
+        }
         let extractor = Extractor::parse(spec).ok_or_else(|| {
             VerifyError::Response(format!("unsupported extractor spec '{spec}' for '{name}'"))
         })?;
@@ -474,7 +544,23 @@ impl Verifier for ChainVerifier {
             ))));
         };
 
-        let setup_template = setup_template(setup)?;
+        let needs_mailbox = setup_uses_mailbox(setup);
+        let mut mailbox_address = None;
+        let mut setup_values = owner.values.clone();
+        if needs_mailbox {
+            let Some(provider) = &self.mailbox else {
+                return Ok(Some(Verdict::inconclusive(format!(
+                    "step 1 setup for {} uses the test mailbox, but no [mailbox] provider is configured",
+                    owner.name
+                ))));
+            };
+            let address = provider.allocate_address(&format!("chain-{}", owner.name));
+            setup_values.insert("mailbox_address".to_string(), address.clone());
+            setup_values.insert("mailbox".to_string(), address.clone());
+            mailbox_address = Some(address);
+        }
+        let setup_template = setup_template(setup)?.render(&setup_values);
+        let setup_since = OffsetDateTime::now_utc() - time::Duration::seconds(5);
         if let Some(scope) = &self.scope {
             let setup_url = absolute(base, &setup_template.path);
             if let Err(err) = scope.check_side_effects(
@@ -498,12 +584,53 @@ impl Verifier for ChainVerifier {
                 setup_template.method, setup_template.path, owner.name, setup_probe.status
             ))));
         }
-        let values = match extract_values(&setup_probe, setup) {
+        let mailbox_message = if let Some(address) = &mailbox_address {
+            let wants_mailbox_extract = setup
+                .extract
+                .values()
+                .any(|spec| mailbox_kind(spec).is_some());
+            if wants_mailbox_extract {
+                let provider = self
+                    .mailbox
+                    .as_ref()
+                    .expect("mailbox provider checked before setup");
+                match provider
+                    .poll_messages(address, Some(setup_since), self.mailbox_timeout)
+                    .await
+                {
+                    Ok(messages) => messages.last().cloned(),
+                    Err(err) => {
+                        return Ok(Some(Verdict::inconclusive(format!(
+                            "mailbox poll failed: {err}"
+                        ))));
+                    }
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let mailbox_summary = mailbox_message
+            .as_ref()
+            .map(|message| message.planner_summary());
+        let values = match extract_values(&setup_probe, setup, mailbox_message.as_ref()) {
             Ok(values) => values,
             Err(err) => return Ok(Some(Verdict::inconclusive(err.to_string()))),
         };
         let resource_type = resource_type_of(&setup_template.path);
-        self.record_objects(base, &resource_type, &owner.name, &values)
+        let recordable: BTreeMap<String, String> = values
+            .iter()
+            .filter(|(name, _)| {
+                setup
+                    .extract
+                    .get(*name)
+                    .and_then(|spec| mailbox_kind(spec))
+                    .is_none()
+            })
+            .map(|(name, value)| (name.clone(), value.clone()))
+            .collect();
+        self.record_objects(base, &resource_type, &owner.name, &recordable)
             .await;
 
         let mut rendered = attacker.values.clone();
@@ -714,7 +841,7 @@ impl Verifier for ChainVerifier {
 
         let extracted = values
             .iter()
-            .map(|(name, value)| format!("{name}={value}"))
+            .map(|(name, value)| format!("{name}={}", redact_secrets(value)))
             .collect::<Vec<_>>()
             .join(", ");
         let eval = format!(
@@ -765,18 +892,32 @@ anonymous request -> HTTP {}; owner control -> HTTP {}",
                 attack_template.method, attack_template.path, owner.name, owner_view.status
             ),
         ];
+        if let Some(summary) = &mailbox_summary {
+            let compact = summary.replace('\n', " ");
+            steps.insert(
+                4,
+                format!(
+                    "Mailbox verification message: {}",
+                    compact.chars().take(240).collect::<String>()
+                ),
+            );
+        }
         if let Some(step) = own_step {
             steps.push(step);
         }
         if let Some(step) = state_step {
             steps.push(step);
         }
-        steps.push(format!("Step 1 replay: {setup_curl}"));
-        steps.push(format!("Step 2 replay: {attack_curl}"));
+        steps.push(format!("Step 1 replay: {}", redact_secrets(&setup_curl)));
+        steps.push(format!("Step 2 replay: {}", redact_secrets(&attack_curl)));
         steps.push(format!(
             "Candidate technique from the ledger: {}",
             candidate.technique
         ));
+        let steps: Vec<String> = steps
+            .into_iter()
+            .map(|step| redact_secrets(&step))
+            .collect();
         if let Some(warning) = crate::decoy::canary_warning(
             &self.client,
             auth,
@@ -788,8 +929,12 @@ anonymous request -> HTTP {}; owner control -> HTTP {}",
         {
             return Ok(Some(Verdict::likely(warning)));
         }
-        let mut proof = ProofArtifact::new(ProofKind::DataLeak, redact_emails(&eval), steps)?
-            .with_curl(format!("{setup_curl}\n{attack_curl}"));
+        let mut proof = ProofArtifact::new(
+            ProofKind::DataLeak,
+            redact_secrets(&redact_emails(&eval)),
+            steps,
+        )?
+        .with_curl(redact_secrets(&format!("{setup_curl}\n{attack_curl}")));
         if let Some(warning) = crate::decoy::static_credential_warning(&attack.body) {
             proof = proof.with_warning(warning);
         }

@@ -129,6 +129,7 @@ pub struct SideEffectPolicy {
     pub mode: SideEffectMode,
     pub allow_patterns: Vec<String>,
     pub allow_single_recipient: bool,
+    pub allowed_recipient_domains: Vec<String>,
 }
 
 const SENSITIVE_ACTION_TERMS: [&str; 12] = [
@@ -194,6 +195,9 @@ impl SideEffectPolicy {
         let bulk = matched
             .iter()
             .any(|term| BULK_ACTION_TERMS.contains(term) || haystack.contains("mass-delete"));
+        if !bulk && recipients_in_allowed_domains(body, &self.allowed_recipient_domains) {
+            return Ok(());
+        }
         if self.allow_single_recipient && !bulk && is_single_recipient(body) {
             return Ok(());
         }
@@ -228,6 +232,59 @@ fn graphql_mutation_names(query: &str) -> Option<String> {
         }
     }
     Some(names.join(" "))
+}
+
+fn recipients_in_allowed_domains(body: Option<&Value>, domains: &[String]) -> bool {
+    if domains.is_empty() {
+        return false;
+    }
+    let Some(Value::Object(map)) = body else {
+        return false;
+    };
+    for key in ["cc", "bcc"] {
+        match map.get(key) {
+            None | Some(Value::Null) => {}
+            Some(Value::Array(items)) if items.is_empty() => {}
+            Some(Value::String(text)) if text.trim().is_empty() => {}
+            _ => return false,
+        }
+    }
+    let mut addresses = Vec::new();
+    for key in ["to", "recipient", "recipients", "email", "emails"] {
+        let Some(value) = map.get(key) else {
+            continue;
+        };
+        match value {
+            Value::String(text) if !text.trim().is_empty() => {
+                addresses.push(text.trim().to_string())
+            }
+            Value::Array(items) => {
+                for item in items {
+                    match item {
+                        Value::String(text) if !text.trim().is_empty() => {
+                            addresses.push(text.trim().to_string())
+                        }
+                        _ => return false,
+                    }
+                }
+            }
+            Value::Null => {}
+            _ => return false,
+        }
+    }
+    if addresses.len() != 1 {
+        return false;
+    }
+    let address = &addresses[0];
+    let Some((local, domain)) = address.split_once('@') else {
+        return false;
+    };
+    if !local.to_ascii_lowercase().starts_with("feral-") || domain.contains('@') {
+        return false;
+    }
+    domains
+        .iter()
+        .any(|allowed| allowed.trim().eq_ignore_ascii_case(domain.trim()))
 }
 
 fn is_single_recipient(body: Option<&Value>) -> bool {

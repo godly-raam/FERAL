@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -350,7 +350,7 @@ impl TokenLedger {
     }
 }
 
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq)]
 pub struct EngagementSummary {
     pub hypotheses: usize,
     pub tokens: u64,
@@ -364,6 +364,11 @@ pub struct EngagementSummary {
     pub errors: usize,
     pub iterations: usize,
     pub budget_halted: bool,
+    pub budget_exhausted: bool,
+    pub spent_usd: f64,
+    pub remaining_usd: Option<f64>,
+    pub max_cost_usd: Option<f64>,
+    pub spend_by_phase: BTreeMap<String, f64>,
 }
 
 impl EngagementSummary {
@@ -379,7 +384,30 @@ impl EngagementSummary {
         println!("inconclusive:      {}", self.inconclusive);
         println!("skipped (deduped): {}", self.skipped_duplicates);
         println!("errors:            {}", self.errors);
-        if self.budget_halted {
+        println!("spent usd:         ${:.6}", self.spent_usd);
+        println!(
+            "cost cap usd:      {}",
+            self.max_cost_usd
+                .map(|value| format!("${value:.6}"))
+                .unwrap_or_else(|| "unbounded".to_string())
+        );
+        println!(
+            "remaining usd:     {}",
+            self.remaining_usd
+                .map(|value| format!("${value:.6}"))
+                .unwrap_or_else(|| "unbounded".to_string())
+        );
+        if !self.spend_by_phase.is_empty() {
+            let phases: Vec<String> = self
+                .spend_by_phase
+                .iter()
+                .map(|(phase, cost)| format!("{phase}=${cost:.6}"))
+                .collect();
+            println!("cost by phase:     {}", phases.join(" | "));
+        }
+        if self.budget_exhausted {
+            println!("budget:            budget_exhausted (Partial run)");
+        } else if self.budget_halted {
             println!("budget:            HALTED (partial report)");
         }
         println!("ledger entries:    {ledger_entries}");
@@ -617,7 +645,17 @@ impl Orchestrator {
                     ),
                 )
                 .await?;
-            let hypotheses = planner.plan(&plan_scope, &surface, &self.skills).await?;
+            let hypotheses = match planner.plan(&plan_scope, &surface, &self.skills).await {
+                Ok(hypotheses) => hypotheses,
+                Err(FeralError::BudgetExhausted(detail)) => {
+                    summary.budget_exhausted = true;
+                    summary.budget_halted = true;
+                    let _ = self.ledger.record_run_status("Partial", &detail).await;
+                    tracing::warn!(%detail, "planner stopped: budget_exhausted");
+                    break;
+                }
+                Err(err) => return Err(err),
+            };
             let planner_total = planner.tokens_used();
             let planner_delta = planner_total.saturating_sub(planner_seen);
             let creative_chains = hypotheses

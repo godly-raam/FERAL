@@ -1,0 +1,37 @@
+{
+  "as_of": "2025-06-01",
+  "currency": "USD",
+  "unit": "per_million_tokens",
+  "models": {
+    "claude-sonnet-4-20250514": {
+      "input_per_mtok": 3.0,
+      "output_per_mtok": 15.0,
+      "cached_input_per_mtok": 0.30
+    },
+    "claude-opus-4-20250514": {
+      "input_per_mtok": 15.0,
+      "output_per_mtok": 75.0,
+      "cached_input_per_mtok": 1.50
+    },
+    "claude-3-5-sonnet-20241022": {
+      "input_per_mtok": 3.0,
+      "output_per_mtok": 15.0,
+      "cached_input_per_mtok": 0.30
+    },
+    "claude-3-5-haiku-20241022": {
+      "input_per_mtok": 0.80,
+      "output_per_mtok": 4.0,
+      "cached_input_per_mtok": 0.08
+    },
+    "gpt-4o": {
+      "input_per_mtok": 2.50,
+      "output_per_mtok": 10.0,
+      "cached_input_per_mtok": 1.25
+    },
+    "gpt-4o-mini": {
+      "input_per_mtok": 0.15,
+      "output_per_mtok": 0.60,
+      "cached_input_per_mtok": 0.075
+    }
+  }
+}

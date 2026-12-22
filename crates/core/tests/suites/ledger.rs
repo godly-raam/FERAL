@@ -103,16 +103,24 @@ async fn proof_records_round_trip() {
     );
     ledger.record(&entry).await.expect("record");
 
+    let parent_id = uuid::Uuid::new_v4();
     let proof = ProofRecord::new(
         entry.id,
         AttemptResult::Confirmed,
         Some("data_leak".to_string()),
         "cross-account read of basket 7",
         vec!["GET /rest/basket/7 with another account's token".to_string()],
-    );
+    )
+    .with_lineage(parent_id, "data_leak /api/v1/orders/{id}");
     ledger.record_proof(&proof).await.expect("proof");
 
-    assert_eq!(ledger.proofs().await.unwrap(), vec![proof]);
+    let stored = ledger.proofs().await.unwrap();
+    assert_eq!(stored, vec![proof]);
+    assert_eq!(stored[0].parent_proof_id, Some(parent_id));
+    assert_eq!(
+        stored[0].variant_of.as_deref(),
+        Some("data_leak /api/v1/orders/{id}")
+    );
 }
 
 #[tokio::test]

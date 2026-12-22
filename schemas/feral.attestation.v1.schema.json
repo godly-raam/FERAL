@@ -85,6 +85,52 @@
       "type": "integer",
       "minimum": 0
     },
+    "budget": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "spent_usd",
+        "warn_at_ratio",
+        "budget_exhausted",
+        "calls",
+        "input_tokens",
+        "output_tokens",
+        "cached_input_tokens",
+        "by_phase"
+      ],
+      "properties": {
+        "max_cost_usd": { "type": ["number", "null"], "minimum": 0 },
+        "spent_usd": { "type": "number", "minimum": 0 },
+        "remaining_usd": { "type": ["number", "null"], "minimum": 0 },
+        "warn_at_ratio": { "type": "number", "minimum": 0, "maximum": 1 },
+        "budget_exhausted": { "type": "boolean" },
+        "calls": { "type": "integer", "minimum": 0 },
+        "input_tokens": { "type": "integer", "minimum": 0 },
+        "output_tokens": { "type": "integer", "minimum": 0 },
+        "cached_input_tokens": { "type": "integer", "minimum": 0 },
+        "by_phase": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "spent_usd",
+              "calls",
+              "input_tokens",
+              "output_tokens",
+              "cached_input_tokens"
+            ],
+            "properties": {
+              "spent_usd": { "type": "number", "minimum": 0 },
+              "calls": { "type": "integer", "minimum": 0 },
+              "input_tokens": { "type": "integer", "minimum": 0 },
+              "output_tokens": { "type": "integer", "minimum": 0 },
+              "cached_input_tokens": { "type": "integer", "minimum": 0 }
+            }
+          }
+        }
+      }
+    },
     "attestation_sha256": {
       "type": "string",
       "pattern": "^[0-9a-f]{64}$"

@@ -1,8 +1,10 @@
 use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::ledger::Endpoint;
+use crate::orchestrator::route_template;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum LifecycleVerb {
@@ -90,6 +92,193 @@ impl ResourceOperation {
             .as_deref()
             .is_some_and(is_identifier_parameter)
             || self.route.contains('{')
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RouteReference {
+    pub target: String,
+    pub method: String,
+    pub route: String,
+    pub path: String,
+    pub graphql_field: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SiblingRoute {
+    pub target: String,
+    pub method: String,
+    pub route: String,
+    pub concrete_path: String,
+    pub relation: &'static str,
+    pub graphql_field: Option<String>,
+}
+
+pub fn parse_route_reference(location: &str) -> RouteReference {
+    let trimmed = location.trim();
+    let (method, rest) = split_method(trimmed);
+    let (rest, body) = match rest.find(" {") {
+        Some(index) => (rest[..index].trim(), Some(rest[index..].trim())),
+        None => (rest, None),
+    };
+    let body_field = body.and_then(graphql_field_from_body);
+    let (target, raw_path, fragment) = match url::Url::parse(rest) {
+        Ok(url) => {
+            let mut origin = format!("{}://{}", url.scheme(), url.host_str().unwrap_or_default());
+            if let Some(port) = url.port() {
+                origin.push_str(&format!(":{port}"));
+            }
+            let mut path = url.path().to_string();
+            if path.is_empty() {
+                path.push('/');
+            }
+            if let Some(query) = url.query() {
+                path.push('?');
+                path.push_str(query);
+            }
+            (origin, path, url.fragment().map(str::to_string))
+        }
+        Err(_) => {
+            let (path, fragment) = match rest.split_once('#') {
+                Some((path, fragment)) => (path.to_string(), Some(fragment.to_string())),
+                None => (rest.to_string(), None),
+            };
+            (String::new(), path, fragment)
+        }
+    };
+    let raw_path = if raw_path.is_empty() {
+        "/".to_string()
+    } else {
+        raw_path
+    };
+    let graphql_field = body_field.or(fragment);
+    let route = if let Some(field) = &graphql_field {
+        let base = route_template(&raw_path);
+        format!("{base}#{field}")
+    } else {
+        route_template(&raw_path)
+    };
+    let method = if method.is_empty() {
+        if graphql_field.is_some() {
+            "POST".to_string()
+        } else {
+            "GET".to_string()
+        }
+    } else {
+        method
+    };
+    RouteReference {
+        target,
+        method,
+        route,
+        path: raw_path,
+        graphql_field,
+    }
+}
+
+fn split_method(location: &str) -> (String, &str) {
+    if let Some((head, tail)) = location.split_once(char::is_whitespace) {
+        let upper = head.to_ascii_uppercase();
+        if matches!(
+            upper.as_str(),
+            "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD" | "OPTIONS"
+        ) {
+            return (upper, tail.trim());
+        }
+    }
+    (String::new(), location)
+}
+
+fn graphql_field_from_body(raw: &str) -> Option<String> {
+    let body: Value = serde_json::from_str(raw).ok()?;
+    let query = body.get("query")?.as_str()?;
+    let after = query.split_once('{').map(|(_, rest)| rest)?;
+    let field = after
+        .trim_start()
+        .split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_'))
+        .next()?;
+    (!field.is_empty()).then(|| field.to_string())
+}
+
+fn is_placeholder(segment: &str) -> bool {
+    (segment.starts_with('{') && segment.ends_with('}'))
+        || (segment.starts_with(':') && segment.len() > 1)
+        || (!segment.is_empty() && segment.chars().all(|ch| ch.is_ascii_digit()))
+}
+
+fn route_base(route: &str) -> &str {
+    route.split(['?', '#']).next().unwrap_or(route)
+}
+
+fn sibling_shape(route: &str) -> Option<String> {
+    let path = route_base(route).trim_end_matches('/');
+    let segments: Vec<&str> = path
+        .split('/')
+        .filter(|segment| !segment.is_empty())
+        .collect();
+    if segments.len() < 2 {
+        return None;
+    }
+    let resource_index = segments
+        .iter()
+        .rposition(|segment| !is_placeholder(segment))?;
+    let masked: Vec<String> = segments
+        .iter()
+        .enumerate()
+        .map(|(index, segment)| {
+            if index == resource_index {
+                "*".to_string()
+            } else if is_placeholder(segment) {
+                "{id}".to_string()
+            } else {
+                (*segment).to_string()
+            }
+        })
+        .collect();
+    Some(format!("/{}", masked.join("/")))
+}
+
+fn instantiate_route(route: &str, seed_route: &str, seed_path: &str) -> String {
+    let route_path = route_base(route);
+    let seed_route_path = route_base(seed_route);
+    let seed_path_only = seed_path.split('?').next().unwrap_or(seed_path);
+    let route_segments: Vec<&str> = route_path
+        .split('/')
+        .filter(|segment| !segment.is_empty())
+        .collect();
+    let seed_route_segments: Vec<&str> = seed_route_path
+        .split('/')
+        .filter(|segment| !segment.is_empty())
+        .collect();
+    let seed_path_segments: Vec<&str> = seed_path_only
+        .split('/')
+        .filter(|segment| !segment.is_empty())
+        .collect();
+    let mut out = Vec::new();
+    for (index, segment) in route_segments.iter().enumerate() {
+        if is_placeholder(segment) {
+            let seed_is_placeholder = seed_route_segments
+                .get(index)
+                .is_some_and(|value| is_placeholder(value));
+            let value = seed_path_segments
+                .get(index)
+                .filter(|_| seed_is_placeholder)
+                .copied()
+                .filter(|value| !value.is_empty())
+                .unwrap_or("1");
+            out.push(value.to_string());
+        } else {
+            out.push((*segment).to_string());
+        }
+    }
+    let query = route
+        .split_once('?')
+        .map(|(_, query)| format!("?{query}"))
+        .unwrap_or_default();
+    if out.is_empty() {
+        format!("/{query}")
+    } else {
+        format!("/{}{query}", out.join("/"))
     }
 }
 
@@ -189,6 +378,98 @@ impl ResourceGraph {
             .into_iter()
             .filter_map(|index| self.operations.get(index))
             .collect()
+    }
+
+    pub fn sibling_routes(&self, seed: &RouteReference) -> Vec<SiblingRoute> {
+        let target_norm = seed.target.trim_end_matches('/');
+        let seed_operation = self.operations.iter().find(|operation| {
+            operation.method.eq_ignore_ascii_case(&seed.method)
+                && operation.route == seed.route
+                && (target_norm.is_empty() || operation.target.trim_end_matches('/') == target_norm)
+        });
+        let seed_resource = seed_operation
+            .map(|operation| operation.resource_type.clone())
+            .unwrap_or_else(|| resource_type_of(&seed.route));
+        let seed_verb = seed_operation
+            .map(|operation| operation.verb)
+            .unwrap_or_else(|| classify_verb(&seed.method, &seed.route, ""));
+        let seed_output = seed_operation.and_then(|operation| operation.output_type.clone());
+        let seed_graphql = seed.graphql_field.is_some()
+            || seed.route.contains('#')
+            || seed_operation.is_some_and(|operation| operation.source == "graphql");
+        let seed_shape = sibling_shape(&seed.route);
+        let mut found = Vec::new();
+        for operation in &self.operations {
+            let op_target_norm = operation.target.trim_end_matches('/');
+            if !target_norm.is_empty()
+                && !op_target_norm.is_empty()
+                && op_target_norm != target_norm
+            {
+                continue;
+            }
+            if operation.route == seed.route && operation.method.eq_ignore_ascii_case(&seed.method)
+            {
+                continue;
+            }
+            let relation = if operation.route == seed.route {
+                "http_method_variant"
+            } else if seed_graphql || operation.route.contains('#') || operation.source == "graphql"
+            {
+                if !seed_graphql {
+                    continue;
+                }
+                let op_output = operation
+                    .output_type
+                    .as_deref()
+                    .or(operation.input_type.as_deref());
+                let same_type = seed_output.as_deref().is_some_and(|output| {
+                    op_output.is_some_and(|other| other.eq_ignore_ascii_case(output))
+                });
+                let same_root = operation.verb == seed_verb
+                    && route_base(&operation.route) == route_base(&seed.route);
+                if !same_type && !same_root {
+                    continue;
+                }
+                "graphql_object_type"
+            } else if operation.resource_type == seed_resource {
+                "rest_resource_family"
+            } else if operation.method.eq_ignore_ascii_case(&seed.method)
+                && seed_shape.is_some()
+                && seed_shape == sibling_shape(&operation.route)
+            {
+                "rest_sibling"
+            } else {
+                continue;
+            };
+            let concrete_path = instantiate_route(&operation.route, &seed.route, &seed.path);
+            let graphql_field = operation
+                .route
+                .split_once('#')
+                .map(|(_, field)| field.to_string());
+            found.push(SiblingRoute {
+                target: if operation.target.trim().is_empty() {
+                    seed.target.clone()
+                } else {
+                    operation.target.clone()
+                },
+                method: operation.method.clone(),
+                route: operation.route.clone(),
+                concrete_path,
+                relation,
+                graphql_field,
+            });
+        }
+        found.sort_by(|left, right| {
+            relation_priority(left.relation)
+                .cmp(&relation_priority(right.relation))
+                .then_with(|| left.route.cmp(&right.route))
+                .then_with(|| left.method.cmp(&right.method))
+                .then_with(|| left.target.cmp(&right.target))
+        });
+        found.dedup_by(|left, right| {
+            left.target == right.target && left.method == right.method && left.route == right.route
+        });
+        found
     }
 
     fn infer_edges(&mut self) {
@@ -299,6 +580,16 @@ impl ResourceGraph {
             self.visit_topological(consumer, visited, active, ordered);
         }
         active.remove(&index);
+    }
+}
+
+fn relation_priority(relation: &str) -> u8 {
+    match relation {
+        "http_method_variant" => 0,
+        "rest_resource_family" => 1,
+        "rest_sibling" => 2,
+        "graphql_object_type" => 3,
+        _ => 4,
     }
 }
 

@@ -353,6 +353,14 @@ provider = "openai_compatible"
 base_url = "http://{llm}/v1"
 model = "stub"
 max_hypotheses = 1
+[budget.model_prices."stub"]
+input_per_mtok = 1.0
+output_per_mtok = 1.0
+cached_input_per_mtok = 0.0
+[budget.model_prices."stub-b"]
+input_per_mtok = 1.0
+output_per_mtok = 1.0
+cached_input_per_mtok = 0.0
 [ledger]
 path = "{}"
 [tools]

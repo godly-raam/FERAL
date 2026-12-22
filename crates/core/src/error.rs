@@ -28,6 +28,12 @@ pub enum FeralError {
     #[error("llm request failed: {0}")]
     Llm(String),
 
+    #[error("budget_exhausted: {0}")]
+    BudgetExhausted(String),
+
+    #[error("unpriced_model: {0}")]
+    UnpricedModel(String),
+
     #[error("retest gate failed: {0}")]
     Retest(String),
 }

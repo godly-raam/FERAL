@@ -11,6 +11,8 @@ pub enum ProofKind {
     Callback,
     CodeExec,
     CodeVuln,
+    BrowserXss,
+    BrowserSpaAuth,
 }
 
 impl ProofKind {
@@ -21,6 +23,8 @@ impl ProofKind {
             ProofKind::Callback => "callback",
             ProofKind::CodeExec => "code_exec",
             ProofKind::CodeVuln => "code_vuln",
+            ProofKind::BrowserXss => "browser_xss",
+            ProofKind::BrowserSpaAuth => "browser_spa_auth",
         }
     }
 }

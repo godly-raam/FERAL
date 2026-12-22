@@ -5,7 +5,7 @@ use std::net::{SocketAddr, ToSocketAddrs};
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::extract::{Request, State};
+use axum::extract::{Path, Request, State};
 use axum::http::{header, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -23,12 +23,27 @@ use tokio_stream::{wrappers::IntervalStream, StreamExt};
 struct AppState {
     ledger: Ledger,
     auth_token: Option<String>,
+    max_cost_usd: Option<f64>,
+    warn_at_ratio: f64,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct ServeOptions {
     pub allow_remote: bool,
     pub auth_token: Option<String>,
+    pub max_cost_usd: Option<f64>,
+    pub warn_at_ratio: f64,
+}
+
+impl Default for ServeOptions {
+    fn default() -> Self {
+        Self {
+            allow_remote: false,
+            auth_token: None,
+            max_cost_usd: None,
+            warn_at_ratio: 0.8,
+        }
+    }
 }
 
 pub fn validation_error(message: impl Into<String>) -> std::io::Error {
@@ -135,9 +150,20 @@ pub fn router(ledger: Ledger) -> Router {
 }
 
 pub fn router_with_token(ledger: Ledger, auth_token: Option<String>) -> Router {
+    router_with_budget(ledger, auth_token, None, 0.8)
+}
+
+pub fn router_with_budget(
+    ledger: Ledger,
+    auth_token: Option<String>,
+    max_cost_usd: Option<f64>,
+    warn_at_ratio: f64,
+) -> Router {
     let state = Arc::new(AppState {
         ledger,
         auth_token: auth_token.filter(|token| !token.trim().is_empty()),
+        max_cost_usd,
+        warn_at_ratio,
     });
     Router::new()
         .route("/", get(index))
@@ -147,6 +173,7 @@ pub fn router_with_token(ledger: Ledger, auth_token: Option<String>) -> Router {
         .route("/api/events", get(graph_events))
         .route("/api/ledger", get(entries))
         .route("/api/proofs", get(proofs))
+        .route("/api/proofs/{id}/agent", get(proof_agent))
         .route("/events", get(events))
         .layer(middleware::from_fn_with_state(
             Arc::clone(&state),
@@ -166,7 +193,16 @@ pub async fn serve_with_options(
 ) -> std::io::Result<()> {
     let address = validate_bind(bind, options.allow_remote, options.auth_token.as_deref())?;
     let listener = tokio::net::TcpListener::bind(address).await?;
-    axum::serve(listener, router_with_token(ledger, options.auth_token)).await
+    axum::serve(
+        listener,
+        router_with_budget(
+            ledger,
+            options.auth_token,
+            options.max_cost_usd,
+            options.warn_at_ratio,
+        ),
+    )
+    .await
 }
 
 async fn index() -> Response {
@@ -188,9 +224,20 @@ async fn summary(State(state): State<Arc<AppState>>) -> Response {
         Err(err) => return internal(err.to_string()),
     };
 
+    let spend = match spend_payload(&state.ledger, state.max_cost_usd, state.warn_at_ratio).await {
+        Ok(spend) => spend,
+        Err(err) => return internal(err.to_string()),
+    };
     let mut payload = metrics(&entries);
     payload["proofs"] = json!(proofs.len());
     payload["coverage"] = json!(coverage);
+    payload["spent_usd"] = spend["spent_usd"].clone();
+    payload["cost_usd"] = spend["cost_usd"].clone();
+    payload["remaining_usd"] = spend["remaining_usd"].clone();
+    payload["max_cost_usd"] = spend["max_cost_usd"].clone();
+    payload["budget_exhausted"] = spend["budget_exhausted"].clone();
+    payload["cost_by_phase"] = spend["cost_by_phase"].clone();
+    payload["spend"] = spend;
     Json(payload).into_response()
 }
 
@@ -202,7 +249,7 @@ async fn coverage(State(state): State<Arc<AppState>>) -> Response {
 }
 
 async fn graph(State(state): State<Arc<AppState>>) -> Response {
-    match graph_payload(&state.ledger).await {
+    match graph_payload(&state.ledger, state.max_cost_usd, state.warn_at_ratio).await {
         Ok(payload) => (
             [(header::CONTENT_TYPE, "application/json")],
             safe_json(&payload),
@@ -239,10 +286,13 @@ async fn graph_events(
         IntervalStream::new(tokio::time::interval(Duration::from_secs(1))).then(move |_| {
             let state = state.clone();
             async move {
-                let payload = match graph_payload(&state.ledger).await {
-                    Ok(payload) => safe_json(&payload),
-                    Err(err) => json!({ "error": err.to_string() }).to_string(),
-                };
+                let payload =
+                    match graph_payload(&state.ledger, state.max_cost_usd, state.warn_at_ratio)
+                        .await
+                    {
+                        Ok(payload) => safe_json(&payload),
+                        Err(err) => json!({ "error": err.to_string() }).to_string(),
+                    };
                 Ok(Event::default().event("graph").data(payload))
             }
         });
@@ -281,14 +331,44 @@ fn safe_json(value: &Value) -> String {
 
 fn proof_json(proof: &ProofRecord) -> Value {
     json!({
+        "id": proof.id,
         "ledger_id": proof.ledger_id,
         "outcome": proof.outcome.as_str(),
         "kind": proof.kind,
         "evidence": proof.evidence,
         "steps": proof.steps,
         "curl": proof.curl,
+        "parent_proof_id": proof.parent_proof_id,
+        "variant_of": proof.variant_of,
         "ts": rfc3339(proof.timestamp),
     })
+}
+
+async fn proof_agent(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
+    let proof_id = id.trim().to_string();
+    match state.ledger.confirmed_proof_by_key(&proof_id).await {
+        Ok(Some(item)) => {
+            let payload = feral_core::poc::agent_payload(&item.finding, &item.proof);
+            (
+                [(header::CONTENT_TYPE, "application/json")],
+                safe_json(&payload),
+            )
+                .into_response()
+        }
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "confirmed proof not found" })),
+        )
+            .into_response(),
+        Err(err) => {
+            let message = err.to_string();
+            if message.contains("proof id") {
+                (StatusCode::BAD_REQUEST, Json(json!({ "error": message }))).into_response()
+            } else {
+                internal(message)
+            }
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -326,7 +406,48 @@ fn proof_digest(proof: &ProofRecord) -> String {
     feral_core::attestation::sha256_hex(proof.evidence.as_bytes())
 }
 
-async fn graph_payload(ledger: &Ledger) -> Result<Value, feral_core::FeralError> {
+async fn spend_payload(
+    ledger: &Ledger,
+    max_cost_usd: Option<f64>,
+    warn_at_ratio: f64,
+) -> Result<Value, feral_core::FeralError> {
+    let summary = ledger.llm_spend_summary().await?;
+    let run_status = ledger.run_status().await?;
+    let remaining_usd = max_cost_usd.map(|max| (max - summary.spent_usd).max(0.0));
+    let budget_exhausted = run_status
+        .as_ref()
+        .is_some_and(|status| status.status.eq_ignore_ascii_case("partial"))
+        || max_cost_usd.is_some_and(|max| summary.spent_usd >= max - 1e-9);
+    let mut cost_by_phase = serde_json::Map::new();
+    for (phase, item) in &summary.by_phase {
+        cost_by_phase.insert(phase.clone(), json!(item.spent_usd));
+    }
+    Ok(json!({
+        "spent_usd": summary.spent_usd,
+        "cost_usd": summary.spent_usd,
+        "remaining_usd": remaining_usd,
+        "max_cost_usd": max_cost_usd,
+        "warn_at_ratio": warn_at_ratio,
+        "budget_exhausted": budget_exhausted,
+        "calls": summary.calls,
+        "input_tokens": summary.input_tokens,
+        "output_tokens": summary.output_tokens,
+        "cached_input_tokens": summary.cached_input_tokens,
+        "by_phase": summary.by_phase,
+        "cost_by_phase": cost_by_phase,
+        "run_status": run_status.map(|status| json!({
+            "status": status.status,
+            "detail": status.detail,
+            "ts": rfc3339(status.timestamp),
+        })),
+    }))
+}
+
+async fn graph_payload(
+    ledger: &Ledger,
+    max_cost_usd: Option<f64>,
+    warn_at_ratio: f64,
+) -> Result<Value, feral_core::FeralError> {
     let entries = ledger.entries().await?;
     let endpoints = ledger.endpoints().await?;
     let shadows = ledger.shadow_routes().await?;
@@ -340,6 +461,7 @@ async fn graph_payload(ledger: &Ledger) -> Result<Value, feral_core::FeralError>
     let device_actions = ledger.device_action_count().await?;
     let coverage = ledger.endpoint_coverage().await?;
     let entry_metrics = metrics(&entries);
+    let spend = spend_payload(ledger, max_cost_usd, warn_at_ratio).await?;
     let confirmed = entry_metrics["confirmed"].as_u64().unwrap_or(0);
     let likely = entry_metrics["likely"].as_u64().unwrap_or(0);
     let rejected = entry_metrics["rejected"].as_u64().unwrap_or(0);
@@ -382,6 +504,7 @@ async fn graph_payload(ledger: &Ledger) -> Result<Value, feral_core::FeralError>
             "allowed_classes": "enforced from active engagement config",
             "system_clearance": "allowlist / off (fail-closed)",
             "policy_blocks": expired_blocks,
+            "spend": spend.clone(),
         }),
     ));
 
@@ -635,6 +758,8 @@ async fn graph_payload(ledger: &Ledger) -> Result<Value, feral_core::FeralError>
                     "evidence": proof.evidence,
                     "steps": proof.steps,
                     "curl": proof.curl,
+                    "parent_proof_id": proof.parent_proof_id,
+                    "variant_of": proof.variant_of,
                     "digest": proof_digest(proof),
                     "ts": rfc3339(proof.timestamp),
                 })
@@ -853,7 +978,12 @@ async fn graph_payload(ledger: &Ledger) -> Result<Value, feral_core::FeralError>
             "tool_ms": tool_ms,
             "ptg_nodes": tasks.len(),
             "ptg_verified": task_counts.get("verified").and_then(Value::as_u64).unwrap_or(0),
+            "spent_usd": spend["spent_usd"].clone(),
+            "remaining_usd": spend["remaining_usd"].clone(),
+            "max_cost_usd": spend["max_cost_usd"].clone(),
+            "budget_exhausted": spend["budget_exhausted"].clone(),
         },
+        "spend": spend,
         "endpoints": endpoints_for_matrix,
         "coverage": coverage,
         "task_graph": {

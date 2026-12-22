@@ -39,6 +39,7 @@ fn broadcast_is_blocked_in_scope_until_explicitly_allowed() {
         mode: PolicyMode::Block,
         allow_patterns: vec!["/api/notifications/broadcast".to_string()],
         allow_single_recipient: false,
+        allowed_recipient_domains: Vec::new(),
     });
     assert!(guard_request_in(&target, "POST", &allowed, None).is_ok());
 
@@ -46,6 +47,7 @@ fn broadcast_is_blocked_in_scope_until_explicitly_allowed() {
         mode: PolicyMode::Block,
         allow_patterns: Vec::new(),
         allow_single_recipient: true,
+        allowed_recipient_domains: Vec::new(),
     });
     let send = format!("{}/api/emails/send", host());
     assert!(guard_request_in(
