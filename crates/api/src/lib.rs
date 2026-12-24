@@ -1033,7 +1033,7 @@ fn metrics(entries: &[LedgerEntry]) -> Value {
     }
     let verified = confirmed + likely + rejected;
     let candidate_rejection_rate =
-        (verified > 0).then(|| rejected as f64 * 100.0 / verified as f64);
+        (verified > 0).then_some(rejected as f64 * 100.0 / verified as f64);
 
     json!({
         "entries": entries.len(),
