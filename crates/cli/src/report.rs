@@ -71,7 +71,7 @@ pub fn render_with_spend(
     let per_confirmed = tokens_per_confirmed(tokens, confirmed.len());
     let verified = confirmed.len() + likely.len() + rejected.len();
     let candidate_rejection_rate =
-        (verified > 0).then(|| rejected.len() as f64 * 100.0 / verified as f64);
+        (verified > 0).then_some(rejected.len() as f64 * 100.0 / verified as f64);
 
     let wall = wall_clock.or_else(|| {
         entries
