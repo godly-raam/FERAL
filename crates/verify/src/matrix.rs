@@ -14,6 +14,7 @@ use feral_core::tool::VulnClass;
 use feral_core::FeralError;
 
 use crate::auth::{AuthContext, RequestTemplate, ANON, REQUEST_TIMEOUT};
+use crate::decoy::body_shape;
 use crate::diff::{identity_hits, ownership_paths};
 use crate::http::{self, Probe};
 use crate::proof::ProofKind;
@@ -341,7 +342,7 @@ impl MatrixSweep {
                 ))
             }
         };
-        let a_shape = shape(&a_probe.body);
+        let a_shape = body_shape(&a_probe.body);
         let a_ok = a_probe.is_success() && !a_shape.is_empty();
 
         let anon = match self.named(auth, base, template, ANON, rate).await {
@@ -434,7 +435,7 @@ impl MatrixSweep {
                 let Some(probe) = probe else {
                     continue;
                 };
-                if probe.is_success() && shape(&probe.body) == a_shape {
+                if probe.is_success() && body_shape(&probe.body) == a_shape {
                     if let Some(warning) = crate::decoy::canary_warning(
                         &self.client,
                         auth,
@@ -540,10 +541,10 @@ impl MatrixSweep {
                     return Some(SweepFinding {
                         endpoint: url.clone(),
                         class: VulnClass::Idor,
-                        verdict: AttemptResult::Confirmed,
-                        kind: Some(ProofKind::DataLeak.as_str().to_string()),
+                        verdict: AttemptResult::Likely,
+                        kind: None,
                         evidence: format!(
-                            "API1:2023 cross-user BOLA: user_b received HTTP {} on {path} with user_a-owned fields {}",
+                            "API1:2023 unconfirmed BOLA: user_b received HTTP {} on {path} with user_a-owned fields {}; own-object control absent",
                             probe.status,
                             hits.join(", ")
                         ),
@@ -558,7 +559,7 @@ impl MatrixSweep {
 
         if auth_allowed && path.to_ascii_lowercase().contains("admin") && a_ok {
             let admin_controls = match admin.as_ref() {
-                Some(probe) => probe.is_success() && shape(&probe.body) == a_shape,
+                Some(probe) => probe.is_success() && body_shape(&probe.body) == a_shape,
                 None => false,
             };
             if admin_controls {
@@ -700,6 +701,9 @@ impl SurfaceSweeper for MatrixSweep {
                 } else {
                     format!("/{}", endpoint.route)
                 };
+                if route.contains('{') {
+                    continue;
+                }
                 let url = format!("{}{route}", base.trim_end_matches('/'));
                 if guard_in(&url, scope).is_err() {
                     continue;
@@ -717,29 +721,6 @@ impl SurfaceSweeper for MatrixSweep {
         }
         Ok(findings)
     }
-}
-
-fn shape(value: &Value) -> BTreeSet<String> {
-    fn walk(path: &str, value: &Value, out: &mut BTreeSet<String>) {
-        match value {
-            Value::Object(map) => {
-                for (key, value) in map {
-                    let path = format!("{path}.{key}");
-                    out.insert(path.clone());
-                    walk(&path, value, out);
-                }
-            }
-            Value::Array(items) => {
-                for value in items {
-                    walk(&format!("{path}[]"), value, out);
-                }
-            }
-            _ => {}
-        }
-    }
-    let mut out = BTreeSet::new();
-    walk("$", value, &mut out);
-    out
 }
 
 #[cfg(test)]
@@ -1046,7 +1027,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn user_b_cross_user_read_confirms_bola_with_zero_tokens() {
+    async fn user_b_cross_user_read_is_only_likely_bola_without_control() {
         async fn record(headers: HeaderMap) -> (StatusCode, axum::Json<Value>) {
             match headers
                 .get("authorization")
@@ -1089,7 +1070,91 @@ mod tests {
             .expect("sweep");
         let finding = findings.first().expect("finding");
         assert_eq!(finding.class, VulnClass::Idor);
-        assert_eq!(finding.verdict, AttemptResult::Confirmed);
+        assert_eq!(finding.verdict, AttemptResult::Likely);
         assert_eq!(finding.tokens, 0);
+    }
+
+    #[tokio::test]
+    async fn parameterized_route_is_skipped_before_probing() {
+        let base = spawn().await;
+        let token = jwt();
+        let config = AuthConfig {
+            roles: vec![
+                RoleConfig {
+                    name: "user_a".to_string(),
+                    headers: [("Authorization".to_string(), format!("Bearer {token}"))]
+                        .into_iter()
+                        .collect(),
+                    ..RoleConfig::default()
+                },
+                RoleConfig {
+                    name: "user_b".to_string(),
+                    headers: [("Authorization".to_string(), "Bearer b".to_string())]
+                        .into_iter()
+                        .collect(),
+                    ..RoleConfig::default()
+                },
+            ],
+            expired_jwt: None,
+        };
+        let auth = AuthContext::from_config(&config).expect("auth");
+        let sweeper = MatrixSweep::new(auth);
+        let scope = Scope::new(vec![base.clone()]);
+        let findings = sweeper
+            .sweep(&[endpoint(&base, "/api/users/{id}")], &scope)
+            .await
+            .expect("sweep");
+        assert!(
+            findings.is_empty(),
+            "parameterized routes must not create sweep findings: {findings:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn shared_authenticated_feed_is_not_confirmed_bola() {
+        async fn feed(headers: HeaderMap) -> (StatusCode, axum::Json<Value>) {
+            match headers
+                .get("authorization")
+                .and_then(|value| value.to_str().ok())
+            {
+                Some("Bearer a") | Some("Bearer b") => (
+                    StatusCode::OK,
+                    axum::Json(json!({
+                        "feed": [{ "id": 1, "owner_id": "1", "title": "team update" }]
+                    })),
+                ),
+                _ => (StatusCode::UNAUTHORIZED, axum::Json(json!({}))),
+            }
+        }
+
+        let app = Router::new().route("/api/team/feed", get(feed));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let base = format!("http://{addr}");
+        let auth = AuthContext::default()
+            .with_role(
+                Role::anon()
+                    .named("user_a")
+                    .with_header("Authorization", "Bearer a")
+                    .with_value("uid", "1"),
+            )
+            .with_role(
+                Role::anon()
+                    .named("user_b")
+                    .with_header("Authorization", "Bearer b")
+                    .with_value("uid", "2"),
+            );
+        let sweeper = MatrixSweep::new(auth);
+        let scope = Scope::new(vec![base.clone()]);
+        let findings = sweeper
+            .sweep(&[endpoint(&base, "/api/team/feed")], &scope)
+            .await
+            .expect("sweep");
+        let finding = findings.first().expect("finding");
+        assert_eq!(finding.class, VulnClass::Idor);
+        assert_ne!(finding.verdict, AttemptResult::Confirmed);
     }
 }

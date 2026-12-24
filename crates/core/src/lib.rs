@@ -11,6 +11,7 @@ pub mod mailbox;
 pub mod orchestrator;
 pub mod planner;
 pub mod poc;
+pub mod receipt;
 pub mod resource_graph;
 pub mod scope;
 pub mod skills;

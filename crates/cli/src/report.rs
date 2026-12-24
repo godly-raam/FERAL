@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::fmt::Write;
 use std::time::Duration;
 
+use feral_core::attestation::sha256_hex;
 use feral_core::config::EngagementConfig;
 use feral_core::ledger::{
     tokens_per_confirmed, AttemptResult, LedgerEntry, ProofRecord, SpendSummary,
@@ -630,7 +631,7 @@ pub fn render_sarif(
         });
         if let Some(proof) = proof {
             properties["evidence"] = serde_json::json!(proof.evidence);
-            properties["evidence_hash"] = serde_json::json!(sha256_hex(&proof.evidence));
+            properties["evidence_hash"] = serde_json::json!(sha256_hex(proof.evidence.as_bytes()));
             properties["reproduction"] = serde_json::json!({
                 "curl": proof.curl,
                 "steps": proof.steps,
@@ -689,14 +690,6 @@ fn code_location(location: &str) -> Option<(&str, u64)> {
         Some((path, line)) => Some((path, line.parse().ok()?)),
         None => Some((path_line, 1)),
     }
-}
-
-fn sha256_hex(text: &str) -> String {
-    use sha2::{Digest, Sha256};
-    Sha256::digest(text.as_bytes())
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
 }
 
 #[cfg(test)]

@@ -41,6 +41,28 @@
         "type": "string",
         "minLength": 1
       }
+    },
+    "feral": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["version"],
+      "properties": {
+        "version": { "type": "string", "minLength": 1 },
+        "git_commit": { "type": ["string", "null"], "minLength": 1 },
+        "build_id": { "type": ["string", "null"], "minLength": 1 }
+      }
+    },
+    "signature": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["alg", "pubkey_sha256", "canonical_sha256", "sig_b64"],
+      "properties": {
+        "alg": { "const": "ed25519" },
+        "pubkey_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+        "canonical_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+        "sig_b64": { "type": "string", "minLength": 1 },
+        "cosign_bundle": { "type": ["object", "string", "null"] }
+      }
     }
   }
 }

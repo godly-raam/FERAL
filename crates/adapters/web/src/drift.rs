@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 
+use feral_core::orchestrator::route_template;
 use serde_json::Value;
 
 use crate::import::parse_openapi;
@@ -24,34 +25,6 @@ impl DriftReport {
     }
 }
 
-pub fn canonical_route(location: &str) -> String {
-    let path = url::Url::parse(location)
-        .map(|parsed| parsed.path().to_string())
-        .unwrap_or_else(|_| {
-            location
-                .split(['?', '#'])
-                .next()
-                .unwrap_or(location)
-                .to_string()
-        });
-    let mut segments = Vec::new();
-    for segment in path.split('/').filter(|segment| !segment.is_empty()) {
-        let template = (segment.starts_with('{') && segment.ends_with('}'))
-            || segment.parse::<u64>().is_ok()
-            || is_uuid(segment);
-        segments.push(if template {
-            "{id}".to_string()
-        } else {
-            segment.to_string()
-        });
-    }
-    format!("/{}", segments.join("/"))
-}
-
-fn is_uuid(segment: &str) -> bool {
-    segment.len() == 36 && segment.chars().filter(|ch| *ch == '-').count() == 4
-}
-
 fn is_live_status(status: u16) -> bool {
     (200..400).contains(&status) || matches!(status, 401 | 403)
 }
@@ -70,7 +43,7 @@ pub fn drift(openapi: &Value, har: &Value) -> DriftReport {
     let mut declared: BTreeMap<(String, String), Option<String>> = BTreeMap::new();
     for endpoint in parse_openapi(openapi) {
         declared.insert(
-            (endpoint.method, canonical_route(&endpoint.route)),
+            (endpoint.method, route_template(&endpoint.route)),
             endpoint.target,
         );
     }
@@ -98,7 +71,7 @@ pub fn drift(openapi: &Value, har: &Value) -> DriftReport {
             .unwrap_or("GET")
             .to_ascii_uppercase();
         let url = request.get("url").and_then(Value::as_str).unwrap_or("/");
-        observed.insert((method, canonical_route(url)), origin(url));
+        observed.insert((method, route_template(url)), origin(url));
     }
 
     let mut report = DriftReport::default();
@@ -191,13 +164,13 @@ mod tests {
     }
 
     #[test]
-    fn canonical_route_matches_numeric_uuid_and_named_templates() {
-        assert_eq!(canonical_route("/api/users/42"), "/api/users/{id}");
-        assert_eq!(canonical_route("/api/users/{userId}"), "/api/users/{id}");
+    fn route_template_matches_numeric_uuid_and_named_templates() {
+        assert_eq!(route_template("/api/users/42"), "/api/users/{id}");
+        assert_eq!(route_template("/api/users/{userId}"), "/api/users/{id}");
         assert_eq!(
-            canonical_route("/api/o/123e4567-e89b-12d3-a456-426614174000"),
+            route_template("/api/o/123e4567-e89b-12d3-a456-426614174000"),
             "/api/o/{id}"
         );
-        assert_eq!(canonical_route("/api/users?page=1"), "/api/users");
+        assert_eq!(route_template("/api/users?page=1"), "/api/users");
     }
 }

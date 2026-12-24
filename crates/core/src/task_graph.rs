@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::fsutil::{normalized_key, truncate};
 use crate::ledger::redact_secrets;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -356,7 +357,7 @@ pub fn summarize_response(response: &ResponseSummaryInput<'_>) -> String {
         }
     }
 
-    truncate_chars(&parts.join("; "), 700)
+    truncate(&parts.join("; "), 700)
 }
 
 fn header_value<'a>(headers: &'a BTreeMap<String, String>, name: &str) -> Option<&'a str> {
@@ -479,13 +480,6 @@ fn join_keys<S: AsRef<str>>(keys: impl Iterator<Item = S>, limit: usize) -> Stri
     shown.join(",")
 }
 
-fn normalized_key(key: &str) -> String {
-    key.chars()
-        .filter(|ch| *ch != '_' && *ch != '-')
-        .flat_map(char::to_lowercase)
-        .collect()
-}
-
 fn classify_key(key: &str) -> Option<&'static str> {
     let lower = key.to_ascii_lowercase();
     let normalized = normalized_key(key);
@@ -576,7 +570,7 @@ fn html_summary(body: &str) -> Vec<String> {
         .and_then(|(start, end)| body.get(start..end))
         .map(|title| title.split_whitespace().collect::<Vec<_>>().join(" "))
         .filter(|title| !title.is_empty())
-        .map(|title| truncate_chars(&redact_secrets(&title), 60))
+        .map(|title| truncate(&redact_secrets(&title), 60))
         .unwrap_or_else(|| "none".to_string());
     vec![
         format!(
@@ -592,7 +586,7 @@ fn html_summary(body: &str) -> Vec<String> {
 
 fn text_summary(body: &str) -> String {
     let compact = body.split_whitespace().collect::<Vec<_>>().join(" ");
-    let prefix = truncate_chars(&redact_secrets(&compact), 80);
+    let prefix = truncate(&redact_secrets(&compact), 80);
     format!("text_prefix=\"{}\"", prefix.replace('"', "\\\""))
 }
 
@@ -763,10 +757,6 @@ fn escape_diff(value: &str) -> String {
             other => other.to_string(),
         })
         .collect()
-}
-
-fn truncate_chars(text: &str, max: usize) -> String {
-    text.chars().take(max).collect()
 }
 
 #[cfg(test)]

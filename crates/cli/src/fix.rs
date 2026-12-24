@@ -7,7 +7,9 @@ use std::time::Duration;
 use feral_auth::AuthContext;
 use feral_core::config::EngagementConfig;
 use feral_core::fsutil::copy_tree;
-use feral_core::ledger::{ConfirmedProof, Ledger, RetestOutcome, RetestRecord};
+use feral_core::ledger::{
+    ConfirmedProof, FixRegressionRecord, Ledger, RetestOutcome, RetestRecord,
+};
 use feral_core::planner::{LlmCompletion, LlmProvider, LlmRequest};
 use feral_core::scope::{HostRateLimiter, Scope};
 use feral_core::FeralError;
@@ -345,14 +347,19 @@ pub async fn run(
         benign: &benign_baseline,
     };
 
-    let before = retest::retest_proof(&ledger, &auth, &scope, &limiter, item.clone()).await?;
-    println!("baseline: {}", before.outcome.as_str());
-    if before.outcome != RetestOutcome::StillVulnerable {
-        return Err(FeralError::Retest(format!(
-            "baseline retest was '{}' ({}), so the patch cannot be proven",
-            before.outcome.as_str(),
-            before.summary
-        )));
+    let text_audit = item.proof.kind.as_deref() == Some("audit");
+    if text_audit {
+        println!("baseline: audit (text-only; benign regression gate applies)");
+    } else {
+        let before = retest::retest_proof(&ledger, &auth, &scope, &limiter, item.clone()).await?;
+        println!("baseline: {}", before.outcome.as_str());
+        if before.outcome != RetestOutcome::StillVulnerable {
+            return Err(FeralError::Retest(format!(
+                "baseline retest was '{}' ({}), so the patch cannot be proven",
+                before.outcome.as_str(),
+                before.summary
+            )));
+        }
     }
 
     let mut passed = Vec::new();
@@ -379,6 +386,22 @@ pub async fn run(
     };
     println!("selected: {label} ({lines} changed lines)");
     println!("patched:  {}", record.outcome.as_str());
+    let benign_status = if benign_baseline.is_empty() {
+        "not_run"
+    } else {
+        "passed"
+    };
+    if let Err(err) = ledger
+        .record_fix_regression(&FixRegressionRecord::new(
+            item.proof.id,
+            item.finding.id,
+            benign_status,
+            benign_baseline.len() as u64,
+        ))
+        .await
+    {
+        println!("  benign regression status not recorded: {err}");
+    }
 
     let out_path = out
         .map(Path::to_path_buf)
@@ -429,6 +452,19 @@ async fn evaluate_patch(
             return None;
         }
     }
+    if gate.item.proof.kind.as_deref() == Some("audit") {
+        let record = RetestRecord::new(
+            gate.item.proof.id,
+            gate.item.finding.id,
+            RetestOutcome::Remediated,
+            "audit finding patched; test, rebuild and benign regression gates passed",
+        );
+        if let Err(err) = gate.ledger.record_retest(&record).await {
+            println!("  retest record failed: {err}");
+            return None;
+        }
+        return Some(record);
+    }
     match retest::retest_proof(
         gate.ledger,
         gate.auth,
@@ -467,6 +503,40 @@ async fn load_proof(ledger: &Ledger, selector: &str) -> Result<ConfirmedProof, F
     }
     if let Some(item) = ledger.proof_for_finding(id).await? {
         return Ok(item);
+    }
+    if let Some(proof) = ledger.proof(id).await? {
+        if let Some(finding) = ledger.entry(proof.ledger_id).await? {
+            if finding.agent_id == "audit" {
+                return Ok(ConfirmedProof { proof, finding });
+            }
+        }
+    }
+    if let Some(finding) = ledger.entry(id).await? {
+        if finding.agent_id == "audit" {
+            if let Some(proof) = ledger
+                .proofs()
+                .await?
+                .into_iter()
+                .find(|proof| proof.ledger_id == finding.id)
+            {
+                return Ok(ConfirmedProof { proof, finding });
+            }
+        }
+    }
+    if let Some(record) = ledger
+        .audit_findings(None)
+        .await?
+        .into_iter()
+        .find(|record| record.id == id)
+    {
+        if let (Some(proof_id), Some(ledger_id)) = (record.proof_id, record.ledger_id) {
+            if let (Some(proof), Some(finding)) = (
+                ledger.proof(proof_id).await?,
+                ledger.entry(ledger_id).await?,
+            ) {
+                return Ok(ConfirmedProof { proof, finding });
+            }
+        }
     }
     Err(FeralError::Config(format!(
         "no confirmed proof or finding matches '{selector}'"

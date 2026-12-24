@@ -70,8 +70,8 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --create-home --uid 10001 --home-dir /home/feral \
         --shell /usr/sbin/nologin feral \
-    && mkdir -p /home/feral/.config /home/feral/.semgrep \
-    && chown -R feral:feral /home/feral
+    && mkdir -p /home/feral/.config /home/feral/.semgrep /work/reports /work/state \
+    && chown -R feral:feral /home/feral /work
 
 COPY --from=tools /out/nuclei /usr/local/bin/nuclei
 COPY --from=tools /opt/semgrep /opt/semgrep
@@ -83,4 +83,5 @@ COPY entrypoint.sh /usr/local/bin/entrypoint.sh
 RUN chmod 0755 /usr/local/bin/entrypoint.sh
 
 WORKDIR /work
-ENTRYPOINT ["/usr/local/bin/entrypoint.sh", "feral"]
+USER feral
+ENTRYPOINT ["feral"]

@@ -99,6 +99,7 @@ const SCHEMA: &[&str] = &[
         created_at   TEXT NOT NULL
     )",
     "CREATE INDEX IF NOT EXISTS idx_retests_proof ON retest_records (proof_id)",
+    "CREATE TABLE IF NOT EXISTS fix_regressions (\n        id         INTEGER PRIMARY KEY AUTOINCREMENT,\n        proof_id   TEXT NOT NULL,\n        finding_id TEXT NOT NULL,\n        status     TEXT NOT NULL,\n        checked    INTEGER NOT NULL,\n        ts         TEXT NOT NULL\n    )",
     "CREATE TABLE IF NOT EXISTS policy_blocks (
         id         INTEGER PRIMARY KEY AUTOINCREMENT,
         violation  TEXT NOT NULL,
@@ -209,6 +210,10 @@ const SCHEMA: &[&str] = &[
     "CREATE INDEX IF NOT EXISTS idx_probe_markers_marker ON probe_markers (marker)",
     "CREATE TABLE IF NOT EXISTS proxy_requests (\n        id          INTEGER PRIMARY KEY AUTOINCREMENT,\n        method      TEXT NOT NULL,\n        target      TEXT NOT NULL,\n        resolved_ip TEXT,\n        status      INTEGER NOT NULL,\n        detail      TEXT NOT NULL,\n        ts          TEXT NOT NULL\n    )",
     "CREATE INDEX IF NOT EXISTS idx_proxy_requests_ts ON proxy_requests (ts)",
+    "CREATE TABLE IF NOT EXISTS audit_snapshots (\n        id            TEXT PRIMARY KEY,\n        target        TEXT NOT NULL,\n        manifest_hash TEXT NOT NULL,\n        manifest_json TEXT NOT NULL,\n        ts            TEXT NOT NULL\n    )",
+    "CREATE TABLE IF NOT EXISTS audit_segments (\n        snapshot_id TEXT NOT NULL,\n        segment_id  TEXT NOT NULL,\n        file        TEXT NOT NULL,\n        symbol      TEXT,\n        start_line  INTEGER NOT NULL,\n        end_line    INTEGER NOT NULL,\n        status      TEXT NOT NULL,\n        detail      TEXT NOT NULL,\n        ts          TEXT NOT NULL,\n        PRIMARY KEY (snapshot_id, segment_id)\n    )",
+    "CREATE INDEX IF NOT EXISTS idx_audit_segments_snapshot ON audit_segments (snapshot_id)",
+    "CREATE TABLE IF NOT EXISTS audit_findings (\n        id          TEXT PRIMARY KEY,\n        snapshot_id TEXT NOT NULL,\n        segment_id  TEXT NOT NULL,\n        file        TEXT NOT NULL,\n        start_line  INTEGER NOT NULL,\n        end_line    INTEGER NOT NULL,\n        snippet     TEXT NOT NULL,\n        vuln_class  TEXT NOT NULL,\n        title       TEXT NOT NULL,\n        rationale   TEXT NOT NULL,\n        verdict     TEXT NOT NULL,\n        proof_kind  TEXT,\n        ledger_id   TEXT,\n        proof_id    TEXT,\n        ts          TEXT NOT NULL,\n        UNIQUE(snapshot_id, segment_id, file, start_line, end_line, title)\n    )",
 ];
 
 pub const MAX_REJECTION_DELTAS: usize = 8;
@@ -539,6 +544,47 @@ pub struct SpendSummary {
 pub struct RunStatus {
     pub status: String,
     pub detail: String,
+    pub timestamp: OffsetDateTime,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuditSnapshotRecord {
+    pub id: String,
+    pub target: String,
+    pub manifest_hash: String,
+    pub manifest_json: String,
+    pub timestamp: OffsetDateTime,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuditSegmentRecord {
+    pub snapshot_id: String,
+    pub segment_id: String,
+    pub file: String,
+    pub symbol: Option<String>,
+    pub start_line: usize,
+    pub end_line: usize,
+    pub status: String,
+    pub detail: String,
+    pub timestamp: OffsetDateTime,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuditFindingRecord {
+    pub id: Uuid,
+    pub snapshot_id: String,
+    pub segment_id: String,
+    pub file: String,
+    pub start_line: usize,
+    pub end_line: usize,
+    pub snippet: String,
+    pub vuln_class: String,
+    pub title: String,
+    pub rationale: String,
+    pub verdict: String,
+    pub proof_kind: Option<String>,
+    pub ledger_id: Option<Uuid>,
+    pub proof_id: Option<Uuid>,
     pub timestamp: OffsetDateTime,
 }
 
@@ -1061,6 +1107,34 @@ impl Ledger {
         .execute(&self.pool)
         .await?;
         Ok(())
+    }
+
+    pub async fn record_fix_regression(
+        &self,
+        record: &FixRegressionRecord,
+    ) -> Result<(), FeralError> {
+        sqlx::query(
+            "INSERT INTO fix_regressions (proof_id, finding_id, status, checked, ts)
+             VALUES (?, ?, ?, ?, ?)",
+        )
+        .bind(record.proof_id.to_string())
+        .bind(record.finding_id.to_string())
+        .bind(&record.status)
+        .bind(record.checked as i64)
+        .bind(rfc3339(record.timestamp))
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn latest_fix_regression(&self) -> Result<Option<FixRegressionRecord>, FeralError> {
+        let row = sqlx::query(
+            "SELECT proof_id, finding_id, status, checked, ts
+             FROM fix_regressions ORDER BY id DESC LIMIT 1",
+        )
+        .fetch_optional(&self.pool)
+        .await?;
+        row.as_ref().map(map_fix_regression).transpose()
     }
 
     pub async fn record_policy_block(
@@ -1991,6 +2065,200 @@ impl Ledger {
         }))
     }
 
+    pub async fn record_audit_snapshot(
+        &self,
+        snapshot: &AuditSnapshotRecord,
+    ) -> Result<(), FeralError> {
+        sqlx::query(
+            "INSERT OR IGNORE INTO audit_snapshots (id, target, manifest_hash, manifest_json, ts)
+             VALUES (?, ?, ?, ?, ?)",
+        )
+        .bind(&snapshot.id)
+        .bind(redact_secrets(&snapshot.target))
+        .bind(&snapshot.manifest_hash)
+        .bind(&snapshot.manifest_json)
+        .bind(rfc3339(snapshot.timestamp))
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn audit_snapshots(&self) -> Result<Vec<AuditSnapshotRecord>, FeralError> {
+        let rows = sqlx::query(
+            "SELECT id, target, manifest_hash, manifest_json, ts
+             FROM audit_snapshots ORDER BY ts ASC, rowid ASC",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter()
+            .map(|row| {
+                let ts: String = row.try_get("ts")?;
+                Ok(AuditSnapshotRecord {
+                    id: row.try_get("id")?,
+                    target: row.try_get("target")?,
+                    manifest_hash: row.try_get("manifest_hash")?,
+                    manifest_json: row.try_get("manifest_json")?,
+                    timestamp: OffsetDateTime::parse(&ts, &Rfc3339).map_err(|err| {
+                        FeralError::CorruptRow(format!("audit snapshot ts '{ts}': {err}"))
+                    })?,
+                })
+            })
+            .collect()
+    }
+
+    pub async fn record_audit_segment(
+        &self,
+        segment: &AuditSegmentRecord,
+    ) -> Result<(), FeralError> {
+        sqlx::query(
+            "INSERT INTO audit_segments
+             (snapshot_id, segment_id, file, symbol, start_line, end_line, status, detail, ts)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(snapshot_id, segment_id) DO UPDATE SET
+                file = excluded.file,
+                symbol = excluded.symbol,
+                start_line = excluded.start_line,
+                end_line = excluded.end_line,
+                status = excluded.status,
+                detail = excluded.detail,
+                ts = excluded.ts",
+        )
+        .bind(&segment.snapshot_id)
+        .bind(&segment.segment_id)
+        .bind(&segment.file)
+        .bind(segment.symbol.as_deref())
+        .bind(segment.start_line as i64)
+        .bind(segment.end_line as i64)
+        .bind(&segment.status)
+        .bind(redact_secrets(&segment.detail))
+        .bind(rfc3339(segment.timestamp))
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn audit_segments(
+        &self,
+        snapshot_id: &str,
+    ) -> Result<Vec<AuditSegmentRecord>, FeralError> {
+        let rows = sqlx::query(
+            "SELECT snapshot_id, segment_id, file, symbol, start_line, end_line, status, detail, ts
+             FROM audit_segments WHERE snapshot_id = ?
+             ORDER BY file ASC, start_line ASC, segment_id ASC",
+        )
+        .bind(snapshot_id)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter()
+            .map(|row| {
+                let ts: String = row.try_get("ts")?;
+                Ok(AuditSegmentRecord {
+                    snapshot_id: row.try_get("snapshot_id")?,
+                    segment_id: row.try_get("segment_id")?,
+                    file: row.try_get("file")?,
+                    symbol: row.try_get("symbol")?,
+                    start_line: row.try_get::<i64, _>("start_line")?.max(0) as usize,
+                    end_line: row.try_get::<i64, _>("end_line")?.max(0) as usize,
+                    status: row.try_get("status")?,
+                    detail: row.try_get("detail")?,
+                    timestamp: OffsetDateTime::parse(&ts, &Rfc3339).map_err(|err| {
+                        FeralError::CorruptRow(format!("audit segment ts '{ts}': {err}"))
+                    })?,
+                })
+            })
+            .collect()
+    }
+
+    pub async fn record_audit_finding(
+        &self,
+        finding: &AuditFindingRecord,
+    ) -> Result<AuditFindingRecord, FeralError> {
+        sqlx::query(
+            "INSERT INTO audit_findings
+             (id, snapshot_id, segment_id, file, start_line, end_line, snippet, vuln_class, title, rationale, verdict, proof_kind, ledger_id, proof_id, ts)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(snapshot_id, segment_id, file, start_line, end_line, title) DO UPDATE SET
+                snippet = excluded.snippet,
+                vuln_class = excluded.vuln_class,
+                rationale = excluded.rationale,
+                verdict = excluded.verdict,
+                proof_kind = excluded.proof_kind,
+                ts = excluded.ts",
+        )
+        .bind(finding.id.to_string())
+        .bind(&finding.snapshot_id)
+        .bind(&finding.segment_id)
+        .bind(&finding.file)
+        .bind(finding.start_line as i64)
+        .bind(finding.end_line as i64)
+        .bind(redact_secrets(&finding.snippet))
+        .bind(&finding.vuln_class)
+        .bind(redact_secrets(&finding.title))
+        .bind(redact_secrets(&finding.rationale))
+        .bind(&finding.verdict)
+        .bind(finding.proof_kind.as_deref())
+        .bind(finding.ledger_id.map(|id| id.to_string()))
+        .bind(finding.proof_id.map(|id| id.to_string()))
+        .bind(rfc3339(finding.timestamp))
+        .execute(&self.pool)
+        .await?;
+        let row = sqlx::query(
+            "SELECT id, snapshot_id, segment_id, file, start_line, end_line, snippet, vuln_class, title, rationale, verdict, proof_kind, ledger_id, proof_id, ts
+             FROM audit_findings
+             WHERE snapshot_id = ? AND segment_id = ? AND file = ? AND start_line = ? AND end_line = ? AND title = ?",
+        )
+        .bind(&finding.snapshot_id)
+        .bind(&finding.segment_id)
+        .bind(&finding.file)
+        .bind(finding.start_line as i64)
+        .bind(finding.end_line as i64)
+        .bind(redact_secrets(&finding.title))
+        .fetch_one(&self.pool)
+        .await?;
+        map_audit_finding(&row)
+    }
+
+    pub async fn link_audit_finding(
+        &self,
+        id: Uuid,
+        ledger_id: Uuid,
+        proof_id: Uuid,
+    ) -> Result<(), FeralError> {
+        sqlx::query("UPDATE audit_findings SET ledger_id = ?, proof_id = ? WHERE id = ?")
+            .bind(ledger_id.to_string())
+            .bind(proof_id.to_string())
+            .bind(id.to_string())
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn audit_findings(
+        &self,
+        snapshot_id: Option<&str>,
+    ) -> Result<Vec<AuditFindingRecord>, FeralError> {
+        let rows = match snapshot_id {
+            Some(snapshot_id) => {
+                sqlx::query(
+                    "SELECT id, snapshot_id, segment_id, file, start_line, end_line, snippet, vuln_class, title, rationale, verdict, proof_kind, ledger_id, proof_id, ts
+                     FROM audit_findings WHERE snapshot_id = ? ORDER BY ts ASC, rowid ASC",
+                )
+                .bind(snapshot_id)
+                .fetch_all(&self.pool)
+                .await?
+            }
+            None => {
+                sqlx::query(
+                    "SELECT id, snapshot_id, segment_id, file, start_line, end_line, snippet, vuln_class, title, rationale, verdict, proof_kind, ledger_id, proof_id, ts
+                     FROM audit_findings ORDER BY ts ASC, rowid ASC",
+                )
+                .fetch_all(&self.pool)
+                .await?
+            }
+        };
+        rows.iter().map(map_audit_finding).collect()
+    }
+
     pub async fn attack_surface(&self) -> Result<AttackSurface, FeralError> {
         let entries = self.entries().await?;
         let proofs = self.proofs().await?;
@@ -2113,6 +2381,27 @@ impl FromStr for RetestOutcome {
             "error" => RetestOutcome::Error,
             other => return Err(UnknownRetestOutcome(other.to_string())),
         })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FixRegressionRecord {
+    pub proof_id: Uuid,
+    pub finding_id: Uuid,
+    pub status: String,
+    pub checked: u64,
+    pub timestamp: OffsetDateTime,
+}
+
+impl FixRegressionRecord {
+    pub fn new(proof_id: Uuid, finding_id: Uuid, status: impl Into<String>, checked: u64) -> Self {
+        Self {
+            proof_id,
+            finding_id,
+            status: status.into(),
+            checked,
+            timestamp: OffsetDateTime::now_utc(),
+        }
     }
 }
 
@@ -2349,6 +2638,24 @@ pub fn split_ledger_location(location: &str) -> (String, String) {
     ("GET".to_string(), trimmed.to_string())
 }
 
+fn map_fix_regression(row: &SqliteRow) -> Result<FixRegressionRecord, FeralError> {
+    let proof_id: String = row.try_get("proof_id")?;
+    let finding_id: String = row.try_get("finding_id")?;
+    let ts: String = row.try_get("ts")?;
+    Ok(FixRegressionRecord {
+        proof_id: Uuid::parse_str(&proof_id).map_err(|err| {
+            FeralError::CorruptRow(format!("fix regression proof_id '{proof_id}': {err}"))
+        })?,
+        finding_id: Uuid::parse_str(&finding_id).map_err(|err| {
+            FeralError::CorruptRow(format!("fix regression finding_id '{finding_id}': {err}"))
+        })?,
+        status: row.try_get("status")?,
+        checked: row.try_get::<i64, _>("checked")?.max(0) as u64,
+        timestamp: OffsetDateTime::parse(&ts, &Rfc3339)
+            .map_err(|err| FeralError::CorruptRow(format!("fix regression ts '{ts}': {err}")))?,
+    })
+}
+
 fn map_retest(row: &SqliteRow) -> Result<RetestRecord, FeralError> {
     let retest_id: String = row.try_get("retest_id")?;
     let proof_id: String = row.try_get("proof_id")?;
@@ -2372,6 +2679,44 @@ fn map_retest(row: &SqliteRow) -> Result<RetestRecord, FeralError> {
         created_at: OffsetDateTime::parse(&created_at, &Rfc3339).map_err(|err| {
             FeralError::CorruptRow(format!("retest created_at '{created_at}': {err}"))
         })?,
+    })
+}
+
+fn map_audit_finding(row: &SqliteRow) -> Result<AuditFindingRecord, FeralError> {
+    let id: String = row.try_get("id")?;
+    let ledger_id: Option<String> = row.try_get("ledger_id")?;
+    let proof_id: Option<String> = row.try_get("proof_id")?;
+    let ts: String = row.try_get("ts")?;
+    Ok(AuditFindingRecord {
+        id: Uuid::parse_str(&id)
+            .map_err(|err| FeralError::CorruptRow(format!("audit finding id '{id}': {err}")))?,
+        snapshot_id: row.try_get("snapshot_id")?,
+        segment_id: row.try_get("segment_id")?,
+        file: row.try_get("file")?,
+        start_line: row.try_get::<i64, _>("start_line")?.max(0) as usize,
+        end_line: row.try_get::<i64, _>("end_line")?.max(0) as usize,
+        snippet: row.try_get("snippet")?,
+        vuln_class: row.try_get("vuln_class")?,
+        title: row.try_get("title")?,
+        rationale: row.try_get("rationale")?,
+        verdict: row.try_get("verdict")?,
+        proof_kind: row.try_get("proof_kind")?,
+        ledger_id: ledger_id
+            .map(|value| {
+                Uuid::parse_str(&value).map_err(|err| {
+                    FeralError::CorruptRow(format!("audit finding ledger_id '{value}': {err}"))
+                })
+            })
+            .transpose()?,
+        proof_id: proof_id
+            .map(|value| {
+                Uuid::parse_str(&value).map_err(|err| {
+                    FeralError::CorruptRow(format!("audit finding proof_id '{value}': {err}"))
+                })
+            })
+            .transpose()?,
+        timestamp: OffsetDateTime::parse(&ts, &Rfc3339)
+            .map_err(|err| FeralError::CorruptRow(format!("audit finding ts '{ts}': {err}")))?,
     })
 }
 

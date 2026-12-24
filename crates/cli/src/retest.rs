@@ -135,6 +135,23 @@ pub(crate) async fn retest_proof(
         return Ok(record);
     }
     rate.acquire(&location).await;
+    let setup = match &item.finding.setup {
+        Some(raw) => match serde_json::from_str::<feral_core::chain::ChainSetup>(raw) {
+            Ok(setup) => Some(setup),
+            Err(err) => {
+                let record = RetestRecord::new(
+                    item.proof.id,
+                    item.finding.id,
+                    RetestOutcome::Error,
+                    "stored chain setup could not be parsed",
+                )
+                .with_error(format!("invalid stored setup JSON: {err}"));
+                ledger.record_retest(&record).await?;
+                return Ok(record);
+            }
+        },
+        None => None,
+    };
 
     let fallback = scope.targets.first().cloned().unwrap_or_default();
     let base = origin(&location, &fallback);
@@ -174,7 +191,7 @@ pub(crate) async fn retest_proof(
         class: item.finding.hypothesis,
         technique: item.finding.technique.clone(),
         request: Some(request),
-        setup: None,
+        setup,
     };
     let context = TargetContext::new(base, None).with_auth(auth.clone());
     let context = match context.authenticate().await {
@@ -697,37 +714,94 @@ mod tests {
             axum::serve(listener, router).await.unwrap();
         });
         let base = format!("http://{addr}");
-        let context = TargetContext::new(&base, None).with_auth(auth());
-        let candidate = Candidate {
-            target: base.clone(),
-            location: "GET /api/notes/{{note_id}}".to_string(),
-            class: VulnClass::Idor,
-            technique: "chain: create then read".to_string(),
-            request: None,
-            setup: Some(ChainSetup {
-                role: "user_a".to_string(),
-                method: "POST".to_string(),
-                location: "/api/notes".to_string(),
-                body: Some(json!({ "body": "secret" }).to_string()),
-                extract: [("note_id".to_string(), "json:data.id".to_string())]
-                    .into_iter()
-                    .collect(),
-            }),
+        let setup = ChainSetup {
+            role: "user_a".to_string(),
+            method: "POST".to_string(),
+            location: "/api/notes".to_string(),
+            body: Some(json!({ "body": "secret" }).to_string()),
+            extract: [("note_id".to_string(), "json:data.id".to_string())]
+                .into_iter()
+                .collect(),
         };
-
+        let entry = LedgerEntry::new(
+            format!("GET {base}/api/notes/{{{{note_id}}}}"),
+            VulnClass::Idor,
+            "chain: create then read",
+            "agent-1",
+            AttemptResult::Confirmed,
+            0,
+        )
+        .with_setup(serde_json::to_string(&setup).expect("setup json"));
+        ledger.record(&entry).await.expect("entry");
+        let proof = ProofRecord::new(
+            entry.id,
+            AttemptResult::Confirmed,
+            Some("data_leak".to_string()),
+            "GET /api/notes/7 as user_a -> HTTP 200 with note 7",
+            vec!["replay".to_string()],
+        );
+        ledger.record_proof(&proof).await.expect("proof");
+        let item = ConfirmedProof {
+            proof,
+            finding: entry,
+        };
         let scope = Scope::new(vec![base.clone()]);
-        let verdict = dispatch_verifier(&context, &candidate, VulnClass::Idor, &scope, &ledger)
-            .await
-            .expect("dispatch")
-            .expect("chain verdict");
 
-        match verdict {
-            Verdict::Confirmed(proof) => {
-                assert!(proof.evidence.contains("step 1"));
-                assert!(proof.evidence.contains("step 2"));
-            }
-            other => panic!("a setup chain must go to the chain verifier, got {other:?}"),
-        }
+        let record = retest_proof(&ledger, &auth(), &scope, &limiter(), item)
+            .await
+            .expect("retest");
+
+        assert_eq!(record.outcome, RetestOutcome::StillVulnerable);
+        assert!(record.summary.contains("still reproduces"));
+        assert!(record.summary.contains("proof kind data_leak"));
+        assert!(
+            record.summary.contains("status 200 -> 201"),
+            "{}",
+            record.summary
+        );
+    }
+
+    #[tokio::test]
+    async fn malformed_stored_setup_is_an_error_not_remediated() {
+        let ledger = Ledger::in_memory().await.expect("ledger");
+        let base = "http://127.0.0.1:1".to_string();
+        let entry = LedgerEntry::new(
+            format!("{base}/orders/2"),
+            VulnClass::Idor,
+            "broken chain setup",
+            "agent-1",
+            AttemptResult::Confirmed,
+            0,
+        )
+        .with_setup("{not-json");
+        ledger.record(&entry).await.expect("entry");
+        let proof = ProofRecord::new(
+            entry.id,
+            AttemptResult::Confirmed,
+            Some("data_leak".to_string()),
+            "broken stored setup",
+            vec!["replay".to_string()],
+        );
+        ledger.record_proof(&proof).await.expect("proof");
+        let item = ConfirmedProof {
+            proof,
+            finding: entry,
+        };
+        let scope = Scope::new(vec![base.clone()]);
+        let record = retest_proof(&ledger, &auth(), &scope, &limiter(), item)
+            .await
+            .expect("retest");
+        assert_eq!(record.outcome, RetestOutcome::Error);
+        assert!(!clean(std::slice::from_ref(&record)));
+        assert!(
+            record
+                .error_detail
+                .as_deref()
+                .unwrap_or_default()
+                .contains("setup"),
+            "{:?}",
+            record.error_detail
+        );
     }
 
     #[tokio::test]

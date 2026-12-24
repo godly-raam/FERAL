@@ -9,6 +9,11 @@ repository.workspace = true
 homepage.workspace = true
 description = "FERAL command-line entrypoint"
 
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/feral-{ target }-v{ version }.tar.gz"
+bin-dir = "feral"
+pkg-fmt = "tgz"
+
 [[bin]]
 name = "feral"
 path = "src/main.rs"
@@ -36,6 +41,7 @@ feral-auth = { version = "0.1.0", path = "../auth" }
 feral-core = { version = "0.1.0", path = "../core" }
 feral-verify = { version = "0.1.0", path = "../verify" }
 reqwest.workspace = true
+semver.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 serde_yaml_ng.workspace = true

@@ -32,6 +32,7 @@ struct MockState {
     current_canary: Vec<String>,
     seen_navs: Vec<String>,
     seen_headers: Vec<Value>,
+    flood_events: usize,
 }
 
 struct MockCdp {
@@ -158,8 +159,11 @@ fn handle_command(state: &Arc<Mutex<MockState>>, request: &Value) -> Vec<String>
                 auto_marker_event: false,
             });
             state.current_canary = action.canary.clone();
-            let mut frames =
-                vec![json!({ "id": id, "result": { "frameId": "mock-frame" } }).to_string()];
+            let mut frames = Vec::new();
+            for index in 0..state.flood_events {
+                frames.push(console_event(&format!("flood-{index}")).to_string());
+            }
+            frames.push(json!({ "id": id, "result": { "frameId": "mock-frame" } }).to_string());
             if action.auto_marker_event {
                 if let Some(marker) = extract_marker(&url) {
                     frames.push(binding_event(&marker).to_string());
@@ -930,6 +934,81 @@ async fn out_of_scope_browser_target_fails_closed_before_cdp_connect() {
         Verdict::Rejected { reason } => assert!(reason.contains("out_of_scope"), "{reason}"),
         other => panic!("expected out-of-scope rejection, got {other:?}"),
     }
+}
+
+#[tokio::test]
+async fn cdp_event_overflow_is_bounded_and_warned() {
+    let marker = "feral-overflow-1";
+    let control = "feral-overflow-2";
+    let attack_url = format!("{ATTACK_BASE}&payload={marker}");
+    let control_url = format!("{ATTACK_BASE}&payload={control}");
+    let server = MockCdp::start(MockState {
+        nav_actions: VecDeque::from([
+            NavAction {
+                load: true,
+                events: Vec::new(),
+                canary: Vec::new(),
+                auto_marker_event: false,
+            },
+            NavAction {
+                load: true,
+                events: Vec::new(),
+                canary: Vec::new(),
+                auto_marker_event: false,
+            },
+        ]),
+        flood_events: 300,
+        ..MockState::default()
+    })
+    .await;
+    let mut oracle = connect_oracle(&server).await;
+    let result = oracle
+        .xss_oracle(&attack_url, &control_url, marker, control)
+        .await
+        .expect("xss oracle");
+    assert!(
+        result
+            .warnings
+            .iter()
+            .any(|warning| warning.starts_with("cdp_events_dropped")),
+        "warnings: {:?}",
+        result.warnings
+    );
+
+    let flooded: Vec<Value> = (0..300)
+        .map(|index| console_event(&format!("late-flood-{index}")))
+        .collect();
+    let server = MockCdp::start(MockState {
+        nav_actions: VecDeque::from([
+            NavAction {
+                load: true,
+                events: flooded.clone(),
+                canary: Vec::new(),
+                auto_marker_event: false,
+            },
+            NavAction {
+                load: true,
+                events: flooded,
+                canary: Vec::new(),
+                auto_marker_event: false,
+            },
+        ]),
+        ..MockState::default()
+    })
+    .await;
+    let mut oracle = connect_oracle(&server).await;
+    let result = oracle
+        .xss_oracle(&attack_url, &control_url, marker, control)
+        .await
+        .expect("xss oracle");
+    assert!(
+        result
+            .warnings
+            .iter()
+            .any(|warning| warning.starts_with("cdp_events_dropped")),
+        "warnings: {:?}",
+        result.warnings
+    );
 }
 
 #[tokio::test]

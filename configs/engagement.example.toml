@@ -86,7 +86,7 @@ warn_at_ratio = 0.8
 # max_tokens = 250000
 # max_tool_invocations = 40
 #
-# Built-in model prices live in prices.json (dated as_of 2025-06-01). Models
+# Built-in model prices live in prices.json (dated as_of 2026-12-24). Models
 # not listed there fail closed until an explicit override is added below or
 # --allow-unpriced-model is passed (unpriced calls are recorded at USD 0).
 # [budget.model_prices."claude-sonnet-4-6"]

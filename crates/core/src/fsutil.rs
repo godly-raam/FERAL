@@ -38,3 +38,10 @@ pub fn truncate(text: &str, max: usize) -> String {
         text.chars().take(max).collect()
     }
 }
+
+pub fn normalized_key(key: &str) -> String {
+    key.chars()
+        .filter(|ch| *ch != '_' && *ch != '-')
+        .flat_map(char::to_lowercase)
+        .collect()
+}

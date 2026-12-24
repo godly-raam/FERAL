@@ -13,6 +13,9 @@ use feral_core::config::{AuthConfig, LoginStepConfig, PacingConfig, RoleConfig};
 use feral_core::ledger::Ledger;
 use feral_core::scope::{Scope, SideEffectPolicy};
 use feral_core::tool::VulnClass;
+use feral_verify::decoy::{
+    canary_warning, looks_like_static_credentials, static_credential_warning,
+};
 use feral_verify::{
     AuthBypassVerifier, CallbackVerifier, Candidate, ChainVerifier, TargetContext, Verdict,
     Verifier,
@@ -483,6 +486,57 @@ async fn wildcard_fake_200_canary_is_downgraded_to_likely() {
         }
         other => panic!("wildcard fake 200 must be flagged, got {other:?}"),
     }
+}
+
+#[derive(Clone, Default)]
+struct DecoyState {
+    hits: Arc<AtomicUsize>,
+}
+
+async fn decoy_fallback(State(state): State<DecoyState>) -> Json<Value> {
+    state.hits.fetch_add(1, Ordering::SeqCst);
+    Json(json!({
+        "password": "hunter2",
+        "token": "sk-fake-static-token"
+    }))
+}
+
+#[tokio::test]
+async fn benign_json_numbers_and_booleans_do_not_trigger_decoy_detection() {
+    let state = DecoyState::default();
+    let router = Router::new()
+        .fallback(decoy_fallback)
+        .with_state(state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+    let base = format!("http://{addr}");
+    let scope = Scope::new(vec![base.clone()]);
+    let client = feral_verify::http::client();
+    let benign = json!({ "id": 42, "ok": true });
+    assert!(!looks_like_static_credentials(&benign));
+    assert!(static_credential_warning(&benign).is_none());
+    assert!(
+        canary_warning(&client, &auth(), Some(&scope), &base, &benign)
+            .await
+            .is_none()
+    );
+    assert_eq!(state.hits.load(Ordering::SeqCst), 0);
+
+    let credentials = json!({
+        "password": "hunter2",
+        "token": "sk-fake-static-token"
+    });
+    assert!(looks_like_static_credentials(&credentials));
+    assert!(static_credential_warning(&credentials)
+        .is_some_and(|warning| warning.contains("suspected_decoy")));
+    let warning = canary_warning(&client, &auth(), Some(&scope), &base, &credentials)
+        .await
+        .expect("static credentials must trigger the canary warning");
+    assert!(warning.contains("suspected_decoy"));
+    assert_eq!(state.hits.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]

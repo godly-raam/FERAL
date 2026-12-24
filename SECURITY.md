@@ -87,11 +87,56 @@ component that should own it.
 Fixes land on `main` and in the latest tagged release. Only the latest release
 receives security fixes; older tags are best-effort.
 
+## Release verification
+
+Linux release archives, `SHA256SUMS`, signed `feral-release.json`, and, when
+`FERAL_RELEASE_SIGNING_KEY` is configured, `SHA256SUMS.sig` are published from
+the release workflow. The pinned Ed25519 release public key is:
+
+- public key hex: `04c1642193c261b225beba4c9c2e00f5567eddbe9de5651e74a2becc93f72257`
+- SHA-256 fingerprint: `b6e3bbebe98bd1ab418d7865d0a2a48ac8b8fe2159a0d6b11df4bb376159e554`
+- public key PEM:
+
+```text
+-----BEGIN PUBLIC KEY-----
+MCowBQYDK2VwAyEABMFkIZPCYbIlvrpMnC4A9VZ+3b6d5WUedKK+zJP3Ilc=
+-----END PUBLIC KEY-----
+```
+
+Verify the checksum manifest and archive from the directory that contains
+the downloaded release files:
+
+```bash
+sha256sum -c SHA256SUMS --ignore-missing
+# or: shasum -a 256 -c SHA256SUMS
+```
+
+If `SHA256SUMS.sig` is published, verify the Ed25519 signature over the exact
+`SHA256SUMS` bytes. Save the public key above as `feral-release-pubkey.pem`,
+then run:
+
+```bash
+openssl pkeyutl -verify -rawin -pubin \
+  -inkey feral-release-pubkey.pem \
+  -sigfile SHA256SUMS.sig \
+  -in SHA256SUMS
+```
+
+The command must print `Signature Verified Successfully`. The installer runs
+the same checks and fails closed on a checksum or signature mismatch.
+`feral update --check` and `feral update` fetch the latest signed release
+manifest over HTTPS, verify it with the pinned key above, reject downgrades,
+and verify the archive SHA-256 before replacing the binary. Updates are
+opt-in only and send no telemetry; `feral update` writes a temporary file
+alongside the binary and renames it into place, or prints manual upgrade
+instructions when the directory is not writable.
+
 ## Hardening notes for operators
 
 - Install binaries from the official GitHub Releases only, and check the
   archive against the published `SHA256SUMS` before running it
-  (`sha256sum -c SHA256SUMS --ignore-missing`, or `shasum -a 256 -c`).
+  (`sha256sum -c SHA256SUMS --ignore-missing`, or `shasum -a 256 -c`). Verify
+  `SHA256SUMS.sig` with the pinned Ed25519 key when it is present.
 - Keep engagement configs, imported sessions (`secrets/*.toml`,
   `*.storageState.json`, `cookies.txt`) and the ledger database out of version
   control; `.gitignore` covers the defaults.

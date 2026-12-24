@@ -1,3 +1,4 @@
+mod audit;
 mod benchmark;
 mod fix;
 mod gc;
@@ -6,6 +7,7 @@ mod project;
 mod proxy;
 mod report;
 mod retest;
+mod update;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -116,6 +118,20 @@ enum Command {
     Replay {
         #[arg(long)]
         state: Option<PathBuf>,
+    },
+    #[command(about = "Audit a source tree with verbatim-gated LLM review and council triage")]
+    Audit {
+        #[arg(value_name = "PATH")]
+        path: PathBuf,
+        #[arg(long)]
+        config: Option<PathBuf>,
+        #[arg(long)]
+        state: Option<PathBuf>,
+        #[arg(
+            long = "allow-unpriced-model",
+            help = "Allow models missing from prices.json and budget.model_prices (records zero USD)"
+        )]
+        allow_unpriced_model: bool,
     },
     /// Scan a source tree with semgrep and queue each hit for code verification
     Code {
@@ -279,8 +295,26 @@ enum Command {
         )]
         allow_unpriced_model: bool,
     },
-    #[command(about = "Write or verify a tamper-evident engagement attestation")]
+    #[command(about = "Generate an Ed25519 signing key pair for receipts")]
+    Keygen {
+        #[arg(long)]
+        out: PathBuf,
+    },
+    #[command(
+        about = "Check for or install a signed Linux release update (opt-in, never automatic)"
+    )]
+    Update {
+        #[arg(long)]
+        check: bool,
+        #[arg(long = "manifest-url")]
+        manifest_url: Option<String>,
+        #[arg(long)]
+        pubkey: Option<String>,
+    },
+    #[command(about = "Write, sign, or verify a tamper-evident engagement attestation")]
     Attest {
+        #[command(subcommand)]
+        command: Option<AttestCommand>,
         #[arg(long)]
         config: Option<PathBuf>,
         #[arg(long)]
@@ -321,6 +355,30 @@ enum Command {
         about = "Generate shell completion scripts for bash, zsh, fish, powershell, or elvish"
     )]
     Completions { shell: clap_complete::Shell },
+}
+
+#[derive(Subcommand)]
+enum AttestCommand {
+    #[command(about = "Sign a proof or attestation bundle with Ed25519")]
+    Sign {
+        #[arg(long = "in")]
+        input: PathBuf,
+        #[arg(long)]
+        key: Option<PathBuf>,
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long)]
+        cosign: bool,
+        #[arg(long, help = "Sign the raw input bytes instead of a JSON bundle")]
+        raw: bool,
+    },
+    #[command(about = "Verify a signed proof or attestation bundle offline")]
+    Verify {
+        #[arg(long = "in")]
+        input: PathBuf,
+        #[arg(long)]
+        pubkey: PathBuf,
+    },
 }
 
 #[derive(Subcommand)]
@@ -467,6 +525,21 @@ async fn run(cli: Cli) -> Result<(), FeralError> {
             let mut config = EngagementConfig::load(&resolved.config)?;
             project::apply_state(&mut config, resolved.state.as_deref());
             ingest(&config, &files).await
+        }
+        Command::Audit {
+            path,
+            config,
+            state,
+            allow_unpriced_model,
+        } => {
+            let resolved = project::resolve(config, state)?;
+            audit::run(
+                &resolved.config,
+                resolved.state.as_deref(),
+                &path,
+                allow_unpriced_model,
+            )
+            .await
         }
         Command::Chain {
             config,
@@ -629,23 +702,40 @@ async fn run(cli: Cli) -> Result<(), FeralError> {
             )
             .await
         }
+        Command::Keygen { out } => keygen(&out),
+        Command::Update {
+            check,
+            manifest_url,
+            pubkey,
+        } => update::run(check, manifest_url.as_deref(), pubkey.as_deref()).await,
         Command::Attest {
+            command,
             config,
             state,
             out,
             verify,
-        } => match verify.as_deref() {
-            Some(path) => attest(Path::new(""), None, None, Some(path)).await,
-            None => {
-                let resolved = project::resolve(config, state)?;
-                attest(
-                    &resolved.config,
-                    resolved.state.as_deref(),
-                    out.as_deref(),
-                    None,
-                )
-                .await
-            }
+        } => match command {
+            Some(AttestCommand::Sign {
+                input,
+                key,
+                out: signed_out,
+                cosign,
+                raw,
+            }) => attest_sign(&input, key.as_deref(), &signed_out, cosign, raw),
+            Some(AttestCommand::Verify { input, pubkey }) => attest_verify(&input, &pubkey),
+            None => match verify.as_deref() {
+                Some(path) => attest(Path::new(""), None, None, Some(path)).await,
+                None => {
+                    let resolved = project::resolve(config, state)?;
+                    attest(
+                        &resolved.config,
+                        resolved.state.as_deref(),
+                        out.as_deref(),
+                        None,
+                    )
+                    .await
+                }
+            },
         },
         Command::Gc { days, dry_run } => gc::run(days, dry_run),
         Command::Project { command } => match command {
@@ -946,6 +1036,129 @@ async fn attest(
     println!("wrote: {}", out.display());
     println!("attestation_sha256: {}", attestation.attestation_sha256);
     Ok(())
+}
+
+fn keygen(out: &Path) -> Result<(), FeralError> {
+    let paths = feral_core::receipt::generate_keypair(out)?;
+    println!("wrote: {}", out.display());
+    println!("private_key: {}", paths.private_key.display());
+    println!("public_key: {}", paths.public_key.display());
+    println!("pubkey_sha256: {}", paths.pubkey_sha256);
+    Ok(())
+}
+
+fn attest_sign(
+    input: &Path,
+    key: Option<&Path>,
+    out: &Path,
+    cosign: bool,
+    raw: bool,
+) -> Result<(), FeralError> {
+    let key_path = key
+        .map(Path::to_path_buf)
+        .or_else(|| {
+            std::env::var_os("FERAL_SIGNING_KEY_PATH")
+                .filter(|value| !value.is_empty())
+                .map(PathBuf::from)
+        })
+        .ok_or_else(|| {
+            FeralError::Config(
+                "signing key is required: pass --key or set FERAL_SIGNING_KEY_PATH".to_string(),
+            )
+        })?;
+    if raw {
+        if cosign {
+            return Err(FeralError::Config(
+                "--cosign is only supported for JSON bundles".to_string(),
+            ));
+        }
+        let input_bytes = std::fs::read(input)?;
+        let signature = feral_core::receipt::sign_raw(&input_bytes, &key_path)?;
+        if let Some(parent) = out.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        std::fs::write(out, signature)?;
+        println!("wrote: {}", out.display());
+        println!("signature_len: {}", signature.len());
+        return Ok(());
+    }
+    let bundle = read_json(input)?;
+    let mut signed = feral_core::receipt::sign_bundle(&bundle, &key_path)?;
+    if cosign {
+        let payload = feral_core::receipt::canonical_json(&bundle)?;
+        let temp_dir = std::env::temp_dir().join(format!("feral-cosign-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&temp_dir)?;
+        let payload_path = temp_dir.join("payload.json");
+        let bundle_path = temp_dir.join("cosign.bundle.json");
+        std::fs::write(&payload_path, payload)?;
+        let captured = run_cosign(&payload_path, &bundle_path);
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        let cosign_bundle = captured?;
+        feral_core::receipt::set_cosign_bundle(&mut signed, cosign_bundle)?;
+    }
+    if let Some(parent) = out.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let rendered = serde_json::to_string_pretty(&signed)
+        .map_err(|err| FeralError::Config(format!("signed bundle json: {err}")))?;
+    std::fs::write(out, format!("{rendered}\n"))?;
+    let signature = signed
+        .get("signature")
+        .cloned()
+        .unwrap_or(serde_json::Value::Null);
+    println!("wrote: {}", out.display());
+    println!(
+        "canonical_sha256: {}",
+        signature["canonical_sha256"].as_str().unwrap_or("")
+    );
+    println!(
+        "pubkey_sha256: {}",
+        signature["pubkey_sha256"].as_str().unwrap_or("")
+    );
+    Ok(())
+}
+
+fn attest_verify(input: &Path, pubkey: &Path) -> Result<(), FeralError> {
+    let bundle = read_json(input)?;
+    let envelope = feral_core::receipt::verify_bundle(&bundle, pubkey)?;
+    println!("verified: {}", input.display());
+    println!("alg: {}", envelope.alg);
+    println!("canonical_sha256: {}", envelope.canonical_sha256);
+    println!("pubkey_sha256: {}", envelope.pubkey_sha256);
+    Ok(())
+}
+
+fn run_cosign(payload_path: &Path, bundle_path: &Path) -> Result<serde_json::Value, FeralError> {
+    let output = std::process::Command::new("cosign")
+        .args(["sign-blob", "--yes", "--bundle"])
+        .arg(bundle_path)
+        .arg(payload_path)
+        .output()
+        .map_err(|err| FeralError::Config(format!("cannot run cosign: {err}")))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(FeralError::Config(format!(
+            "cosign sign-blob failed: {}",
+            stderr.trim()
+        )));
+    }
+    let raw = if bundle_path.is_file() {
+        std::fs::read_to_string(bundle_path)?
+    } else {
+        String::from_utf8_lossy(&output.stdout).to_string()
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(serde_json::Value::String(String::new()));
+    }
+    match serde_json::from_str::<serde_json::Value>(trimmed) {
+        Ok(serde_json::Value::Object(object)) => Ok(serde_json::Value::Object(object)),
+        _ => Ok(serde_json::Value::String(trimmed.to_string())),
+    }
 }
 
 async fn engage(
@@ -2562,6 +2775,14 @@ pub(crate) async fn build_triage_provider_with_spend(
     config: &EngagementConfig,
     spend: Arc<SpendBudget>,
 ) -> Result<Option<Arc<dyn LlmProvider>>, FeralError> {
+    build_triage_provider_with_spend_phase(config, spend, "triage").await
+}
+
+pub(crate) async fn build_triage_provider_with_spend_phase(
+    config: &EngagementConfig,
+    spend: Arc<SpendBudget>,
+    phase: &str,
+) -> Result<Option<Arc<dyn LlmProvider>>, FeralError> {
     if !config.planner.triage_configured() {
         return Ok(None);
     }
@@ -2615,7 +2836,5 @@ pub(crate) async fn build_triage_provider_with_spend(
             Arc::new(ReplayProvider::from_file(path)?)
         }
     };
-    Ok(Some(Arc::new(BudgetedProvider::new(
-        inner, spend, "triage",
-    ))))
+    Ok(Some(Arc::new(BudgetedProvider::new(inner, spend, phase))))
 }

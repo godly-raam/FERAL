@@ -10,7 +10,10 @@ use time::format_description::well_known::Rfc3339;
 use crate::config::EngagementConfig;
 use crate::error::FeralError;
 use crate::ledger::{AttemptResult, Ledger};
+use crate::receipt::canonical_json;
 use crate::scope::PolicyViolation;
+
+pub use crate::receipt::{BenignRegressionStatus, FeralBuildMetadata, SignatureEnvelope};
 
 pub const SCHEMA_VERSION: &str = "feral.attestation.v1";
 pub const PROOF_SCHEMA_VERSION: &str = "feral.proof.v1";
@@ -18,6 +21,8 @@ pub const PROOF_SCHEMA_VERSION: &str = "feral.proof.v1";
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Proof {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema_version: Option<String>,
     pub kind: String,
     pub evidence: String,
     pub reproducible_steps: Vec<String>,
@@ -28,6 +33,10 @@ pub struct Proof {
     pub variant_of: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feral: Option<FeralBuildMetadata>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature: Option<SignatureEnvelope>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -90,6 +99,10 @@ pub struct ProofDigest {
     pub target: String,
     pub verdict: String,
     pub evidence_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_sha256: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -105,6 +118,16 @@ pub struct EngagementAttestation {
     pub device_action_count: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub budget: Option<BudgetMetadata>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feral: Option<FeralBuildMetadata>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_origin: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timestamp: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub benign_regression: Option<BenignRegressionStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature: Option<SignatureEnvelope>,
     pub attestation_sha256: String,
 }
 
@@ -122,8 +145,7 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
 fn canonical<T: Serialize>(value: &T) -> Result<String, FeralError> {
     let value = serde_json::to_value(value)
         .map_err(|err| FeralError::Config(format!("attestation canonical json: {err}")))?;
-    serde_json::to_string(&value)
-        .map_err(|err| FeralError::Config(format!("attestation canonical json: {err}")))
+    canonical_json(&value)
 }
 
 pub fn engagement_manifest(config: &EngagementConfig) -> Result<Value, FeralError> {
@@ -263,12 +285,22 @@ pub async fn generate(
         let Some(finding) = ledger.entry(proof.ledger_id).await? else {
             continue;
         };
+        let request_material = proof.curl.clone().unwrap_or_else(|| {
+            if proof.steps.is_empty() {
+                finding.endpoint_or_target.clone()
+            } else {
+                format!("{}\n{}", finding.endpoint_or_target, proof.steps.join("\n"))
+            }
+        });
+        let evidence_sha256 = sha256_hex(proof.evidence.as_bytes());
         proof_digests.push(ProofDigest {
             proof_id: proof.id.to_string(),
             class: finding.hypothesis.as_str().to_string(),
             target: finding.endpoint_or_target,
             verdict: proof.outcome.as_str().to_string(),
-            evidence_sha256: sha256_hex(proof.evidence.as_bytes()),
+            evidence_sha256: evidence_sha256.clone(),
+            request_sha256: Some(sha256_hex(request_material.as_bytes())),
+            response_sha256: Some(evidence_sha256),
         });
     }
 
@@ -307,6 +339,20 @@ pub async fn generate(
             })
             .collect(),
     };
+    let target_origin = config
+        .scope
+        .targets
+        .iter()
+        .find_map(|target| crate::receipt::origin_of(target));
+    let benign_regression =
+        ledger
+            .latest_fix_regression()
+            .await?
+            .map(|record| BenignRegressionStatus {
+                status: record.status,
+                checked: record.checked,
+                proof_id: Some(record.proof_id.to_string()),
+            });
     let mut attestation = EngagementAttestation {
         schema_version: SCHEMA_VERSION.to_string(),
         engagement_manifest_sha256: manifest_sha256(config)?,
@@ -316,6 +362,11 @@ pub async fn generate(
         proof_digests,
         device_action_count,
         budget: Some(budget),
+        feral: Some(crate::receipt::build_metadata()),
+        target_origin,
+        timestamp: Some(crate::ledger::rfc3339(time::OffsetDateTime::now_utc())),
+        benign_regression,
+        signature: None,
         attestation_sha256: String::new(),
     };
     attestation.attestation_sha256 = attestation.compute_sha256()?;
@@ -337,6 +388,15 @@ impl EngagementAttestation {
         }
         if let Some(budget) = &self.budget {
             payload["budget"] = json!(budget);
+        }
+        if let Some(feral) = &self.feral {
+            payload["feral"] = json!(feral);
+        }
+        if let Some(target_origin) = &self.target_origin {
+            payload["target_origin"] = json!(target_origin);
+        }
+        if let Some(benign_regression) = &self.benign_regression {
+            payload["benign_regression"] = json!(benign_regression);
         }
         Ok(sha256_hex(canonical(&payload)?.as_bytes()))
     }
@@ -614,12 +674,39 @@ sarif = ["{}"]
         }
     }
 
+    fn dummy_envelope(cosign_bundle: Option<Value>) -> SignatureEnvelope {
+        SignatureEnvelope {
+            alg: "ed25519".to_string(),
+            pubkey_sha256: "e".repeat(64),
+            canonical_sha256: "f".repeat(64),
+            sig_b64: "A".repeat(88),
+            cosign_bundle,
+        }
+    }
+
+    #[test]
+    fn canonical_json_sorts_keys_recursively() {
+        let first: Value =
+            serde_json::from_str(r#"{"b":1,"a":{"d":4,"c":3}}"#).expect("first json");
+        let second: Value =
+            serde_json::from_str(r#"{"a":{"c":3,"d":4},"b":1}"#).expect("second json");
+        assert_eq!(
+            canonical_json(&first).expect("canonical first"),
+            canonical_json(&second).expect("canonical second")
+        );
+        assert_eq!(
+            crate::receipt::canonical_sha256(&first).expect("digest first"),
+            crate::receipt::canonical_sha256(&second).expect("digest second")
+        );
+    }
+
     #[test]
     fn serialized_proof_and_attestation_receipt_conform_to_schemas() {
         let proof_schema: Value =
             serde_json::from_str(include_str!("../../../schemas/feral.proof.v1.schema.json"))
                 .expect("proof schema");
         let proof = Proof {
+            schema_version: Some(PROOF_SCHEMA_VERSION.to_string()),
             kind: "data_leak".to_string(),
             evidence: "cross-account read of basket 7".to_string(),
             reproducible_steps: vec!["GET /rest/basket/7 as user_b".to_string()],
@@ -627,6 +714,12 @@ sarif = ["{}"]
             parent_proof_id: Some("00000000-0000-4000-8000-000000000001".to_string()),
             variant_of: Some("rest_sibling /api/v1/invoices/{id}".to_string()),
             warnings: vec!["suspected_decoy: canary baseline matched".to_string()],
+            feral: Some(FeralBuildMetadata {
+                version: env!("CARGO_PKG_VERSION").to_string(),
+                git_commit: None,
+                build_id: Some("feral-test".to_string()),
+            }),
+            signature: Some(dummy_envelope(None)),
         };
         validate(
             &serde_json::to_value(&proof).expect("proof json"),
@@ -635,6 +728,7 @@ sarif = ["{}"]
         );
         for kind in ["browser_xss", "browser_spa_auth"] {
             let browser_proof = Proof {
+                schema_version: None,
                 kind: kind.to_string(),
                 evidence: "deterministic browser CDP oracle proved marker execution".to_string(),
                 reproducible_steps: vec!["Replay the browser oracle against the target".to_string()],
@@ -642,6 +736,8 @@ sarif = ["{}"]
                 parent_proof_id: None,
                 variant_of: None,
                 warnings: vec!["csp_blocked: inline script warning".to_string()],
+                feral: None,
+                signature: None,
             };
             validate(
                 &serde_json::to_value(&browser_proof).expect("browser proof json"),
@@ -675,6 +771,8 @@ sarif = ["{}"]
                 target: "http://127.0.0.1:3000/api/users/2".to_string(),
                 verdict: "confirmed".to_string(),
                 evidence_sha256: "d".repeat(64),
+                request_sha256: Some("1".repeat(64)),
+                response_sha256: Some("2".repeat(64)),
             }],
             device_action_count: 1,
             budget: Some(BudgetMetadata {
@@ -698,6 +796,21 @@ sarif = ["{}"]
                     },
                 )]),
             }),
+            feral: Some(FeralBuildMetadata {
+                version: env!("CARGO_PKG_VERSION").to_string(),
+                git_commit: Some("3".repeat(40)),
+                build_id: Some("feral-test".to_string()),
+            }),
+            target_origin: Some("http://127.0.0.1:3000".to_string()),
+            timestamp: Some("2026-01-01T00:00:00Z".to_string()),
+            benign_regression: Some(BenignRegressionStatus {
+                status: "passed".to_string(),
+                checked: 2,
+                proof_id: Some("proof-1".to_string()),
+            }),
+            signature: Some(dummy_envelope(Some(
+                json!({"mediaType": "application/vnd.dev.sigstore.bundle+json;version=0.3"}),
+            ))),
             attestation_sha256: "b".repeat(64),
         };
         validate(

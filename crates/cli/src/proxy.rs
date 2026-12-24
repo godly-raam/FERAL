@@ -11,14 +11,18 @@ use feral_core::FeralError;
 use serde_json::Value;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{lookup_host, TcpListener, TcpStream};
+use tokio::sync::Semaphore;
 use url::Url;
 
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
 const MAX_HEADERS: usize = 128;
+const MAX_TRAILER_LINES: usize = 128;
+const MAX_TUNNELS: usize = 64;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const DNS_TIMEOUT: Duration = Duration::from_secs(5);
 const HEAD_TIMEOUT: Duration = Duration::from_secs(15);
+const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(5);
 const METADATA_V4: [Ipv4Addr; 3] = [
     Ipv4Addr::new(169, 254, 169, 254),
     Ipv4Addr::new(169, 254, 170, 2),
@@ -33,6 +37,7 @@ struct ProxyState {
     token: Option<String>,
     allow_loopback_lab: bool,
     engagement_header: Option<(String, String)>,
+    tunnel_slots: Arc<Semaphore>,
 }
 
 impl ProxyState {
@@ -70,6 +75,7 @@ impl ProxyState {
             token,
             allow_loopback_lab: config.proxy.allow_loopback_lab,
             engagement_header,
+            tunnel_slots: Arc::new(Semaphore::new(MAX_TUNNELS)),
         })
     }
 }
@@ -380,42 +386,65 @@ async fn handle_http(
         .await;
         return;
     }
-    let (response_head, leftover) = match read_head(&mut upstream).await {
-        Ok(Some(value)) => value,
-        Ok(None) => {
-            reject(
-                state,
-                stream,
-                method,
-                &full_url,
-                resolved_ip.as_deref(),
-                502,
-                "upstream closed without a response",
-            )
-            .await;
-            return;
-        }
-        Err(err) => {
-            reject(
-                state,
-                stream,
-                method,
-                &full_url,
-                resolved_ip.as_deref(),
-                502,
-                &format!("upstream response head failed: {err}"),
-            )
-            .await;
-            return;
-        }
-    };
+    let (response_head, leftover) =
+        match tokio::time::timeout(UPSTREAM_TIMEOUT, read_head(&mut upstream)).await {
+            Ok(Ok(Some(value))) => value,
+            Ok(Ok(None)) => {
+                reject(
+                    state,
+                    stream,
+                    method,
+                    &full_url,
+                    resolved_ip.as_deref(),
+                    502,
+                    "upstream closed without a response",
+                )
+                .await;
+                return;
+            }
+            Ok(Err(err)) => {
+                reject(
+                    state,
+                    stream,
+                    method,
+                    &full_url,
+                    resolved_ip.as_deref(),
+                    502,
+                    &format!("upstream response head failed: {err}"),
+                )
+                .await;
+                return;
+            }
+            Err(_) => {
+                reject(
+                    state,
+                    stream,
+                    method,
+                    &full_url,
+                    resolved_ip.as_deref(),
+                    504,
+                    "upstream response head timed out",
+                )
+                .await;
+                return;
+            }
+        };
     let status = parse_status(&response_head);
     if stream.write_all(&response_head).await.is_err()
         || (!leftover.is_empty() && stream.write_all(&leftover).await.is_err())
     {
         return;
     }
-    let _ = tokio::io::copy(&mut upstream, stream).await;
+    let detail = match tokio::time::timeout(
+        UPSTREAM_TIMEOUT,
+        tokio::io::copy(&mut upstream, stream),
+    )
+    .await
+    {
+        Ok(Ok(_)) => "forwarded",
+        Ok(Err(_)) => "upstream_body_error",
+        Err(_) => "upstream_body_timeout",
+    };
     let _ = stream.flush().await;
     log_request(
         state,
@@ -423,7 +452,7 @@ async fn handle_http(
         &full_url,
         resolved_ip.as_deref(),
         status,
-        "forwarded",
+        detail,
     )
     .await;
 }
@@ -474,9 +503,10 @@ async fn handle_connect(
         }
     };
     let resolved_ip = addresses.first().map(|addr| addr.ip().to_string());
-    let _permit = match state.limiter.acquire_permit(&url).await {
-        Ok(permit) => permit,
-        Err(err) => {
+    state.limiter.acquire(&url).await;
+    let _tunnel_slot = match state.tunnel_slots.clone().try_acquire_owned() {
+        Ok(slot) => slot,
+        Err(_) => {
             reject(
                 state,
                 stream,
@@ -484,7 +514,7 @@ async fn handle_connect(
                 &url,
                 resolved_ip.as_deref(),
                 429,
-                &err,
+                "proxy tunnel capacity reached",
             )
             .await;
             return;
@@ -598,7 +628,9 @@ fn reason_phrase(status: u16) -> &'static str {
         407 => "Proxy Authentication Required",
         413 => "Payload Too Large",
         429 => "Too Many Requests",
+        431 => "Request Header Fields Too Large",
         502 => "Bad Gateway",
+        504 => "Gateway Timeout",
         _ => "Error",
     }
 }
@@ -623,6 +655,7 @@ fn parse_head(raw: &[u8]) -> Result<RequestHead, String> {
         return Err("malformed request line".to_string());
     }
     let mut headers = Vec::new();
+    let mut host_headers = 0usize;
     for line in lines {
         if line.is_empty() {
             break;
@@ -644,6 +677,12 @@ fn parse_head(raw: &[u8]) -> Result<RequestHead, String> {
                 .any(|byte| (byte < 0x20 && byte != b'\t') || byte == 0x7f)
         {
             return Err("invalid request header".to_string());
+        }
+        if name.eq_ignore_ascii_case("host") {
+            host_headers += 1;
+            if host_headers > 1 {
+                return Err("multiple Host headers are not accepted".to_string());
+            }
         }
         headers.push((name.to_string(), value.to_string()));
     }
@@ -895,6 +934,7 @@ fn build_upstream_request(
         if matches!(
             lower.as_str(),
             "proxy-authorization"
+                | "x-feral-token"
                 | "proxy-connection"
                 | "connection"
                 | "keep-alive"
@@ -1170,10 +1210,20 @@ async fn read_chunked_body(
             message: "invalid chunk size".to_string(),
         })?;
         if size == 0 {
+            let mut trailer_bytes = 0usize;
+            let mut trailer_lines = 0usize;
             loop {
                 let trailer = read_pending_line(stream, pending, MAX_HEADER_BYTES)
                     .await
                     .map_err(body_io_error)?;
+                trailer_bytes = trailer_bytes.saturating_add(trailer.len());
+                trailer_lines += 1;
+                if trailer_bytes > MAX_HEADER_BYTES || trailer_lines > MAX_TRAILER_LINES {
+                    return Err(BodyError {
+                        status: 431,
+                        message: "chunked trailers are too large".to_string(),
+                    });
+                }
                 raw.extend_from_slice(&trailer);
                 if trailer.as_slice() == b"\r\n" || trailer.as_slice() == b"\n" {
                     break;

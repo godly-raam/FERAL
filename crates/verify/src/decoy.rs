@@ -2,17 +2,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::Value;
 
+use feral_core::fsutil::normalized_key;
 use feral_core::scope::{guard_in, Scope};
 
 use crate::auth::{AuthContext, RequestTemplate, Role, REQUEST_TIMEOUT};
 use crate::state_diff::normalize_volatile;
-
-fn normalized_key(key: &str) -> String {
-    key.chars()
-        .filter(|ch| *ch != '_' && *ch != '-')
-        .flat_map(char::to_lowercase)
-        .collect()
-}
 
 fn credential_key(key: &str) -> bool {
     let normalized = normalized_key(key);
@@ -69,7 +63,6 @@ fn credential_like_value(value: &Value) -> bool {
                 || lower.contains("dummy")
                 || lower.contains("fake")
         }
-        Value::Number(_) | Value::Bool(_) => true,
         _ => false,
     }
 }

@@ -13,6 +13,7 @@ Commands:
   engage       Run one closed-loop engagement from a config file
   verify       Re-run FoundCandidate ledger rows in isolated containers before confirming
   replay       Print the recorded decision trace and rejection deltas from a ledger
+  audit        Audit a source tree with verbatim-gated LLM review and council triage
   code         Scan a source tree with semgrep and queue each hit for code verification
   ingest       Import OpenAPI, HAR or Burp XML endpoints into the attack surface
   chain        Second planning pass: propose multi-step chains from confirmed findings
@@ -24,7 +25,9 @@ Commands:
   benchmark    Run a lab benchmark described by a YAML file, then write its report
   mcp          Serve the FERAL verification tools over stdio MCP
   fix          Propose a patch, rebuild, retest the proof, and write the patch on success
-  attest       Write or verify a tamper-evident engagement attestation
+  keygen       Generate an Ed25519 signing key pair for receipts
+  update       Check for or install a signed Linux release update (opt-in, never automatic)
+  attest       Write, sign, or verify a tamper-evident engagement attestation
   gc           Remove stale FERAL temp directories and old build artifacts
   project      Add and list engagement projects
   use          Set the active project for stateful commands
@@ -90,6 +93,23 @@ Usage: feral replay [OPTIONS]
 Options:
       --state <STATE>
   -h, --help           Print help
+```
+
+## `feral audit`
+
+```text
+Audit a source tree with verbatim-gated LLM review and council triage
+
+Usage: feral audit [OPTIONS] <PATH>
+
+Arguments:
+  <PATH>
+
+Options:
+      --config <CONFIG>
+      --state <STATE>
+      --allow-unpriced-model  Allow models missing from prices.json and budget.model_prices (records zero USD)
+  -h, --help                  Print help
 ```
 
 ## `feral code`
@@ -283,12 +303,43 @@ Options:
           Print help
 ```
 
+## `feral keygen`
+
+```text
+Generate an Ed25519 signing key pair for receipts
+
+Usage: feral keygen --out <OUT>
+
+Options:
+      --out <OUT>
+  -h, --help       Print help
+```
+
+## `feral update`
+
+```text
+Check for or install a signed Linux release update (opt-in, never automatic)
+
+Usage: feral update [OPTIONS]
+
+Options:
+      --check
+      --manifest-url <MANIFEST_URL>
+      --pubkey <PUBKEY>
+  -h, --help                         Print help
+```
+
 ## `feral attest`
 
 ```text
-Write or verify a tamper-evident engagement attestation
+Write, sign, or verify a tamper-evident engagement attestation
 
-Usage: feral attest [OPTIONS]
+Usage: feral attest [OPTIONS] [COMMAND]
+
+Commands:
+  sign    Sign a proof or attestation bundle with Ed25519
+  verify  Verify a signed proof or attestation bundle offline
+  help    Print this message or the help of the given subcommand(s)
 
 Options:
       --config <CONFIG>
@@ -413,4 +464,33 @@ Usage: feral project list
 
 Options:
   -h, --help  Print help
+```
+
+## `feral attest sign`
+
+```text
+Sign a proof or attestation bundle with Ed25519
+
+Usage: feral attest sign [OPTIONS] --in <INPUT> --out <OUT>
+
+Options:
+      --in <INPUT>
+      --key <KEY>
+      --out <OUT>
+      --cosign
+      --raw         Sign the raw input bytes instead of a JSON bundle
+  -h, --help        Print help
+```
+
+## `feral attest verify`
+
+```text
+Verify a signed proof or attestation bundle offline
+
+Usage: feral attest verify --in <INPUT> --pubkey <PUBKEY>
+
+Options:
+      --in <INPUT>
+      --pubkey <PUBKEY>
+  -h, --help             Print help
 ```

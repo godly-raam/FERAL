@@ -218,7 +218,16 @@ pub fn extract_targets(args: &[String]) -> Vec<String> {
                 }
                 continue;
             }
-            if candidate.contains('/') {
+            if let Some((prefix, _)) = candidate.split_once('/') {
+                if !candidate.starts_with(['/', '.', '~']) {
+                    let host = prefix
+                        .rsplit_once('@')
+                        .map(|(_, host)| host)
+                        .unwrap_or(prefix);
+                    if is_host_candidate(host) && !targets.iter().any(|existing| existing == host) {
+                        targets.push(host.to_string());
+                    }
+                }
                 continue;
             }
             if is_host_candidate(candidate) && !targets.iter().any(|existing| existing == candidate)
@@ -450,5 +459,37 @@ mod tests {
         assert!(targets.contains(&"http://127.0.0.1:3000/api".to_string()));
         assert!(targets.contains(&"example.com".to_string()));
         assert!(!targets.contains(&"script.py".to_string()));
+    }
+
+    #[test]
+    fn extract_targets_catches_schemeless_host_paths_without_relative_false_positives() {
+        let targets = extract_targets(&[
+            "src/main.rs".to_string(),
+            "./script.sh".to_string(),
+            "/etc/hosts".to_string(),
+            "169.254.169.254/latest/meta-data".to_string(),
+            "evil.com/admin".to_string(),
+            "user@evil.com/admin".to_string(),
+        ]);
+        assert!(!targets.contains(&"src".to_string()));
+        assert!(!targets.contains(&"src/main.rs".to_string()));
+        assert!(!targets.contains(&"./script.sh".to_string()));
+        assert!(!targets.contains(&"/etc/hosts".to_string()));
+        assert!(targets.contains(&"169.254.169.254".to_string()));
+        assert!(targets.contains(&"evil.com".to_string()));
+        let executor = DeviceExecutor::new(allow_sh(), scope());
+        assert!(executor
+            .validate_args(&["169.254.169.254/latest/meta-data".to_string()])
+            .is_err());
+        assert!(executor
+            .validate_args(&["evil.com/admin".to_string()])
+            .is_err());
+        assert!(executor
+            .validate_args(&[
+                "src/main.rs".to_string(),
+                "./script.sh".to_string(),
+                "/etc/hosts".to_string()
+            ])
+            .is_ok());
     }
 }

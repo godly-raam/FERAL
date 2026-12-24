@@ -1,0 +1,18 @@
+# Maintainer: FERAL maintainers <https://github.com/godly-raam>
+pkgname=feral
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Code-assisted web/API exploit verification harness"
+arch=('x86_64' 'aarch64')
+url="https://github.com/godly-raam/FERAL"
+license=('Apache-2.0')
+depends=('glibc')
+source_x86_64=("https://github.com/godly-raam/FERAL/releases/download/v${pkgver}/feral-x86_64-unknown-linux-gnu-v${pkgver}.tar.gz")
+source_aarch64=("https://github.com/godly-raam/FERAL/releases/download/v${pkgver}/feral-aarch64-unknown-linux-gnu-v${pkgver}.tar.gz")
+sha256sums_x86_64=('SKIP')
+sha256sums_aarch64=('SKIP')
+
+package() {
+  install -Dm0755 "${srcdir}/feral" "${pkgdir}/usr/bin/feral"
+  install -Dm0644 "${srcdir}/LICENSE" "${pkgdir}/usr/share/licenses/feral/LICENSE"
+}

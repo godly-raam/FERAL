@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::net::IpAddr;
 use std::time::Duration;
 
@@ -67,6 +67,7 @@ const SPA_STATE_EXPRESSION: &str = r#"(function(){
 })()"#;
 const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const MAX_WS_FRAME: usize = 16 * 1024 * 1024;
+const MAX_CDP_EVENTS: usize = 256;
 const MAX_DOM_BYTES: usize = 512 * 1024;
 const MAX_SCREENSHOT_BYTES: usize = 512 * 1024;
 
@@ -292,7 +293,8 @@ struct CdpClient {
     stream: TcpStream,
     read_buf: Vec<u8>,
     next_id: u64,
-    events: Vec<Value>,
+    events: VecDeque<Value>,
+    dropped_events: usize,
     timeout: Duration,
     session_id: Option<String>,
 }
@@ -370,7 +372,8 @@ impl CdpClient {
             stream,
             read_buf: leftover,
             next_id: 0,
-            events: Vec::new(),
+            events: VecDeque::new(),
+            dropped_events: 0,
             timeout,
             session_id: None,
         })
@@ -382,10 +385,29 @@ impl CdpClient {
 
     fn clear_events(&mut self) {
         self.events.clear();
+        self.dropped_events = 0;
     }
 
     fn drain_events(&mut self) -> Vec<Value> {
-        std::mem::take(&mut self.events)
+        self.events.drain(..).collect()
+    }
+
+    fn push_event(&mut self, value: Value) {
+        if self.events.len() >= MAX_CDP_EVENTS {
+            self.events.pop_front();
+            self.dropped_events = self.dropped_events.saturating_add(1);
+        }
+        self.events.push_back(value);
+    }
+
+    fn take_dropped_warning(&mut self) -> Option<String> {
+        if self.dropped_events == 0 {
+            return None;
+        }
+        let dropped = std::mem::take(&mut self.dropped_events);
+        Some(format!(
+            "cdp_events_dropped: dropped {dropped} oldest CDP events after exceeding cap of {MAX_CDP_EVENTS}"
+        ))
     }
 
     async fn send_command(&mut self, method: &str, params: Value) -> Result<Value, VerifyError> {
@@ -419,7 +441,7 @@ impl CdpClient {
                 return Ok(value.get("result").cloned().unwrap_or(Value::Null));
             }
             if value.get("method").is_some() {
-                self.events.push(value);
+                self.push_event(value);
             }
         }
     }
@@ -434,7 +456,7 @@ impl CdpClient {
             .iter()
             .position(|event| event.get("method").and_then(Value::as_str) == Some(method))
         {
-            return Ok(Some(self.events.remove(index)));
+            return Ok(self.events.remove(index));
         }
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
@@ -448,7 +470,7 @@ impl CdpClient {
                         return Ok(Some(value));
                     }
                     if value.get("method").is_some() {
-                        self.events.push(value);
+                        self.push_event(value);
                     }
                 }
                 Ok(Err(err)) => return Err(err),
@@ -963,12 +985,17 @@ impl BrowserOracle {
         let loaded = match self.navigate_for_load(url).await {
             Ok(loaded) => loaded,
             Err(VerifyError::Tarpit(reason)) => {
+                let events = self.client.drain_events();
+                let mut warnings = vec![format!("navigation_timeout: {reason}")];
+                if let Some(warning) = self.client.take_dropped_warning() {
+                    warnings.push(warning);
+                }
                 return Ok(XssPhase {
                     timed_out: true,
-                    events: self.client.drain_events(),
+                    events,
                     canary: Vec::new(),
                     csp_blocked: false,
-                    warnings: vec![format!("navigation_timeout: {reason}")],
+                    warnings,
                 });
             }
             Err(err) => return Err(err),
@@ -994,6 +1021,9 @@ impl BrowserOracle {
                 "navigation_timeout: page load did not complete within the browser timeout"
                     .to_string(),
             );
+        }
+        if let Some(warning) = self.client.take_dropped_warning() {
+            warnings.push(warning);
         }
         Ok(XssPhase {
             timed_out: !loaded,
@@ -1300,22 +1330,30 @@ impl BrowserOracle {
         let loaded = match self.navigate_for_load(url).await {
             Ok(loaded) => loaded,
             Err(VerifyError::Tarpit(reason)) => {
+                let mut warnings = vec![format!("navigation_timeout: {reason}")];
+                if let Some(warning) = self.client.take_dropped_warning() {
+                    warnings.push(warning);
+                }
                 return Ok(SpaCaptureOutcome {
                     timed_out: true,
                     page: None,
-                    warnings: vec![format!("navigation_timeout: {reason}")],
+                    warnings,
                 });
             }
             Err(err) => return Err(err),
         };
         if !loaded {
+            let mut warnings = vec![
+                "navigation_timeout: page load did not complete within the browser timeout"
+                    .to_string(),
+            ];
+            if let Some(warning) = self.client.take_dropped_warning() {
+                warnings.push(warning);
+            }
             return Ok(SpaCaptureOutcome {
                 timed_out: true,
                 page: None,
-                warnings: vec![
-                    "navigation_timeout: page load did not complete within the browser timeout"
-                        .to_string(),
-                ],
+                warnings,
             });
         }
         if !self.timeouts.settle.is_zero() {
@@ -1324,10 +1362,14 @@ impl BrowserOracle {
         let state = match self.evaluate_spa_state().await {
             Ok(state) => state,
             Err(VerifyError::Tarpit(reason)) => {
+                let mut warnings = vec![format!("state_evaluation_timeout: {reason}")];
+                if let Some(warning) = self.client.take_dropped_warning() {
+                    warnings.push(warning);
+                }
                 return Ok(SpaCaptureOutcome {
                     timed_out: true,
                     page: None,
-                    warnings: vec![format!("state_evaluation_timeout: {reason}")],
+                    warnings,
                 });
             }
             Err(err) => return Err(err),
@@ -1427,6 +1469,9 @@ impl BrowserOracle {
         }
 
         let events = self.client.drain_events();
+        if let Some(warning) = self.client.take_dropped_warning() {
+            warnings.push(warning);
+        }
         let (api_urls, cors_warnings) = inspect_network_events(&events);
         let api_sha256 = sha256_hex(api_urls.join("\n").as_bytes());
         let canonical_state = json!({

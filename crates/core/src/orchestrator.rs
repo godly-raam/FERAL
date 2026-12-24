@@ -140,7 +140,8 @@ pub fn route_template(location: &str) -> String {
         let looks_numeric = segment.parse::<u64>().is_ok();
         let looks_uuid =
             segment.len() == 36 && segment.chars().filter(|ch| *ch == '-').count() == 4;
-        if looks_numeric || looks_uuid {
+        let looks_template = segment.starts_with('{') && segment.ends_with('}');
+        if looks_numeric || looks_uuid || looks_template {
             segments.push("{id}".to_string());
         } else {
             segments.push(segment.to_string());
@@ -1692,6 +1693,7 @@ mod tests {
             route_template("/api/o/123e4567-e89b-12d3-a456-426614174000"),
             "/api/o/{id}"
         );
+        assert_eq!(route_template("/api/users/{userId}"), "/api/users/{id}");
     }
 
     #[test]
@@ -2097,6 +2099,85 @@ mod tests {
         ) -> Result<Vec<SweepFinding>, FeralError> {
             Ok(Vec::new())
         }
+    }
+
+    struct ParameterSkippingSweeper {
+        routes: Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    #[async_trait]
+    impl SurfaceSweeper for ParameterSkippingSweeper {
+        async fn sweep(
+            &self,
+            endpoints: &[Endpoint],
+            _scope: &Scope,
+        ) -> Result<Vec<SweepFinding>, FeralError> {
+            for endpoint in endpoints {
+                self.routes
+                    .lock()
+                    .expect("lock")
+                    .push(endpoint.route.clone());
+            }
+            Ok(Vec::new())
+        }
+    }
+
+    struct ConcreteRoutePlanner;
+
+    #[async_trait]
+    impl Planner for ConcreteRoutePlanner {
+        async fn decompose(&self, _scope: &Scope) -> Result<Vec<Hypothesis>, FeralError> {
+            Ok(vec![Hypothesis::new(
+                "http://127.0.0.1:3000",
+                VulnClass::Idor,
+                "concrete planner route",
+                0.9,
+                "",
+            )
+            .with_request(
+                "GET",
+                "/api/users/42",
+                Some("id".to_string()),
+                "user_b",
+            )])
+        }
+    }
+
+    #[tokio::test]
+    async fn parameterized_sweep_skip_does_not_prune_concrete_planner_route() {
+        let ledger = Ledger::in_memory().await.expect("ledger");
+        ledger
+            .record_endpoint(&Endpoint {
+                target: "http://127.0.0.1:3000".to_string(),
+                method: "GET".to_string(),
+                route: "/api/users/{id}".to_string(),
+                parameter: Some("id".to_string()),
+                technology: None,
+                source: "test".to_string(),
+            })
+            .await
+            .expect("endpoint");
+        let routes = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(CountingTool {
+            invocations: Arc::clone(&calls),
+        }));
+        let orchestrator = Orchestrator::new(registry, ledger, "agent-1")
+            .with_sweeper(Arc::new(ParameterSkippingSweeper {
+                routes: Arc::clone(&routes),
+            }))
+            .with_max_iterations(1);
+        let summary = orchestrator
+            .run(&ConcreteRoutePlanner, &scope(), &["counting".to_string()])
+            .await
+            .expect("run");
+        assert_eq!(summary.attempted, 1);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(
+            routes.lock().expect("lock").as_slice(),
+            &["/api/users/{id}".to_string()]
+        );
     }
 
     #[tokio::test]

@@ -5,6 +5,10 @@ on:
     tags:
       - 'v*'
   workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version tag (vX.Y.Z)'
+        required: false
 
 permissions:
   contents: read
@@ -34,6 +38,8 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Comment ratchet
         run: ./scripts/comment-ratchet.sh
+      - name: Installer syntax
+        run: sh -n scripts/install.sh
       - name: Install semgrep
         run: |
           pipx install "semgrep==1.190.0"
@@ -56,10 +62,8 @@ jobs:
         include:
           - target: x86_64-unknown-linux-gnu
             os: ubuntu-latest
-          - target: aarch64-apple-darwin
-            os: macos-latest
-          - target: x86_64-apple-darwin
-            os: macos-latest
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -73,10 +77,16 @@ jobs:
       - name: Package
         env:
           TARGET: ${{ matrix.target }}
-          VERSION: ${{ github.ref_name }}
+          REF_VERSION: ${{ github.ref_name }}
+          INPUT_VERSION: ${{ github.event.inputs.version }}
         run: |
           set -euo pipefail
-          archive="feral-${VERSION}-${TARGET}.tar.gz"
+          VERSION="${INPUT_VERSION:-$REF_VERSION}"
+          if [ -z "${VERSION}" ]; then
+            VERSION="0.0.0-dev"
+          fi
+          VERSION="${VERSION#v}"
+          archive="feral-${TARGET}-v${VERSION}.tar.gz"
           mkdir -p dist
           tar -czf "dist/${archive}" \
             -C "${GITHUB_WORKSPACE}/target/${TARGET}/release" feral \
@@ -106,8 +116,71 @@ jobs:
         working-directory: dist
         run: |
           set -euo pipefail
-          sha256sum *.tar.gz | tee SHA256SUMS
+          sha256sum *.tar.gz | LC_ALL=C sort -k2 > SHA256SUMS
           sha256sum -c SHA256SUMS
+      - name: Generate release manifest
+        working-directory: dist
+        env:
+          VERSION_TAG: ${{ github.ref_name }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          version="${VERSION_TAG#v}"
+          {
+            printf '{\n'
+            printf '  "schema_version": "feral.release.v1",\n'
+            printf '  "version": "%s",\n' "$version"
+            printf '  "tag": "%s",\n' "$VERSION_TAG"
+            printf '  "assets": [\n'
+            first=1
+            for archive in $(find . -maxdepth 1 -name '*.tar.gz' -printf '%f\n' | LC_ALL=C sort); do
+              case "$archive" in
+                feral-x86_64-unknown-linux-gnu-*.tar.gz) target="x86_64-unknown-linux-gnu" ;;
+                feral-aarch64-unknown-linux-gnu-*.tar.gz) target="aarch64-unknown-linux-gnu" ;;
+                *) echo "unexpected archive: $archive" >&2; exit 1 ;;
+              esac
+              hash=$(awk -v archive="$archive" '$2 == archive { print $1 }' SHA256SUMS)
+              if [ -z "$hash" ]; then
+                echo "missing checksum for $archive" >&2
+                exit 1
+              fi
+              if [ "$first" -eq 1 ]; then
+                first=0
+              else
+                printf ',\n'
+              fi
+              printf '    {"target": "%s", "name": "%s", "url": "https://github.com/%s/releases/download/%s/%s", "sha256": "%s"}' \
+                "$target" "$archive" "$REPOSITORY" "$VERSION_TAG" "$archive" "$hash"
+            done
+            printf '\n  ]\n}\n'
+          } > feral-release.json
+          python3 -m json.tool feral-release.json >/dev/null
+      - name: Sign release manifest and checksums
+        working-directory: dist
+        env:
+          FERAL_RELEASE_SIGNING_KEY: ${{ secrets.FERAL_RELEASE_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          key_file="${RUNNER_TEMP}/feral-release.key"
+          bin_dir="${RUNNER_TEMP}/feral-release-bin"
+          cleanup() {
+            rm -f "$key_file" "${RUNNER_TEMP}/release-manifest.json"
+            rm -rf "$bin_dir"
+          }
+          trap cleanup EXIT
+          if [ -z "${FERAL_RELEASE_SIGNING_KEY:-}" ]; then
+            echo "::warning::FERAL_RELEASE_SIGNING_KEY is not set; skipping Ed25519 signing of release manifest and checksums"
+            exit 0
+          fi
+          umask 077
+          printf '%s' "${FERAL_RELEASE_SIGNING_KEY}" > "$key_file"
+          chmod 600 "$key_file"
+          mkdir -p "$bin_dir"
+          tar -xzf "feral-x86_64-unknown-linux-gnu-${GITHUB_REF_NAME}.tar.gz" -C "$bin_dir" feral
+          chmod 0755 "$bin_dir/feral"
+          mv feral-release.json "${RUNNER_TEMP}/release-manifest.json"
+          "$bin_dir/feral" attest sign --in "${RUNNER_TEMP}/release-manifest.json" --key "$key_file" --out feral-release.json
+          "$bin_dir/feral" attest sign --raw --in SHA256SUMS --key "$key_file" --out SHA256SUMS.sig
       - name: Publish release
         uses: softprops/action-gh-release@v3
         with:
@@ -116,4 +189,5 @@ jobs:
           fail_on_unmatched_files: true
           files: |
             dist/*.tar.gz
-            dist/SHA256SUMS
+            dist/SHA256SUMS*
+            dist/feral-release.json

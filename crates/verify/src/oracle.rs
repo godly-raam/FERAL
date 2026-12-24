@@ -2,6 +2,7 @@ use serde_json::Value;
 
 use feral_core::ledger::LedgerEntry;
 
+use crate::decoy::body_shape;
 use crate::diff::{diff_json, identity_hits};
 use crate::http::Probe;
 
@@ -64,36 +65,11 @@ pub fn unauthenticated_surface_confirms(
     if !comparable_success(anon_status, anon_body) || !comparable_success(user_status, user_body) {
         return false;
     }
-    shape(anon_body) == shape(user_body)
+    body_shape(anon_body) == body_shape(user_body)
 }
 
 pub fn probe_shape(body: &Value) -> Vec<String> {
-    shape(body)
-}
-
-fn shape(value: &Value) -> Vec<String> {
-    fn walk(path: &str, value: &Value, out: &mut Vec<String>) {
-        match value {
-            Value::Object(map) => {
-                for (key, value) in map {
-                    let next = format!("{path}.{key}");
-                    out.push(next.clone());
-                    walk(&next, value, out);
-                }
-            }
-            Value::Array(items) => {
-                for item in items {
-                    walk(&format!("{path}[]"), item, out);
-                }
-            }
-            _ => {}
-        }
-    }
-    let mut out = Vec::new();
-    walk("$", value, &mut out);
-    out.sort();
-    out.dedup();
-    out
+    body_shape(body).into_iter().collect()
 }
 
 pub fn probe_success(probe: &Probe) -> bool {

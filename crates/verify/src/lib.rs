@@ -2,6 +2,7 @@
 
 pub use feral_auth::{auth, http, session_import};
 
+pub mod audit;
 pub mod auth_bypass;
 #[cfg(feature = "browser")]
 pub mod browser;
@@ -22,6 +23,7 @@ pub mod sandbox;
 pub mod state_diff;
 pub mod variants;
 
+pub use audit::{run_audit, AuditCandidate, AuditFinding, AuditOptions, AuditReproducer, AuditRun};
 pub use auth_bypass::AuthBypassVerifier;
 #[cfg(feature = "browser")]
 pub use browser::{

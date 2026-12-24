@@ -47,14 +47,47 @@ FERAL takes candidates from an LLM, scanner, or agent and confirms them only whe
 
 ## Install
 
-Needs Rust 1.89 or newer and Docker. Build the one binary from source and put it on `PATH` as `feral`:
+Linux releases target x86_64 and aarch64. Docker is required for lab benchmarks and verifier sandboxes; building from source needs Rust 1.89 or newer.
+
+### Release installer
+
+```bash
+curl -fsSLO https://raw.githubusercontent.com/godly-raam/FERAL/main/scripts/install.sh
+sh install.sh
+```
+
+The installer checks Linux OS and architecture, downloads only over HTTPS, verifies the SHA-256 checksum, and verifies the Ed25519 signature when `SHA256SUMS.sig` is published. It sends no telemetry. Set `FERAL_INSTALL_DIR` to change the install directory.
+
+### cargo binstall
+
+```bash
+cargo binstall feral-cli
+```
+
+`cargo binstall` uses the `[package.metadata.binstall]` Linux archive mapping. It needs `cargo-binstall` installed first.
+
+### Release tarball
+
+Download `feral-<target>-v<version>.tar.gz` and `SHA256SUMS` from GitHub Releases, verify them, then install the binary:
+
+```bash
+sha256sum -c SHA256SUMS --ignore-missing
+tar -xzf feral-x86_64-unknown-linux-gnu-v0.1.0.tar.gz feral
+install -m 0755 feral ~/.local/bin/feral
+```
+
+See [SECURITY.md](SECURITY.md) for the Ed25519 signature verification steps. Releases require Linux x86_64 or aarch64.
+
+### Source build
 
 ```bash
 cargo build --release --locked -p feral-cli
 install -m 0755 target/release/feral ~/.local/bin/feral
 ```
 
-The source build was verified on Linux x86_64. No public release asset exists to verify yet, so source build is the checked path. See [Platform support](#platform-support).
+The source build was verified on Linux x86_64. See [Platform support](#platform-support).
+
+`feral update --check` fetches the latest signed release manifest over HTTPS and verifies the pinned Ed25519 release key and SHA-256. `feral update` replaces the current binary atomically when the target directory is writable, or prints explicit manual upgrade steps. Updates are opt-in and never run in the background.
 
 ## Try it
 
@@ -147,12 +180,12 @@ The crAPI and DVGA reports do not record their original command lines. Their spe
 
 | platform | Rust target | status |
 | --- | --- | --- |
-| Linux x86_64 | `x86_64-unknown-linux-gnu` | Source build verified here; GitHub release workflow target |
-| macOS Apple Silicon | `aarch64-apple-darwin` | GitHub release workflow target; not verified here |
-| macOS Intel | `x86_64-apple-darwin` | GitHub release workflow target; not verified here |
+| Linux x86_64 | `x86_64-unknown-linux-gnu` | Release target; source build verified here |
+| Linux aarch64 | `aarch64-unknown-linux-gnu` | Release target; not verified here |
+| macOS | — | Not supported; no release target |
 | Windows | — | Not supported; no release target |
 
-The [release workflow](.github/workflows/release.yml) builds `feral-${VERSION}-${TARGET}.tar.gz` and a `SHA256SUMS` file on a version tag. The archive contains the `feral` binary, `README.md`, `LICENSE`, and `SECURITY.md`. No public release asset exists to verify yet.
+The [release workflow](.github/workflows/release.yml) builds `feral-${TARGET}-v${VERSION}.tar.gz` and `SHA256SUMS` on a version tag. Each archive contains the `feral` binary, `README.md`, `LICENSE`, and `SECURITY.md`. The release job also writes and signs `feral-release.json` and `SHA256SUMS.sig` when `FERAL_RELEASE_SIGNING_KEY` is configured. Forks without the secret publish unsigned artifacts with a warning; `feral update` refuses unsigned manifests.
 
 ## Capability support
 

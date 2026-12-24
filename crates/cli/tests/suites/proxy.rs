@@ -21,6 +21,8 @@ struct FixtureState {
     last_engagement: Mutex<Option<String>>,
     last_authorization: Mutex<Option<String>>,
     last_cookie: Mutex<Option<String>>,
+    last_feral_token: Mutex<Option<String>>,
+    last_proxy_authorization: Mutex<Option<String>>,
 }
 
 async fn ok(State(state): State<Arc<FixtureState>>, headers: HeaderMap) -> Json<Value> {
@@ -38,6 +40,14 @@ async fn ok(State(state): State<Arc<FixtureState>>, headers: HeaderMap) -> Json<
         .get("cookie")
         .and_then(|value| value.to_str().ok())
         .map(str::to_string);
+    *state.last_feral_token.lock().unwrap() = headers
+        .get("x-feral-token")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string);
+    *state.last_proxy_authorization.lock().unwrap() = headers
+        .get("proxy-authorization")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string);
     Json(json!({ "ok": true, "engagement": engagement }))
 }
 
@@ -53,6 +63,8 @@ async fn spawn_fixture() -> (SocketAddr, Arc<FixtureState>, tokio::task::JoinHan
         last_engagement: Mutex::new(None),
         last_authorization: Mutex::new(None),
         last_cookie: Mutex::new(None),
+        last_feral_token: Mutex::new(None),
+        last_proxy_authorization: Mutex::new(None),
     });
     let app = Router::new()
         .route("/", get(ok))
@@ -147,6 +159,28 @@ async fn send_raw(address: SocketAddr, request: String) -> String {
     })
     .await
     .expect("proxy response timed out")
+}
+
+async fn open_tunnel(address: SocketAddr, target: SocketAddr) -> TcpStream {
+    let mut stream = TcpStream::connect(address).await.expect("connect proxy");
+    let connect = format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n");
+    stream
+        .write_all(connect.as_bytes())
+        .await
+        .expect("write CONNECT");
+    let mut head = Vec::new();
+    let mut byte = [0u8; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        let read = stream.read(&mut byte).await.expect("read CONNECT head");
+        assert!(read > 0, "proxy closed during CONNECT");
+        head.push(byte[0]);
+    }
+    assert!(
+        String::from_utf8_lossy(&head).starts_with("HTTP/1.1 200"),
+        "CONNECT must succeed: {}",
+        String::from_utf8_lossy(&head)
+    );
+    stream
 }
 
 fn absolute_request(method: &str, url: &str, headers: &[(&str, &str)], body: &str) -> String {
@@ -553,5 +587,215 @@ async fn proxy_token_env_auth_and_logs_are_redacted() {
             "cookie leaked: {combined}"
         );
     }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn proxy_auth_headers_are_stripped_before_upstream() {
+    let root = root_dir("strip-auth");
+    let (fixture_addr, fixture, server) = spawn_fixture().await;
+    let base = format!("http://{fixture_addr}");
+    let ledger_path = root.join("ledger.sqlite");
+    let config = root.join("engagement.toml");
+    std::fs::write(
+        &config,
+        config_toml(&base, "[proxy]\nallow_loopback_lab = true\n", &ledger_path),
+    )
+    .expect("config");
+    let (child, proxy) = spawn_proxy(&config, Some("proxy-secret-token")).await;
+    let response = send_raw(
+        proxy,
+        absolute_request(
+            "GET",
+            &format!("{base}/api/notes"),
+            &[
+                ("X-Feral-Token", "proxy-secret-token"),
+                ("Proxy-Authorization", "Bearer proxy-secret-token"),
+            ],
+            "",
+        ),
+    )
+    .await;
+    stop_proxy(child).await;
+    server.abort();
+    assert!(
+        response.starts_with("HTTP/1.1 200"),
+        "authorized request must pass: {response}"
+    );
+    assert!(fixture.last_feral_token.lock().unwrap().is_none());
+    assert!(fixture.last_proxy_authorization.lock().unwrap().is_none());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn duplicate_host_headers_are_rejected() {
+    let root = root_dir("duplicate-host");
+    let (fixture_addr, fixture, server) = spawn_fixture().await;
+    let base = format!("http://{fixture_addr}");
+    let ledger_path = root.join("ledger.sqlite");
+    let config = root.join("engagement.toml");
+    std::fs::write(
+        &config,
+        config_toml(&base, "[proxy]\nallow_loopback_lab = true\n", &ledger_path),
+    )
+    .expect("config");
+    let (child, proxy) = spawn_proxy(&config, None).await;
+    let response = send_raw(
+        proxy,
+        absolute_request(
+            "GET",
+            &base,
+            &[("Host", "one.test"), ("Host", "two.test")],
+            "",
+        ),
+    )
+    .await;
+    stop_proxy(child).await;
+    server.abort();
+    assert!(
+        response.starts_with("HTTP/1.1 400"),
+        "duplicate Host headers must return 400: {response}"
+    );
+    assert_eq!(fixture.hits.load(Ordering::SeqCst), 0);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn chunked_trailers_are_bounded() {
+    let root = root_dir("trailers");
+    let (fixture_addr, fixture, server) = spawn_fixture().await;
+    let base = format!("http://{fixture_addr}");
+    let ledger_path = root.join("ledger.sqlite");
+    let config = root.join("engagement.toml");
+    std::fs::write(
+        &config,
+        config_toml(&base, "[proxy]\nallow_loopback_lab = true\n", &ledger_path),
+    )
+    .expect("config");
+    let (child, proxy) = spawn_proxy(&config, None).await;
+    let trailers = "X-Trailer: value\r\n".repeat(200);
+    let request = format!(
+        "POST http://{fixture_addr}/api/notes HTTP/1.1\r\nHost: {fixture_addr}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n0\r\n{trailers}"
+    );
+    let response = send_raw(proxy, request).await;
+    stop_proxy(child).await;
+    server.abort();
+    assert!(
+        response.starts_with("HTTP/1.1 431"),
+        "endless trailers must be rejected: {response}"
+    );
+    assert_eq!(fixture.hits.load(Ordering::SeqCst), 0);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stalled_upstream_responses_time_out_without_wedging_permits() {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind stalled upstream");
+    let addr = listener.local_addr().expect("stalled upstream addr");
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buffer = vec![0u8; 4096];
+                let read = socket.read(&mut buffer).await.unwrap_or(0);
+                let request = String::from_utf8_lossy(&buffer[..read]);
+                if request.starts_with("GET /stall-head ") {
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                } else if request.starts_with("GET /stall-body ") {
+                    let _ = socket
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\npartial",
+                        )
+                        .await;
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                } else {
+                    let _ = socket
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                        )
+                        .await;
+                }
+            });
+        }
+    });
+    let base = format!("http://{addr}");
+    let root = root_dir("stalled-upstream");
+    let ledger_path = root.join("ledger.sqlite");
+    let config = root.join("engagement.toml");
+    std::fs::write(
+        &config,
+        config_toml(&base, "[proxy]\nallow_loopback_lab = true\n", &ledger_path),
+    )
+    .expect("config");
+    let (child, proxy) = spawn_proxy(&config, None).await;
+    let head = send_raw(
+        proxy,
+        absolute_request("GET", &format!("{base}/stall-head"), &[], ""),
+    )
+    .await;
+    assert!(
+        head.starts_with("HTTP/1.1 504"),
+        "stalled upstream head must return 504: {head}"
+    );
+    let body = send_raw(
+        proxy,
+        absolute_request("GET", &format!("{base}/stall-body"), &[], ""),
+    )
+    .await;
+    assert!(
+        body.starts_with("HTTP/1.1 200") && body.contains("partial"),
+        "stalled upstream body must close after partial response: {body}"
+    );
+    let healthy = send_raw(
+        proxy,
+        absolute_request("GET", &format!("{base}/ok"), &[], ""),
+    )
+    .await;
+    assert!(
+        healthy.starts_with("HTTP/1.1 200") && healthy.ends_with("ok"),
+        "healthy request must pass after upstream timeouts: {healthy}"
+    );
+    stop_proxy(child).await;
+    server.abort();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn idle_connect_tunnels_do_not_consume_request_concurrency() {
+    let root = root_dir("idle-tunnels");
+    let (fixture_addr, fixture, server) = spawn_fixture().await;
+    let base = format!("http://{fixture_addr}");
+    let ledger_path = root.join("ledger.sqlite");
+    let config = root.join("engagement.toml");
+    std::fs::write(
+        &config,
+        config_toml(
+            &base,
+            "[proxy]\nallow_loopback_lab = true\n\n[pacing]\nmax_rps = 1000.0\nmax_concurrent_per_host = 2\n",
+            &ledger_path,
+        ),
+    )
+    .expect("config");
+    let (child, proxy) = spawn_proxy(&config, None).await;
+    let tunnel_one = open_tunnel(proxy, fixture_addr).await;
+    let tunnel_two = open_tunnel(proxy, fixture_addr).await;
+    let response = send_raw(
+        proxy,
+        absolute_request("GET", &format!("{base}/api/notes"), &[], ""),
+    )
+    .await;
+    assert!(
+        response.starts_with("HTTP/1.1 200"),
+        "idle CONNECT tunnels must not starve HTTP requests: {response}"
+    );
+    assert_eq!(fixture.hits.load(Ordering::SeqCst), 1);
+    drop(tunnel_one);
+    drop(tunnel_two);
+    stop_proxy(child).await;
+    server.abort();
     let _ = std::fs::remove_dir_all(&root);
 }
