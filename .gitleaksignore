@@ -1,0 +1,4 @@
+# SECURITY.md pins the public release key; it is not a secret.
+ddaf18b7b71aae7b5516d2e6348d38677c0829ce:SECURITY.md:generic-api-key:96
+# Historical synthetic API_TOKEN example in code_vuln.rs commit c041725; already removed.
+c041725264aea70f06ceecd06ba5bf9f97c8e054:crates/verify/src/code_vuln.rs:stripe-access-token:558

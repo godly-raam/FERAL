@@ -1,0 +1,74 @@
+rules:
+  - id: feral-rust-unsafe
+    languages: [generic]
+    severity: ERROR
+    message: >-
+      Unsafe Rust is forbidden in FERAL. Keep #![forbid(unsafe_code)] and
+      replace unsafe blocks, functions, or impls with safe Rust.
+    pattern-regex: '\bunsafe\s*(?:\{|fn\b|impl\b)'
+    paths:
+      include:
+        - /crates/**/*.rs
+
+  # crates/cli/src/fix.rs runs operator-supplied --rebuild-cmd/--test-cmd by design.
+  - id: feral-rust-shell-command-nonliteral
+    languages: [generic]
+    severity: ERROR
+    message: >-
+      Do not pass a non-literal string to sh -c or bash -c. This is a command
+      injection risk; pass argv tokens directly instead of shell interpolation.
+    pattern-regex: >-
+      (?s)\b(?:std::process::|tokio::process::)?Command::new\(\s*"(?:sh|bash)"\s*\)\s*(?:\.arg\(\s*"-c"\s*\)\s*\.arg\(\s*(?!"|r#*")|\.args\(\s*\[\s*"-c"\s*,\s*(?!"|r#*"))
+    paths:
+      include:
+        - /crates/**/*.rs
+      exclude:
+        - /crates/cli/src/fix.rs
+        - /crates/**/tests/fixtures/**
+
+  - id: feral-curl-pipe-shell
+    languages: [generic]
+    severity: ERROR
+    message: >-
+      Do not pipe curl or wget output directly to a shell. Download to a file,
+      verify the checksum or signature, then run it.
+    pattern-regex: '(?i)\b(?:curl|wget)\b[^\n]*\|\s*(?:sudo\s+)?(?:ba)?sh\b'
+    paths:
+      include:
+        - /scripts/**
+        - /.github/workflows/**
+
+  - id: feral-pull-request-target-fork-checkout
+    languages: [generic]
+    severity: ERROR
+    message: >-
+      pull_request_target combined with a fork PR checkout exposes secrets to
+      untrusted code. Use pull_request or avoid checking out PR head code here.
+    pattern-regex: >-
+      (?s)\A(?=.*\bpull_request_target\b)(?=.*\b(?:github\.event\.pull_request\.head\.(?:ref|sha|repo)|github\.head_ref|refs/pull/[^\s]+/head)\b).*
+    paths:
+      include:
+        - /.github/workflows/**
+
+  - id: feral-secret-env-logged-rust
+    languages: [generic]
+    severity: ERROR
+    message: >-
+      Do not log or print secret-like environment variables. Read them into a
+      secret-handling value and keep values out of logs and errors.
+    pattern-regex: >-
+      (?im)^\s*(?:println!|eprintln!|dbg!|tracing::(?:trace|debug|info|warn|error)!)\s*\([^\n]*(?:std::env::var|env::var)\s*\([^)]*(?:SECRET|TOKEN|API_KEY|PASSWORD|SIGNING_KEY)
+    paths:
+      include:
+        - /crates/**/*.rs
+
+  - id: feral-secret-env-logged-shell
+    languages: [generic]
+    severity: ERROR
+    message: >-
+      Do not echo or print secret-like environment variables in scripts.
+    pattern-regex: >-
+      (?im)^\s*(?:echo|printf|logger)\b[^\n]*\$\{?[A-Z0-9_]*(?:SECRET|TOKEN|API_KEY|PASSWORD|SIGNING_KEY)[A-Z0-9_]*\}?
+    paths:
+      include:
+        - /scripts/**

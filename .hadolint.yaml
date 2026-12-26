@@ -1,0 +1,11 @@
+# Hadolint policy for Dockerfile and docker/*.Dockerfile.
+# Keep DL3002 (non-root USER) and security rules enabled; these ignores cover
+# existing apt/pip bootstrap lines and the guarded checksum pipe.
+failure-threshold: warning
+override:
+  error:
+    - DL3002
+ignored:
+  - DL3008
+  - DL3013
+  - DL4006

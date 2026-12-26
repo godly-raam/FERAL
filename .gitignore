@@ -8,7 +8,12 @@ state/
 reports/*.md
 
 # Local AI coding-agent skills
-.agents/
+.agents/*
+!.agents/skills/
+.agents/skills/*
+!.agents/skills/verify-proxy-and-scope/
+!.agents/skills/verify-proof-integrity/
+!.agents/skills/verify-ci-gate/
 .claude/
 *.db
 *.db-shm

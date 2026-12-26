@@ -47,6 +47,8 @@ FERAL takes candidates from an LLM, scanner, or agent and confirms them only whe
 
 ## Install
 
+> **Prebuilt GitHub releases are not published yet.** Build FERAL from source with the [source build](#source-build) steps below until release assets are published.
+
 Linux releases target x86_64 and aarch64. Docker is required for lab benchmarks and verifier sandboxes; building from source needs Rust 1.89 or newer.
 
 ### Release installer
@@ -243,6 +245,9 @@ Apache License 2.0. See [LICENSE](LICENSE).
 - [Technical debt](docs/TECH_DEBT.md): tracked debt entries and fix criteria
 - [Security policy](SECURITY.md)
 - [Research notes](#research-notes): related work and FERAL's contribution
+
+Connect `feral mcp` to Claude Code or OpenAI Codex CLI with scoped local stdio templates:
+[Agent integrations](docs/agent-integrations.md)
 
 <details id="agent-integration">
 <summary><code>feral mcp</code> — agent integration and mutation approval</summary>

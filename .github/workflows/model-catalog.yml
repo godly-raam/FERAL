@@ -1,0 +1,30 @@
+name: model-catalog
+
+on:
+  pull_request:
+    paths:
+      - prices.json
+      - scripts/check_prices.py
+      - .github/workflows/model-catalog.yml
+  push:
+    paths:
+      - prices.json
+      - scripts/check_prices.py
+      - .github/workflows/model-catalog.yml
+  schedule:
+    - cron: "17 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  prices:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      # Strict on all triggers: PR/push only run when catalog files change, and a
+      # failed weekly run makes a stale catalog visible. Use --warn-only locally.
+      - name: Validate prices.json
+        run: python3 scripts/check_prices.py --max-age-days 90

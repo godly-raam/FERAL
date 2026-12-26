@@ -1,0 +1,7 @@
+# ShellCheck baseline for scripts/*.sh. Default checks stay enabled; these
+# optional checks match the existing scripts and strengthen quoting/error handling.
+enable=quote-safe-variables
+enable=avoid-nullary-conditions
+enable=check-extra-masked-returns
+enable=deprecate-which
+enable=add-default-case

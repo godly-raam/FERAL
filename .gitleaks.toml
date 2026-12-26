@@ -1,0 +1,17 @@
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Build outputs and Git metadata are not scanned."
+paths = [
+  '''(^|/)target/''',
+  '''(^|/)\.git/''',
+]
+
+[[allowlists]]
+description = "Synthetic credentials committed only for tests and the semgrep lab fixture."
+paths = [
+  '''^crates/api/tests/suites/dashboard\.rs$''',
+  '''^crates/cli/tests/suites/report_export\.rs$''',
+  '''^crates/verify/tests/fixtures/semgrep_lab/vuln_app\.py$''',
+]

@@ -1,0 +1,16 @@
+{
+  "mcpServers": {
+    "feral": {
+      "type": "stdio",
+      "command": "/absolute/path/to/feral",
+      "args": [
+        "mcp",
+        "--config",
+        "/absolute/path/to/configs/engagement.toml",
+        "--state",
+        "/absolute/path/to/.feral"
+      ],
+      "env": {}
+    }
+  }
+}
